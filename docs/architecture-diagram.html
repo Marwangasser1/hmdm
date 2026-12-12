@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="ar" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HMDM Final Architecture</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      font-family: var(--font-sans, "Segoe UI", Tahoma, Arial, sans-serif);
+      color: var(--foreground, #0f172a);
+    }
+    .wrap {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    svg.arch {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    .cluster-rect {
+      fill: rgba(148, 163, 184, 0.10);
+      stroke: #94a3b8;
+      stroke-width: 1.5;
+    }
+    .cluster-title {
+      fill: var(--foreground, #0f172a);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .node-title {
+      fill: #0f172a;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .node-sub {
+      fill: #334155;
+      font-size: 11px;
+      font-weight: 500;
+    }
+    .edge {
+      fill: none;
+      stroke: #94a3b8;
+      stroke-width: 2;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .edge-dashed {
+      fill: none;
+      stroke: #94a3b8;
+      stroke-width: 2;
+      stroke-dasharray: 6 4;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .pill-bg {
+      fill: #f8fafc;
+      stroke: #cbd5e1;
+      stroke-width: 1;
+    }
+    .pill-text {
+      fill: #0f172a;
+      font-size: 10.5px;
+      font-weight: 700;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      justify-content: center;
+      align-items: center;
+      padding: 10px 14px;
+      border: 1px solid var(--border, #cbd5e1);
+      border-radius: var(--radius, 10px);
+      background: var(--card, rgba(148, 163, 184, 0.08));
+      font-size: 12px;
+      line-height: 1.4;
+      direction: rtl;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+    }
+    .swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      border: 1.5px solid;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .note {
+      text-align: center;
+      font-size: 11.5px;
+      color: var(--muted-foreground, #64748b);
+      direction: rtl;
+      padding-bottom: 2px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <svg class="arch" viewBox="0 0 712 734" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="HMDM Final Architecture">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#94a3b8" />
+        </marker>
+      </defs>
+
+      <!-- 1. Browser Layer -->
+      <rect class="cluster-rect" x="8" y="6" width="696" height="104" rx="12" />
+      <text class="cluster-title" x="22" y="27">1. Browser Layer (Chrome Web Store / Edge Add-ons / Firefox v1.0)</text>
+
+      <rect x="24" y="40" width="290" height="56" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="2" />
+      <text class="node-title" x="169" y="63" text-anchor="middle">Video Button (Popover API) + Badge</text>
+      <text class="node-sub" x="169" y="82" text-anchor="middle">زر تحميل الفيديو العائم + أيقونة المتصفح</text>
+
+      <path class="edge" d="M 314 68 L 392 68" marker-end="url(#arrow)" />
+
+      <rect x="398" y="40" width="290" height="56" rx="10" fill="#dbeafe" stroke="#2563eb" stroke-width="2" />
+      <text class="node-title" x="543" y="63" text-anchor="middle">Service Worker: Sniffer</text>
+      <text class="node-sub" x="543" y="82" text-anchor="middle">webRequest + cookies + storage.session</text>
+
+      <!-- Edge: SW -> NMH -->
+      <path class="edge" d="M 543 96 L 543 125 L 356 125 L 356 144" marker-end="url(#arrow)" />
+      <rect class="pill-bg" x="389" y="114" width="122" height="20" rx="10" />
+      <text class="pill-text" x="450" y="128" text-anchor="middle">Native Messaging</text>
+
+      <!-- 2. Bridge -->
+      <rect x="106" y="148" width="500" height="52" rx="10" fill="#ede9fe" stroke="#7c3aed" stroke-width="2" />
+      <text class="node-title" x="356" y="170" text-anchor="middle">2. Bridge: hmdm-nmh.exe  ⇄  Windows Named Pipe</text>
+      <text class="node-sub" x="356" y="188" text-anchor="middle">تشغيل التطبيق تلقائيًا بدون بورت مفتوح وبصلاحية المستخدم فقط</text>
+
+      <!-- Edge: NMH -> Smart Router -->
+      <path class="edge" d="M 356 200 L 356 266" marker-end="url(#arrow)" />
+      <rect class="pill-bg" x="296" y="213" width="120" height="20" rx="10" />
+      <text class="pill-text" x="356" y="227" text-anchor="middle">Wake + Secure IPC</text>
+
+      <!-- 3. hmdm.exe Single Process -->
+      <rect class="cluster-rect" x="8" y="244" width="696" height="176" rx="12" />
+      <text class="cluster-title" x="22" y="264">3. hmdm.exe (Single Rust + Tauri v2 Process)</text>
+
+      <!-- Row 1 inside APP -->
+      <rect x="24" y="274" width="194" height="58" rx="10" fill="#fef3c7" stroke="#d97706" stroke-width="2" />
+      <text class="node-title" x="121" y="298" text-anchor="middle">SQLite WAL + DPAPI</text>
+      <text class="node-sub" x="121" y="317" text-anchor="middle">حفظ التقدم + تشفير الكوكيز</text>
+
+      <rect x="256" y="270" width="200" height="62" rx="10" fill="#fef3c7" stroke="#d97706" stroke-width="2" />
+      <text class="node-title" x="356" y="295" text-anchor="middle">Smart Router + Jobs</text>
+      <text class="node-sub" x="356" y="315" text-anchor="middle">حماية الأوامر + فحص المساحة + منع السكون</text>
+
+      <rect x="494" y="274" width="194" height="58" rx="10" fill="#fce7f3" stroke="#db2777" stroke-width="2" />
+      <text class="node-title" x="591" y="298" text-anchor="middle">Tray + Classic / Senior</text>
+      <text class="node-sub" x="591" y="317" text-anchor="middle">بطاقات كبار السن + إشعارات فورية</text>
+
+      <!-- Horizontal edges inside APP -->
+      <path class="edge" d="M 254 303 L 222 303" marker-start="url(#arrow)" marker-end="url(#arrow)" />
+      <path class="edge" d="M 458 303 L 490 303" marker-start="url(#arrow)" marker-end="url(#arrow)" />
+      <rect class="pill-bg" x="453" y="277" width="44" height="18" rx="9" />
+      <text class="pill-text" x="475" y="289" text-anchor="middle">4-10Hz</text>
+
+      <!-- Row 2 inside APP: Rust HTTP Engine -->
+      <rect x="494" y="352" width="194" height="54" rx="10" fill="#d1fae5" stroke="#059669" stroke-width="2" />
+      <text class="node-title" x="591" y="375" text-anchor="middle">Rust HTTP Engine</text>
+      <text class="node-sub" x="591" y="393" text-anchor="middle">reqwest + rustls + Segments</text>
+
+      <path class="edge" d="M 418 332 L 418 379 L 490 379" marker-end="url(#arrow)" />
+      <rect class="pill-bg" x="424" y="369" width="56" height="18" rx="9" />
+      <text class="pill-text" x="452" y="381" text-anchor="middle">Direct</text>
+
+      <!-- Edges from Smart Router down to Sidecars -->
+      <path class="edge" d="M 316 332 L 316 446 L 122 446 L 122 504" marker-end="url(#arrow)" />
+      <rect class="pill-bg" x="128" y="436" width="150" height="20" rx="10" />
+      <text class="pill-text" x="203" y="450" text-anchor="middle">YouTube / FB / TikTok</text>
+
+      <path class="edge" d="M 356 332 L 356 504" marker-end="url(#arrow)" />
+      <rect class="pill-bg" x="312" y="436" width="88" height="20" rx="10" />
+      <text class="pill-text" x="356" y="450" text-anchor="middle">m3u8 / mpd</text>
+
+      <!-- 4. Isolated Sidecars -->
+      <rect class="cluster-rect" x="8" y="476" width="608" height="130" rx="12" />
+      <text class="cluster-title" x="22" y="497">4. Isolated Sidecars (Windows Job Object: KILL_ON_JOB_CLOSE)</text>
+
+      <rect x="24" y="510" width="196" height="54" rx="10" fill="#d1fae5" stroke="#059669" stroke-width="2" />
+      <text class="node-title" x="122" y="533" text-anchor="middle">yt-dlp + Deno ≥ 2.3</text>
+      <text class="node-sub" x="122" y="551" text-anchor="middle">تحديث يومي + جودة جاهزة للتشغيل</text>
+
+      <rect x="252" y="510" width="186" height="54" rx="10" fill="#d1fae5" stroke="#059669" stroke-width="2" />
+      <text class="node-title" x="345" y="533" text-anchor="middle">N_m3u8DL-RE (HLS / DASH)</text>
+      <text class="node-sub" x="345" y="551" text-anchor="middle">مواقع الأفلام والمسلسلات</text>
+
+      <rect x="466" y="510" width="136" height="54" rx="10" fill="#d1fae5" stroke="#059669" stroke-width="2" />
+      <text class="node-title" x="534" y="533" text-anchor="middle">FFmpeg</text>
+      <text class="node-sub" x="534" y="551" text-anchor="middle">دمج الصوت والترجمة</text>
+
+      <!-- Sidecars -> FFmpeg -->
+      <path class="edge" d="M 438 537 L 462 537" marker-end="url(#arrow)" />
+      <path class="edge" d="M 122 564 L 122 586 L 512 586 L 512 568" marker-end="url(#arrow)" />
+
+      <!-- 5. External & Storage -->
+      <rect x="24" y="654" width="290" height="58" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="2" />
+      <text class="node-title" x="169" y="677" text-anchor="middle">GitHub Releases (Signed SHA-256)</text>
+      <text class="node-sub" x="169" y="696" text-anchor="middle">تحديثات الأدوات والتطبيق الموقّعة</text>
+
+      <rect x="434" y="654" width="260" height="58" rx="10" fill="#f1f5f9" stroke="#64748b" stroke-width="2" />
+      <text class="node-title" x="564" y="677" text-anchor="middle">Downloads Folder + MOTW</text>
+      <text class="node-sub" x="564" y="696" text-anchor="middle">حفظ الملفات مع علامة الأمان</text>
+
+      <!-- Output edges -->
+      <path class="edge-dashed" d="M 169 654 L 169 610" marker-end="url(#arrow)" />
+      <rect class="pill-bg" x="108" y="620" width="122" height="20" rx="10" />
+      <text class="pill-text" x="169" y="634" text-anchor="middle">SHA-256 Updates</text>
+
+      <path class="edge" d="M 544 564 L 544 650" marker-end="url(#arrow)" />
+      <path class="edge" d="M 656 406 L 656 650" marker-end="url(#arrow)" />
+      <rect class="pill-bg" x="615" y="526" width="82" height="20" rx="10" />
+      <text class="pill-text" x="656" y="540" text-anchor="middle">Direct Save</text>
+    </svg>
+
+    <div class="legend">
+      <span class="legend-item"><span class="swatch" style="background:#dbeafe;border-color:#2563eb;"></span>المتصفح والإضافة (MV3)</span>
+      <span class="legend-item"><span class="swatch" style="background:#ede9fe;border-color:#7c3aed;"></span>الجسر الآمن (NMH + Named Pipe)</span>
+      <span class="legend-item"><span class="swatch" style="background:#fef3c7;border-color:#d97706;"></span>النواة وقاعدة البيانات (Rust Core)</span>
+      <span class="legend-item"><span class="swatch" style="background:#d1fae5;border-color:#059669;"></span>محركات التحميل والدمج</span>
+      <span class="legend-item"><span class="swatch" style="background:#fce7f3;border-color:#db2777;"></span>واجهة Classic / Senior والتراي</span>
+      <span class="legend-item"><span class="swatch" style="background:#f1f5f9;border-color:#64748b;"></span>التحديثات والقرص (MOTW)</span>
+    </div>
+    <div class="note">ملاحظة: التطبيق يعمل كعملية واحدة رئيسية (hmdm.exe) ويدير المحركات الخارجية داخل Windows Job Object لإغلاقها بأمان.</div>
+  </div>
+</body>
+</html>

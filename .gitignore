@@ -1,0 +1,38 @@
+# Rust & Cargo
+target/
+**/*.rs.bk
+
+# Node / Bun / Svelte / Tauri
+node_modules/
+dist/
+build/
+.svelte-kit/
+apps/desktop/src-tauri/gen/
+
+# Sidecars, Runtime Data & Logs
+tools/
+*.exe
+*.dll
+*.zip
+*.rar
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.hmdm.part
+logs/
+
+# Secrets & Local Env
+.env
+.env.*
+*.pfx
+*.pem
+*.key
+cookies*.txt
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "tools": {
+    "yt-dlp": {
+      "version": "2026.12.06",
+      "archive_type": "zip",
+      "url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_win.zip",
+      "sha256": "f5b1b60670e58b85079603c2c86e4a55ca71f50247061322ed7eec193dd65ea5",
+      "entrypoint": "yt-dlp.exe"
+    },
+    "deno": {
+      "version": "v2.9.9",
+      "archive_type": "zip",
+      "url": "https://github.com/denoland/deno/releases/download/v2.9.9/deno-x86_64-pc-windows-msvc.zip",
+      "sha256": "efdeb5d780faba02b4af2dddaaae6b360c188f97f0e43774df56e0240b7aeade",
+      "entrypoint": "deno.exe"
+    },
+    "n_m3u8dl_re": {
+      "version": "v0.6.0-beta",
+      "archive_type": "zip",
+      "url": "https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.6.0-beta/N_m3u8DL-RE_v0.6.0-beta_win-x64_20260629.zip",
+      "sha256": "3825fd42ee502f98a9378f6fdddb2f7822709f521806214f466db6935c950f1a",
+      "entrypoint": "N_m3u8DL-RE.exe"
+    },
+    "ffmpeg": {
+      "version": "autobuild-2026-12-12-07-12",
+      "archive_type": "zip",
+      "url": "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/autobuild-2026-12-12-07-12/ffmpeg-N-129923-ga50110f517-win64-gpl-shared.zip",
+      "sha256": "badc3addcb1f25e68f3bcf94359431b87430a762c9320b7d9677dc4e7ed98ce4",
+      "entrypoint": "ffmpeg-N-129923-ga50110f517-win64-gpl-shared/bin/ffmpeg.exe"
+    }
+  }
+}
