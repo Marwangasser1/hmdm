@@ -1,0 +1,21 @@
+{
+  "valid": [
+    "https://example.com/video.mp4",
+    "http://cdn.example.org:8080/stream/playlist.m3u8?token=abc_123&lang=ar",
+    "https://ar.example.com/%D9%81%D9%8A%D9%84%D9%85/%D8%A7%D9%84%D8%AD%D9%84%D9%82%D8%A9-1.mp4"
+  ],
+  "rejected": [
+    "--exec=calc.exe",
+    "-o evil.exe",
+    "--config-locations=/etc/passwd",
+    "file:///C:/Windows/win.ini",
+    "javascript:alert(1)",
+    "ftp://example.com/file.zip",
+    "data:text/html,hi",
+    "https://example.com/a\n--exec=calc.exe",
+    "https://example.com/a\r\n--bad",
+    "https://example.com/a\u0000b",
+    "",
+    "   "
+  ]
+}

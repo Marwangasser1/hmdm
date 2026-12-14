@@ -1,42 +1,180 @@
+const STRINGS = {
+  en: {
+    brandSub: 'Desktop Integration',
+    connectBtn: 'Connect to HMDM',
+    pingBtn: 'Quick Ping',
+    connecting: 'Connecting to desktop app...',
+    pinging: 'Checking connection...',
+    ready: 'Ready to verify desktop link.',
+    connectedOk: 'Connected to desktop app.',
+    pingOk: 'Desktop app responded.',
+    failed: 'Connection failed.',
+    detailsSummary: 'Technical details',
+    statusMap: {
+      connected: 'Status: Connected',
+      connecting: 'Status: Connecting',
+      disconnected: 'Status: Disconnected',
+      error: 'Status: Error',
+      idle: 'Status: Standby',
+      unavailable: 'Status: Unavailable',
+    },
+  },
+  ar: {
+    brandSub: 'التكامل مع التطبيق',
+    connectBtn: 'الاتصال بالبرنامج',
+    pingBtn: 'فحص سريع',
+    connecting: 'جاري الاتصال بالبرنامج...',
+    pinging: 'جاري فحص الاتصال...',
+    ready: 'جاهز لاختبار الاتصال بالتطبيق.',
+    connectedOk: 'تم الاتصال بالتطبيق بنجاح.',
+    pingOk: 'التطبيق يعمل ويستجيب.',
+    failed: 'تعذر الاتصال بالتطبيق.',
+    detailsSummary: 'تفاصيل تقنية',
+    statusMap: {
+      connected: 'الحالة: متصل',
+      connecting: 'الحالة: جاري الاتصال',
+      disconnected: 'الحالة: غير متصل',
+      error: 'الحالة: خطأ',
+      idle: 'الحالة: في وضع الاستعداد',
+      unavailable: 'الحالة: غير متاح',
+    },
+  },
+};
+
+const LANG_KEY = 'hmdmUiLang';
+let currentLang = 'en';
+
+const brandSub = document.getElementById('brandSub');
+const langEnBtn = document.getElementById('langEn');
+const langArBtn = document.getElementById('langAr');
+const statusDot = document.getElementById('statusDot');
+const statusLabel = document.getElementById('statusLabel');
+const statusDetail = document.getElementById('statusDetail');
 const testBtn = document.getElementById('testBtn');
 const pingBtn = document.getElementById('pingBtn');
-const portStatus = document.getElementById('portStatus');
+const resultBanner = document.getElementById('resultBanner');
+const detailsSummary = document.getElementById('detailsSummary');
 const output = document.getElementById('output');
+
+let lastState = { status: 'idle', detail: 'com.hmdm.host' };
+let lastResultState = { kind: 'neutral', key: 'ready', extra: '' };
+
+function t() {
+  return STRINGS[currentLang] || STRINGS.en;
+}
+
+function renderStatus() {
+  const dict = t();
+  const stateKey = dict.statusMap[lastState.status] ? lastState.status : 'idle';
+  statusDot.className = `dot ${stateKey}`;
+  statusLabel.textContent = dict.statusMap[stateKey];
+  statusDetail.textContent = lastState.detail || 'com.hmdm.host';
+}
+
+function renderResultBanner() {
+  const dict = t();
+  const baseText = dict[lastResultState.key] || dict.ready;
+  resultBanner.textContent = lastResultState.extra
+    ? `${baseText} (${lastResultState.extra})`
+    : baseText;
+  resultBanner.className = 'result-banner';
+  if (lastResultState.kind === 'ok') {
+    resultBanner.classList.add('ok');
+  } else if (lastResultState.kind === 'err') {
+    resultBanner.classList.add('err');
+  }
+}
+
+function applyLanguage(lang) {
+  currentLang = lang === 'ar' ? 'ar' : 'en';
+  document.documentElement.lang = currentLang;
+  document.documentElement.dir = currentLang === 'ar' ? 'rtl' : 'ltr';
+
+  langEnBtn.classList.toggle('active', currentLang === 'en');
+  langArBtn.classList.toggle('active', currentLang === 'ar');
+
+  const dict = t();
+  brandSub.textContent = dict.brandSub;
+  testBtn.textContent = dict.connectBtn;
+  pingBtn.textContent = dict.pingBtn;
+  detailsSummary.textContent = dict.detailsSummary;
+
+  renderStatus();
+  renderResultBanner();
+}
+
+function saveLanguage(lang) {
+  applyLanguage(lang);
+  if (chrome.storage && chrome.storage.local) {
+    chrome.storage.local.set({ [LANG_KEY]: currentLang }).catch(() => {});
+  }
+}
 
 function loadSessionPortStatus() {
   if (!chrome.storage || !chrome.storage.session) {
-    portStatus.textContent = 'حالة المنفذ: غير متاح';
+    lastState = { status: 'unavailable', detail: 'com.hmdm.host' };
+    renderStatus();
     return;
   }
   chrome.storage.session.get(['hmdmStatus', 'hmdmDetail'], (data) => {
     if (chrome.runtime.lastError) {
-      portStatus.textContent = `حالة المنفذ: ${chrome.runtime.lastError.message}`;
+      lastState = { status: 'error', detail: chrome.runtime.lastError.message };
+      renderStatus();
       return;
     }
     const status = data && data.hmdmStatus ? data.hmdmStatus : 'idle';
-    const detail = data && data.hmdmDetail ? ` (${data.hmdmDetail})` : '';
-    portStatus.textContent = `حالة المنفذ: ${status}${detail}`;
+    const detail = data && data.hmdmDetail ? data.hmdmDetail : 'com.hmdm.host';
+    lastState = { status, detail };
+    renderStatus();
   });
 }
 
-function sendAction(action, statusLabel) {
-  output.textContent = statusLabel;
+function sendAction(action, pendingKey, successKey) {
+  testBtn.disabled = true;
+  pingBtn.disabled = true;
+  lastResultState = { kind: 'neutral', key: pendingKey, extra: '' };
+  renderResultBanner();
+
   chrome.runtime.sendMessage({ action }, (reply) => {
+    testBtn.disabled = false;
+    pingBtn.disabled = false;
+
     if (chrome.runtime.lastError) {
-      output.textContent = `Extension error: ${chrome.runtime.lastError.message}`;
-    } else {
+      const msg = chrome.runtime.lastError.message;
+      lastResultState = { kind: 'err', key: 'failed', extra: msg };
+      output.textContent = JSON.stringify({ ok: false, error: msg }, null, 2);
+    } else if (reply && reply.ok) {
+      lastResultState = { kind: 'ok', key: successKey, extra: '' };
       output.textContent = JSON.stringify(reply, null, 2);
+    } else {
+      const errText = (reply && reply.error) || '';
+      lastResultState = { kind: 'err', key: 'failed', extra: errText };
+      output.textContent = JSON.stringify(reply || {}, null, 2);
     }
+
+    renderResultBanner();
     loadSessionPortStatus();
   });
 }
 
+langEnBtn.addEventListener('click', () => saveLanguage('en'));
+langArBtn.addEventListener('click', () => saveLanguage('ar'));
+
 testBtn.addEventListener('click', () => {
-  sendAction('send_hello', 'Connecting to com.hmdm.host...');
+  sendAction('send_hello', 'connecting', 'connectedOk');
 });
 
 pingBtn.addEventListener('click', () => {
-  sendAction('ping', 'Sending Ping to com.hmdm.host...');
+  sendAction('ping', 'pinging', 'pingOk');
 });
 
-loadSessionPortStatus();
+if (chrome.storage && chrome.storage.local) {
+  chrome.storage.local.get([LANG_KEY], (res) => {
+    const saved = res && res[LANG_KEY] ? res[LANG_KEY] : 'en';
+    applyLanguage(saved);
+    loadSessionPortStatus();
+  });
+} else {
+  applyLanguage('en');
+  loadSessionPortStatus();
+}

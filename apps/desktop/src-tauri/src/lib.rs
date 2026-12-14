@@ -17,7 +17,7 @@ const MAIN_WINDOW_DESTROY_DELAY_SECS: u64 = 60;
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
     pub name: String,
-    pub arabic_name: String,
+    pub full_name: String,
     pub version: String,
     pub pipe_name: String,
 }
@@ -113,7 +113,7 @@ pub fn run() {
     let app_state = AppState {
         info: AppInfo {
             name: "HMDM".to_string(),
-            arabic_name: "هاني منسي داونلود مانجر".to_string(),
+            full_name: "Hany Mansi Download Manager".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             pipe_name: pipe_name.clone(),
         },
@@ -133,19 +133,13 @@ pub fn run() {
             get_tools_status
         ])
         .setup(move |app| {
-            let show_item = MenuItem::with_id(
-                app,
-                "show",
-                "إظهار هاني منسي داونلود مانجر",
-                true,
-                None::<&str>,
-            )?;
-            let quit_item = MenuItem::with_id(app, "quit", "خروج من HMDM", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(app, "show", "Show HMDM", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit HMDM", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("HMDM — هاني منسي داونلود مانجر")
+                .tooltip("HMDM — Hany Mansi Download Manager")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => show_or_create_main_window(app),
                     "quit" => {
@@ -208,9 +202,7 @@ pub fn run() {
                         IpcResponse::Ack {
                             app: "HMDM".to_string(),
                             version: env!("CARGO_PKG_VERSION").to_string(),
-                            message: format!(
-                                "مرحبًا من هاني منسي داونلود مانجر — تم الاستلام من {source}"
-                            ),
+                            message: format!("Connected to HMDM (source: {source})"),
                         }
                     }
                 })

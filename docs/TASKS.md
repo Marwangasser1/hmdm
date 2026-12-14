@@ -17,11 +17,11 @@
 ---
 
 ## MVP v0.1 — "نسخة الجد" (Grandpa Release)
-- [ ] **1.1 Security & Sanitization Library (TDD + Golden Fixtures in `tests/fixtures/`):**
-  - [ ] فلتر URLs (`http`/`https` فقط)، بناء مصفوفة معاملات بـ `--` قبل الرابط (اختبارات حقن مثل `--exec=calc.exe`).
-  - [ ] تنظيف الأسماء العربية: حذف أحرف Bidi (`U+200E/F`, `U+202A–202E`, `U+2066–2069`), فك RFC 5987, تطبيع NFC، حظر الأسماء المحجوزة (`CON`, `NUL`...), قصر الاسم `<= 150` والمسار الكامل `< 240`.
-  - [ ] تشفير `headers_json` بـ Windows **DPAPI** (`CryptProtectData`) وحجب الكوكيز من اللوجات.
-  - [ ] دالة **Mark-of-the-Web** عبر `IAttachmentExecute::Save` (أو `Zone.Identifier`).
+- [x] **1.1 Security & Sanitization Library (TDD + Golden Fixtures in `tests/fixtures/`):**
+  - [x] فلتر URLs (`http`/`https` فقط)، بناء مصفوفة معاملات بـ `--` قبل الرابط (اختبارات حقن مثل `--exec=calc.exe`).
+  - [x] تنظيف الأسماء العربية: حذف أحرف Bidi (`U+200E/F`, `U+202A–202E`, `U+2066–2069`), فك RFC 5987, تطبيع NFC، حظر الأسماء المحجوزة (`CON`, `NUL`...), قصر الاسم `<= 150` والمسار الكامل `< 240`.
+  - [x] تشفير `headers_json` بـ Windows **DPAPI** (`CryptProtectData`) وحجب الكوكيز من اللوجات.
+  - [x] دالة **Mark-of-the-Web** عبر `:Zone.Identifier` (`ZoneId=3` + تنظيف `HostUrl`/`ReferrerUrl`).
 - [ ] **1.2 SQLite WAL + Migrations:** إعداد `rusqlite` (`bundled`) + `rusqlite_migration` لجداول `downloads`, `segments`, `streams`, `tool_versions`, `settings`.
 - [ ] **1.3 Sidecar Runners & Windows Job Objects:**
   - [ ] تغليف كل Job بـ `KILL_ON_JOB_CLOSE` + `CREATE_NO_WINDOW`.

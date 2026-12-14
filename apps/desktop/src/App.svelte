@@ -2,10 +2,11 @@
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
+  import { DICTIONARY, type Lang } from './lib/i18n';
 
   interface AppInfo {
     name: string;
-    arabic_name: string;
+    full_name: string;
     version: string;
     pipe_name: string;
   }
@@ -35,12 +36,37 @@
     | { state: 'installed'; version: string; entrypoint_path: string }
     | { state: 'corrupted'; version: string; reason: string };
 
-  let uiMode = $state<'senior' | 'classic'>('senior');
+  const LANG_STORAGE_KEY = 'hmdm.lang';
+
+  function loadInitialLang(): Lang {
+    try {
+      const saved = localStorage.getItem(LANG_STORAGE_KEY);
+      if (saved === 'ar' || saved === 'en') return saved;
+    } catch {
+      // Ignore storage access errors in restricted contexts.
+    }
+    return 'en';
+  }
+
+  let lang = $state<Lang>(loadInitialLang());
+  let uiMode = $state<'senior' | 'classic'>('classic');
   let appInfo = $state<AppInfo | null>(null);
   let manifest = $state<ToolsManifest | null>(null);
   let toolStatuses = $state<Record<string, ToolStatus>>({});
   let ipcMessages = $state<IpcEventPayload[]>([]);
   let errorMsg = $state<string | null>(null);
+
+  let t = $derived(DICTIONARY[lang]);
+
+  $effect(() => {
+    document.documentElement.lang = lang;
+    document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+    try {
+      localStorage.setItem(LANG_STORAGE_KEY, lang);
+    } catch {
+      // Ignore storage write errors.
+    }
+  });
 
   function mergeIpcEvents(incoming: IpcEventPayload[]) {
     const byId = new Map<number, IpcEventPayload>();
@@ -81,135 +107,180 @@
   });
 </script>
 
-<main class="min-h-screen bg-slate-950 text-slate-100 p-5">
-  <header class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
-    <div>
-      <h1 class="text-2xl font-bold text-emerald-400">HMDM — هاني منسي داونلود مانجر</h1>
-      <p class="text-sm text-slate-400">Hany Mansi Download Manager • Phase 0 Live Foundation</p>
-    </div>
+<main class="min-h-screen bg-[#f0f2f5] text-[#1f2328]">
+  <header class="border-b border-[#c8ced8] bg-[#ffffff] px-5 py-3 shadow-xs">
+    <div class="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="flex h-9 w-9 items-center justify-center rounded border border-[#155ca3] bg-[#1a6fc4] text-sm font-bold text-white">
+          <bdi dir="ltr">H</bdi>
+        </div>
+        <div>
+          <div class="flex items-center gap-2">
+            <h1 class="text-lg font-bold tracking-tight text-[#0f172a]">
+              <bdi dir="ltr">{appInfo ? appInfo.name : 'HMDM'}</bdi>
+            </h1>
+            {#if appInfo}
+              <span class="rounded border border-[#d0d7de] bg-[#f6f8fa] px-1.5 py-0.5 text-[11px] font-medium text-[#57606a]">
+                <bdi dir="ltr">v{appInfo.version}</bdi>
+              </span>
+            {/if}
+          </div>
+          <p class="text-xs text-[#57606a]">{t.subtitle}</p>
+        </div>
+      </div>
 
-    <div class="flex items-center gap-2 rounded-lg bg-slate-900 p-1 border border-slate-800">
-      <button
-        type="button"
-        class="rounded-md px-3 py-1.5 text-sm font-semibold transition {uiMode === 'senior'
-          ? 'bg-emerald-600 text-white'
-          : 'text-slate-300 hover:bg-slate-800'}"
-        onclick={() => (uiMode = 'senior')}
-      >
-        وضع كبار السن (Senior)
-      </button>
-      <button
-        type="button"
-        class="rounded-md px-3 py-1.5 text-sm font-semibold transition {uiMode === 'classic'
-          ? 'bg-sky-600 text-white'
-          : 'text-slate-300 hover:bg-slate-800'}"
-        onclick={() => (uiMode = 'classic')}
-      >
-        الوضع الكلاسيكي (IDM Classic)
-      </button>
+      <div class="flex flex-wrap items-center gap-2">
+        <div class="inline-flex overflow-hidden rounded border border-[#c8ced8] bg-[#f6f8fa]" role="group">
+          <button
+            type="button"
+            class="px-2.5 py-1 text-xs font-semibold transition {lang === 'en'
+              ? 'bg-[#1a6fc4] text-white'
+              : 'text-[#475569] hover:bg-[#e8edf3]'}"
+            onclick={() => (lang = 'en')}
+          >
+            <bdi dir="ltr">EN</bdi>
+          </button>
+          <button
+            type="button"
+            class="px-2.5 py-1 text-xs font-semibold transition {lang === 'ar'
+              ? 'bg-[#1a6fc4] text-white'
+              : 'text-[#475569] hover:bg-[#e8edf3]'}"
+            onclick={() => (lang = 'ar')}
+          >
+            العربية
+          </button>
+        </div>
+
+        <div class="inline-flex overflow-hidden rounded border border-[#c8ced8] bg-[#f6f8fa]" role="group">
+          <button
+            type="button"
+            class="px-3 py-1 text-xs font-semibold transition {uiMode === 'classic'
+              ? 'bg-[#1a6fc4] text-white'
+              : 'text-[#475569] hover:bg-[#e8edf3]'}"
+            onclick={() => (uiMode = 'classic')}
+          >
+            {t.classicMode}
+          </button>
+          <button
+            type="button"
+            class="px-3 py-1 text-xs font-semibold transition {uiMode === 'senior'
+              ? 'bg-[#16a34a] text-white'
+              : 'text-[#475569] hover:bg-[#e8edf3]'}"
+            onclick={() => (uiMode = 'senior')}
+          >
+            {t.seniorMode}
+          </button>
+        </div>
+      </div>
     </div>
   </header>
 
-  {#if errorMsg}
-    <div class="mt-4 rounded-lg border border-rose-500/40 bg-rose-950/50 p-3 text-sm text-rose-200">
-      {errorMsg}
-    </div>
-  {/if}
-
-  <section class="mt-5 grid gap-4 md:grid-cols-2">
-    <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-      <div class="flex items-center justify-between">
-        <h2 class="text-lg font-bold text-slate-100">اتصال المتصفح (Native Messaging IPC)</h2>
-        <button
-          type="button"
-          class="rounded-md bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700"
-          onclick={refreshBackendInfo}
-        >
-          تحديث الحالة
-        </button>
-      </div>
-
-      {#if appInfo}
-        <p class="mt-2 text-xs text-slate-400" dir="ltr">
-          Pipe: <code class="text-emerald-300">{appInfo.pipe_name}</code> • v{appInfo.version}
-        </p>
-      {/if}
-
-      {#if ipcMessages.length === 0}
-        <p class="mt-4 rounded-lg border border-dashed border-slate-700 p-4 text-center text-sm text-slate-400">
-          في انتظار أول رسالة من إضافة المتصفح أو جسر <code dir="ltr">hmdm-nmh.exe</code>...
-        </p>
-      {:else}
-        <ul class="mt-3 space-y-2">
-          {#each ipcMessages as msg}
-            <li class="rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-3 text-sm">
-              <div class="font-semibold text-emerald-300">
-                رسالة من: <span dir="ltr">{msg.source}</span>
-              </div>
-              {#if msg.tab_url}
-                <div class="mt-1 truncate text-xs text-slate-300" dir="ltr">{msg.tab_url}</div>
-              {/if}
-            </li>
-          {/each}
-        </ul>
-      {/if}
-    </div>
-
-    <div class="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-      <h2 class="text-lg font-bold text-slate-100">الأدوات المعتمدة (tools.json • SHA-256)</h2>
-      {#if manifest}
-        <ul class="mt-3 space-y-2 text-sm">
-          {#each Object.entries(manifest.tools) as [name, tool]}
-            {@const st = toolStatuses[name]}
-            <li class="flex items-center justify-between gap-2 rounded-lg bg-slate-950/70 px-3 py-2 border border-slate-800">
-              <div>
-                <span class="font-bold text-amber-300" dir="ltr">{name}</span>
-                <span class="mx-2 text-xs text-slate-400" dir="ltr">{tool.version}</span>
-              </div>
-              <div class="flex items-center gap-2">
-                {#if st?.state === 'installed'}
-                  <span class="rounded bg-emerald-950/80 border border-emerald-500/40 px-2 py-0.5 text-xs font-medium text-emerald-300">
-                    مثبّت وموثّق
-                  </span>
-                {:else if st?.state === 'corrupted'}
-                  <span
-                    class="rounded bg-rose-950/80 border border-rose-500/40 px-2 py-0.5 text-xs font-medium text-rose-300"
-                    title={st.reason}
-                  >
-                    تالف
-                  </span>
-                {:else}
-                  <span class="rounded bg-slate-800/80 border border-slate-700 px-2 py-0.5 text-xs font-medium text-slate-300">
-                    غير مثبّت
-                  </span>
-                {/if}
-                <span class="font-mono text-xs text-slate-500" dir="ltr">
-                  {tool.sha256.slice(0, 12)}…
-                </span>
-              </div>
-            </li>
-          {/each}
-        </ul>
-      {:else}
-        <p class="mt-3 text-sm text-slate-400">جاري تحميل قائمة الأدوات...</p>
-      {/if}
-    </div>
-  </section>
-
-  <section class="mt-5 rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-    {#if uiMode === 'senior'}
-      <div class="text-center py-4">
-        <p class="text-xl font-bold text-slate-100">
-          الوضع المبسط جاهز — اضغط على زرار "تحميل الفيديو" فوق أي فيديو في المتصفح
-        </p>
-        <p class="mt-2 text-sm text-slate-400">
-          سيتم التحميل تلقائيًا بأفضل جودة متوافقة (H.264 720p MP4) داخل مجلد Videos\HMDM
-        </p>
-      </div>
-    {:else}
-      <div class="text-sm text-slate-300">
-        <span class="font-bold text-sky-400">IDM Classic Shell:</span> جاهز لربط جدول المهام وشريط الأدوات وشجرة التصنيفات في المرحلة القادمة (v0.1 / v0.2).
+  <div class="mx-auto max-w-5xl p-5">
+    {#if errorMsg}
+      <div class="mb-4 rounded border border-[#fecaca] bg-[#fef2f2] px-3 py-2.5 text-sm text-[#991b1b]">
+        {errorMsg}
       </div>
     {/if}
-  </section>
+
+    <section class="grid gap-4 md:grid-cols-2">
+      <div class="rounded border border-[#c8ced8] bg-[#ffffff] p-4 shadow-2xs">
+        <div class="flex items-center justify-between border-b border-[#e5e9f0] pb-2.5">
+          <h2 class="text-sm font-bold text-[#0f172a]">{t.ipcHeading}</h2>
+          <button
+            type="button"
+            class="rounded border border-[#c8ced8] bg-[#f6f8fa] px-2.5 py-1 text-xs font-semibold text-[#1f2328] hover:bg-[#eaeef3]"
+            onclick={refreshBackendInfo}
+          >
+            {t.refreshBtn}
+          </button>
+        </div>
+
+        {#if appInfo}
+          <p class="mt-2.5 text-xs text-[#57606a]">
+            {t.pipeLabel}:
+            <code class="rounded bg-[#f6f8fa] px-1.5 py-0.5 text-[11px] text-[#1a6fc4] border border-[#e5e9f0]">
+              <bdi dir="ltr">{appInfo.pipe_name}</bdi>
+            </code>
+          </p>
+        {/if}
+
+        {#if ipcMessages.length === 0}
+          <p class="mt-3 rounded border border-dashed border-[#c8ced8] bg-[#f8fafc] p-4 text-center text-xs text-[#57606a]">
+            {t.waitingIpc}
+          </p>
+        {:else}
+          <ul class="mt-3 space-y-2">
+            {#each ipcMessages as msg}
+              <li class="rounded border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-2 text-xs">
+                <div class="font-semibold text-[#166534]">
+                  {t.messageFrom}: <bdi dir="ltr">{msg.source}</bdi>
+                </div>
+                {#if msg.tab_url}
+                  <div class="mt-1 truncate text-[11px] text-[#334155]">
+                    <bdi dir="ltr">{msg.tab_url}</bdi>
+                  </div>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+
+      <div class="rounded border border-[#c8ced8] bg-[#ffffff] p-4 shadow-2xs">
+        <div class="border-b border-[#e5e9f0] pb-2.5">
+          <h2 class="text-sm font-bold text-[#0f172a]">{t.toolsHeading}</h2>
+        </div>
+        {#if manifest}
+          <ul class="mt-3 space-y-2 text-xs">
+            {#each Object.entries(manifest.tools) as [name, tool]}
+              {@const st = toolStatuses[name]}
+              <li class="flex items-center justify-between gap-2 rounded border border-[#e5e9f0] bg-[#f8fafc] px-3 py-2">
+                <div class="min-w-0">
+                  <span class="font-bold text-[#0f172a]"><bdi dir="ltr">{name}</bdi></span>
+                  <span class="mx-1.5 text-[#57606a]"><bdi dir="ltr">{tool.version}</bdi></span>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                  {#if st?.state === 'installed'}
+                    <span class="rounded border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-0.5 text-[11px] font-semibold text-[#166534]">
+                      {t.toolInstalled}
+                    </span>
+                  {:else if st?.state === 'corrupted'}
+                    <span
+                      class="rounded border border-[#fecaca] bg-[#fef2f2] px-2 py-0.5 text-[11px] font-semibold text-[#991b1b]"
+                      title={st.reason}
+                    >
+                      {t.toolCorrupted}
+                    </span>
+                  {:else}
+                    <span class="rounded border border-[#d0d7de] bg-[#ffffff] px-2 py-0.5 text-[11px] font-medium text-[#57606a]">
+                      {t.toolMissing}
+                    </span>
+                  {/if}
+                  <span class="font-mono text-[11px] text-[#64748b]">
+                    <bdi dir="ltr">{tool.sha256.slice(0, 10)}…</bdi>
+                  </span>
+                </div>
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="mt-3 text-xs text-[#57606a]">{t.loadingTools}</p>
+        {/if}
+      </div>
+    </section>
+
+    <section class="mt-4 rounded border border-[#c8ced8] bg-[#ffffff] p-4 shadow-2xs">
+      {#if uiMode === 'senior'}
+        <div class="py-2 text-center">
+          <p class="text-base font-bold text-[#0f172a]">{t.seniorBannerTitle}</p>
+          <p class="mt-1.5 text-xs text-[#57606a]">{t.seniorBannerDesc}</p>
+        </div>
+      {:else}
+        <div class="text-xs text-[#334155]">
+          <span class="font-bold text-[#1a6fc4]">{t.classicShellTag}:</span>
+          {t.classicShellDesc}
+        </div>
+      {/if}
+    </section>
+  </div>
 </main>

@@ -1,0 +1,848 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HMDM Theme Showcase</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      background: transparent;
+      font-family: var(--font-sans, "Segoe UI", Tahoma, Arial, sans-serif);
+      color: var(--foreground, #1f2328);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+
+    .showcase-root {
+      width: 100%;
+      background: transparent;
+    }
+
+    /* Top compact toolbar */
+    .controls-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .pill-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .ctrl-btn {
+      border: 1px solid var(--border, #d0d7de);
+      background: var(--card, #ffffff);
+      color: var(--foreground, #1f2328);
+      border-radius: var(--radius, 6px);
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+      transition: border-color 0.12s ease, background-color 0.12s ease;
+    }
+
+    .ctrl-btn.active {
+      background: var(--primary, #1a6fc4);
+      border-color: var(--primary, #1a6fc4);
+      color: var(--primary-foreground, #ffffff);
+    }
+
+    /* 2x2 Theme Cards Grid */
+    .theme-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    @media (max-width: 540px) {
+      .theme-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .theme-card {
+      text-align: start;
+      border: 1px solid var(--border, #d0d7de);
+      background: var(--card, #ffffff);
+      color: var(--foreground, #1f2328);
+      border-radius: var(--radius, 8px);
+      padding: 12px;
+      cursor: pointer;
+      font-family: inherit;
+      transition: border-color 0.12s ease, box-shadow 0.12s ease;
+    }
+
+    .theme-card.selected {
+      border-color: var(--primary, #1a6fc4);
+      box-shadow: 0 0 0 2px var(--ring, rgba(26, 111, 196, 0.28));
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+
+    .card-title {
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .swatches {
+      display: inline-flex;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      border: 1px solid rgba(128, 128, 128, 0.35);
+    }
+
+    .card-desc {
+      font-size: 11px;
+      color: var(--muted-foreground, #57606a);
+      margin-bottom: 8px;
+    }
+
+    /* Mini thumbnail mockup inside each card */
+    .mini-win {
+      border-radius: 4px;
+      overflow: hidden;
+      border: 1px solid;
+      padding: 6px;
+      font-size: 10px;
+    }
+
+    .mini-bar {
+      height: 6px;
+      border-radius: 2px;
+      margin-top: 5px;
+      overflow: hidden;
+      display: flex;
+      gap: 1px;
+    }
+
+    /* Interactive Stage */
+    .stage-box {
+      border: 1px solid var(--border, #d0d7de);
+      background: var(--card, #ffffff);
+      border-radius: var(--radius, 8px);
+      padding: 16px;
+    }
+
+    .stage-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .stage-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--foreground, #1f2328);
+    }
+
+    .stage-hint {
+      font-size: 11px;
+      color: var(--muted-foreground, #57606a);
+    }
+
+    .stage-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+      gap: 12px;
+      align-items: start;
+    }
+
+    @media (max-width: 600px) {
+      .stage-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* Authentic Theme Palettes on Mockups */
+    .mock-shell {
+      --m-frame: #f0f0f0;
+      --m-surface: #ffffff;
+      --m-surface-alt: #f4f7fb;
+      --m-border: #c5ccd6;
+      --m-text: #1b1f23;
+      --m-muted: #57606a;
+      --m-accent: #1a6fc4;
+      --m-accent-border: #14589c;
+      --m-accent-text: #ffffff;
+      --m-progress: #2e9e44;
+      --m-progress-bg: #e4e8ee;
+      --m-radius: 3px;
+      --m-row-active: #e6f0fb;
+      --m-btn-bg: #f6f8fa;
+    }
+
+    .mock-shell.theme-fluent {
+      --m-frame: #f3f5f8;
+      --m-surface: #ffffff;
+      --m-surface-alt: #f9fafc;
+      --m-border: #d5dce4;
+      --m-text: #1c2026;
+      --m-muted: #5f6773;
+      --m-accent: #0067c0;
+      --m-accent-border: #00549e;
+      --m-accent-text: #ffffff;
+      --m-progress: #107c10;
+      --m-progress-bg: #e7ecf2;
+      --m-radius: 6px;
+      --m-row-active: #eaf3fc;
+      --m-btn-bg: #f4f6f9;
+    }
+
+    .mock-shell.theme-graphite {
+      --m-frame: #1e1e1e;
+      --m-surface: #252526;
+      --m-surface-alt: #2d2d30;
+      --m-border: #3e3e42;
+      --m-text: #e6e6e6;
+      --m-muted: #a0a0a6;
+      --m-accent: #3b9eff;
+      --m-accent-border: #2a82d9;
+      --m-accent-text: #ffffff;
+      --m-progress: #3fb950;
+      --m-progress-bg: #37373d;
+      --m-radius: 5px;
+      --m-row-active: #2a394a;
+      --m-btn-bg: #2d2d30;
+    }
+
+    .mock-shell.theme-senior {
+      --m-frame: #faf8f5;
+      --m-surface: #ffffff;
+      --m-surface-alt: #f5f2ec;
+      --m-border: #d6d0c4;
+      --m-text: #18181b;
+      --m-muted: #52525b;
+      --m-accent: #1d4ed8;
+      --m-accent-border: #1e40af;
+      --m-accent-text: #ffffff;
+      --m-progress: #15803d;
+      --m-progress-bg: #e5e7eb;
+      --m-radius: 8px;
+      --m-row-active: #eff6ff;
+      --m-btn-bg: #f4f1ea;
+    }
+
+    /* Desktop Mockup Window */
+    .win-frame {
+      background: var(--m-frame);
+      color: var(--m-text);
+      border: 1px solid var(--m-border);
+      border-radius: var(--m-radius);
+      overflow: hidden;
+    }
+
+    .win-titlebar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 10px;
+      background: var(--m-surface);
+      border-bottom: 1px solid var(--m-border);
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .win-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 6px 8px;
+      background: var(--m-frame);
+      border-bottom: 1px solid var(--m-border);
+    }
+
+    .tb-btn {
+      padding: 3px 8px;
+      font-size: 10px;
+      font-weight: 600;
+      border-radius: var(--m-radius);
+      border: 1px solid var(--m-border);
+      background: var(--m-surface);
+      color: var(--m-text);
+    }
+
+    .tb-btn.primary {
+      background: var(--m-accent);
+      border-color: var(--m-accent-border);
+      color: var(--m-accent-text);
+    }
+
+    .win-body {
+      display: grid;
+      grid-template-columns: 98px minmax(0, 1fr);
+      background: var(--m-surface);
+      min-height: 175px;
+    }
+
+    .win-sidebar {
+      border-inline-end: 1px solid var(--m-border);
+      background: var(--m-surface-alt);
+      padding: 6px;
+      font-size: 10px;
+    }
+
+    .cat-item {
+      padding: 4px 6px;
+      border-radius: var(--m-radius);
+      color: var(--m-muted);
+      margin-bottom: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .cat-item.active {
+      background: var(--m-row-active);
+      color: var(--m-accent);
+      font-weight: 700;
+    }
+
+    .win-table-wrap {
+      overflow-x: auto;
+    }
+
+    .win-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 10px;
+    }
+
+    .win-table th {
+      text-align: start;
+      padding: 5px 7px;
+      background: var(--m-frame);
+      color: var(--m-muted);
+      border-bottom: 1px solid var(--m-border);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .win-table td {
+      padding: 6px 7px;
+      border-bottom: 1px solid var(--m-border);
+      white-space: nowrap;
+    }
+
+    .win-table tr.alt {
+      background: var(--m-surface-alt);
+    }
+
+    .win-table tr.sel {
+      background: var(--m-row-active);
+    }
+
+    .seg-bar {
+      display: grid;
+      grid-template-columns: repeat(8, 1fr);
+      gap: 1px;
+      height: 8px;
+      background: var(--m-progress-bg);
+      border-radius: 2px;
+      padding: 1px;
+      margin-top: 3px;
+    }
+
+    .seg-fill {
+      background: var(--m-progress);
+      border-radius: 1px;
+    }
+
+    .seg-empty {
+      background: transparent;
+    }
+
+    /* Senior Large Card View inside Desktop Stage when theme-senior is active */
+    .senior-cards {
+      padding: 10px;
+      background: var(--m-frame);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .senior-card {
+      background: var(--m-surface);
+      border: 1px solid var(--m-border);
+      border-radius: var(--m-radius);
+      padding: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .senior-action {
+      background: var(--m-progress);
+      color: #ffffff;
+      border: 0;
+      border-radius: var(--m-radius);
+      padding: 6px 12px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    /* Extension Popup Mockup */
+    .ext-frame {
+      background: var(--m-surface);
+      color: var(--m-text);
+      border: 1px solid var(--m-border);
+      border-radius: var(--m-radius);
+      overflow: hidden;
+    }
+
+    .ext-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 10px;
+      background: var(--m-frame);
+      border-bottom: 1px solid var(--m-border);
+    }
+
+    .ext-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 700;
+      font-size: 12px;
+    }
+
+    .ext-logo {
+      width: 18px;
+      height: 18px;
+      border-radius: 3px;
+      background: var(--m-accent);
+      color: var(--m-accent-text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 10px;
+      font-weight: 800;
+    }
+
+    .ext-body {
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .ext-status {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      border: 1px solid var(--m-border);
+      border-radius: var(--m-radius);
+      background: var(--m-surface-alt);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .ext-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--m-progress);
+      flex-shrink: 0;
+    }
+
+    .ext-btn {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: var(--m-radius);
+      font-size: 11px;
+      font-weight: 600;
+      text-align: center;
+      border: 1px solid var(--m-border);
+      background: var(--m-btn-bg);
+      color: var(--m-text);
+    }
+
+    .ext-btn.primary {
+      background: var(--m-accent);
+      border-color: var(--m-accent-border);
+      color: var(--m-accent-text);
+    }
+  </style>
+</head>
+<body>
+  <div id="app" class="showcase-root" dir="ltr">
+    <div class="controls-bar">
+      <div class="pill-row" id="themePills">
+        <button type="button" class="ctrl-btn active" data-theme="classic">1. Classic</button>
+        <button type="button" class="ctrl-btn" data-theme="fluent">2. Fluent</button>
+        <button type="button" class="ctrl-btn" data-theme="graphite">3. Graphite</button>
+        <button type="button" class="ctrl-btn" data-theme="senior">4. Senior</button>
+      </div>
+      <div class="pill-row">
+        <button type="button" class="ctrl-btn active" id="btnEn" dir="ltr">EN (LTR)</button>
+        <button type="button" class="ctrl-btn" id="btnAr"><bdi dir="rtl">العربية</bdi> <bdi dir="ltr">(RTL)</bdi></button>
+      </div>
+    </div>
+
+    <div class="theme-grid" id="themeGrid">
+      <button type="button" class="theme-card selected" data-theme="classic">
+        <div class="card-head">
+          <span class="card-title" data-i18n="c1Title">1. IDM Classic Windows</span>
+          <span class="swatches">
+            <span class="swatch" style="background:#f0f0f0"></span>
+            <span class="swatch" style="background:#1a6fc4"></span>
+            <span class="swatch" style="background:#2e9e44"></span>
+          </span>
+        </div>
+        <div class="card-desc" data-i18n="c1Desc">Authentic IDM toolbar, crisp 3px borders, steel-blue & green bar.</div>
+        <div class="mini-win" style="background:#ffffff;border-color:#c5ccd6;color:#1b1f23;">
+          <div style="display:flex;justify-content:space-between;font-weight:700;">
+            <span dir="ltr">HMDM</span><span style="color:#1a6fc4;">84%</span>
+          </div>
+          <div class="mini-bar" style="background:#e4e8ee;">
+            <span style="flex:6;background:#2e9e44;"></span>
+            <span style="flex:2;background:transparent;"></span>
+          </div>
+        </div>
+      </button>
+
+      <button type="button" class="theme-card" data-theme="fluent">
+        <div class="card-head">
+          <span class="card-title" data-i18n="c2Title">2. IDM Modern Fluent (Win11)</span>
+          <span class="swatches">
+            <span class="swatch" style="background:#f3f5f8"></span>
+            <span class="swatch" style="background:#0067c0"></span>
+            <span class="swatch" style="background:#107c10"></span>
+          </span>
+        </div>
+        <div class="card-desc" data-i18n="c2Desc">Windows 11 modernized IDM with Mica frame, 6px radii & clean elevation.</div>
+        <div class="mini-win" style="background:#ffffff;border-color:#d5dce4;color:#1c2026;border-radius:6px;">
+          <div style="display:flex;justify-content:space-between;font-weight:700;">
+            <span dir="ltr">HMDM</span><span style="color:#0067c0;">84%</span>
+          </div>
+          <div class="mini-bar" style="background:#e7ecf2;">
+            <span style="flex:6;background:#107c10;"></span>
+            <span style="flex:2;background:transparent;"></span>
+          </div>
+        </div>
+      </button>
+
+      <button type="button" class="theme-card" data-theme="graphite">
+        <div class="card-head">
+          <span class="card-title" data-i18n="c3Title">3. IDM Graphite Dark</span>
+          <span class="swatches">
+            <span class="swatch" style="background:#1e1e1e"></span>
+            <span class="swatch" style="background:#3b9eff"></span>
+            <span class="swatch" style="background:#3fb950"></span>
+          </span>
+        </div>
+        <div class="card-desc" data-i18n="c3Desc">Neutral Win11 dark graphite surfaces (no neon clutter) for night use.</div>
+        <div class="mini-win" style="background:#252526;border-color:#3e3e42;color:#e6e6e6;border-radius:5px;">
+          <div style="display:flex;justify-content:space-between;font-weight:700;">
+            <span dir="ltr">HMDM</span><span style="color:#3b9eff;">84%</span>
+          </div>
+          <div class="mini-bar" style="background:#37373d;">
+            <span style="flex:6;background:#3fb950;"></span>
+            <span style="flex:2;background:transparent;"></span>
+          </div>
+        </div>
+      </button>
+
+      <button type="button" class="theme-card" data-theme="senior">
+        <div class="card-head">
+          <span class="card-title" data-i18n="c4Title">4. Warm Senior Daylight</span>
+          <span class="swatches">
+            <span class="swatch" style="background:#faf8f5"></span>
+            <span class="swatch" style="background:#1d4ed8"></span>
+            <span class="swatch" style="background:#15803d"></span>
+          </span>
+        </div>
+        <div class="card-desc" data-i18n="c4Desc">Warm paper contrast, extra-clear text & large 1-click video cards.</div>
+        <div class="mini-win" style="background:#faf8f5;border-color:#d6d0c4;color:#18181b;border-radius:8px;">
+          <div style="display:flex;justify-content:space-between;font-weight:700;">
+            <span dir="ltr">HMDM</span><span style="color:#15803d;">Ready</span>
+          </div>
+          <div class="mini-bar" style="background:#e5e7eb;">
+            <span style="flex:8;background:#15803d;"></span>
+          </div>
+        </div>
+      </button>
+    </div>
+
+    <div class="stage-box">
+      <div class="stage-meta">
+        <span class="stage-title" id="stageTitle">Live Preview — IDM Classic Windows</span>
+        <span class="stage-hint" data-i18n="stageHint">Click any card above or toggle EN / العربية</span>
+      </div>
+
+      <div id="mockShell" class="mock-shell theme-classic">
+        <div class="stage-grid">
+          <!-- Desktop Mockup -->
+          <div class="win-frame">
+            <div class="win-titlebar">
+              <span dir="ltr">HMDM — Hany Mansi Download Manager</span>
+              <span style="color:var(--m-muted);font-weight:600;" dir="ltr">v0.1.0</span>
+            </div>
+            <div class="win-toolbar">
+              <span class="tb-btn primary" data-i18n="tbAdd">+ Add URL</span>
+              <span class="tb-btn" data-i18n="tbResume">Resume</span>
+              <span class="tb-btn" data-i18n="tbStop">Stop</span>
+              <span class="tb-btn" data-i18n="tbOptions">Options</span>
+            </div>
+
+            <div id="classicBody" class="win-body">
+              <div class="win-sidebar">
+                <div class="cat-item active" data-i18n="catAll">All Downloads</div>
+                <div class="cat-item" data-i18n="catVideo">Video</div>
+                <div class="cat-item" data-i18n="catDocs">Documents</div>
+                <div class="cat-item" data-i18n="catDone">Finished</div>
+              </div>
+              <div class="win-table-wrap">
+                <table class="win-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="colFile">File Name</th>
+                      <th data-i18n="colSize">Size</th>
+                      <th data-i18n="colStatus">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr class="sel">
+                      <td>
+                        <div style="font-weight:600;" dir="ltr">Match_Highlights_720p.mp4</div>
+                        <div class="seg-bar">
+                          <span class="seg-fill"></span><span class="seg-fill"></span>
+                          <span class="seg-fill"></span><span class="seg-fill"></span>
+                          <span class="seg-fill"></span><span class="seg-fill"></span>
+                          <span class="seg-empty"></span><span class="seg-empty"></span>
+                        </div>
+                      </td>
+                      <td dir="ltr">142 MB</td>
+                      <td style="color:var(--m-accent);font-weight:600;" data-i18n="stDownloading">75% • 8.4 MB/s</td>
+                    </tr>
+                    <tr class="alt">
+                      <td dir="ltr">Documentary_Episode_04.mp4</td>
+                      <td dir="ltr">418 MB</td>
+                      <td style="color:var(--m-progress);font-weight:600;" data-i18n="stComplete">Complete</td>
+                    </tr>
+                    <tr>
+                      <td dir="ltr">installer_update_win64.zip</td>
+                      <td dir="ltr">64 MB</td>
+                      <td style="color:var(--m-muted);" data-i18n="stPaused">Paused</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div id="seniorBody" class="senior-cards" style="display:none;">
+              <div class="senior-card">
+                <div>
+                  <div style="font-weight:700;font-size:12px;" data-i18n="srItem1">Documentary Episode 04 (720p)</div>
+                  <div style="font-size:10px;color:var(--m-muted);" data-i18n="srItem1Sub">Saved in Videos\HMDM • Ready to watch</div>
+                </div>
+                <span class="senior-action" data-i18n="srOpen">Open Video</span>
+              </div>
+              <div class="senior-card">
+                <div style="flex:1;">
+                  <div style="font-weight:700;font-size:12px;" data-i18n="srItem2">Match Highlights</div>
+                  <div class="seg-bar">
+                    <span class="seg-fill"></span><span class="seg-fill"></span>
+                    <span class="seg-fill"></span><span class="seg-fill"></span>
+                    <span class="seg-fill"></span><span class="seg-fill"></span>
+                    <span class="seg-empty"></span><span class="seg-empty"></span>
+                  </div>
+                </div>
+                <span style="font-size:11px;font-weight:700;color:var(--m-accent);" dir="ltr">75%</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Extension Popup Mockup -->
+          <div class="ext-frame">
+            <div class="ext-head">
+              <div class="ext-badge">
+                <span class="ext-logo" dir="ltr">H</span>
+                <span dir="ltr">HMDM</span>
+              </div>
+              <span style="font-size:10px;color:var(--m-muted);" data-i18n="extSub">Browser</span>
+            </div>
+            <div class="ext-body">
+              <div class="ext-status">
+                <span class="ext-dot"></span>
+                <span data-i18n="extConnected">Status: Connected</span>
+              </div>
+              <div class="ext-btn primary" data-i18n="extConnect">Connect to HMDM</div>
+              <div class="ext-btn" data-i18n="extPing">Quick Ping</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const COPY = {
+      en: {
+        c1Title: '1. IDM Classic Windows',
+        c1Desc: 'Authentic IDM toolbar, crisp 3px borders, steel-blue & green bar.',
+        c2Title: '2. IDM Modern Fluent (Win11)',
+        c2Desc: 'Windows 11 modernized IDM with Mica frame, 6px radii & clean elevation.',
+        c3Title: '3. IDM Graphite Dark',
+        c3Desc: 'Neutral Win11 dark graphite surfaces (no neon clutter) for night use.',
+        c4Title: '4. Warm Senior Daylight',
+        c4Desc: 'Warm paper contrast, extra-clear text & large 1-click video cards.',
+        stageHint: 'Click any card above or toggle EN / العربية',
+        tbAdd: '+ Add URL',
+        tbResume: 'Resume',
+        tbStop: 'Stop',
+        tbOptions: 'Options',
+        catAll: 'All Downloads',
+        catVideo: 'Video',
+        catDocs: 'Documents',
+        catDone: 'Finished',
+        colFile: 'File Name',
+        colSize: 'Size',
+        colStatus: 'Status',
+        stDownloading: '75% • 8.4 MB/s',
+        stComplete: 'Complete',
+        stPaused: 'Paused',
+        srItem1: 'Documentary Episode 04 (720p)',
+        srItem1Sub: 'Saved in Videos\\HMDM • Ready to watch',
+        srOpen: 'Open Video',
+        srItem2: 'Match Highlights',
+        extSub: 'Browser',
+        extConnected: 'Status: Connected',
+        extConnect: 'Connect to HMDM',
+        extPing: 'Quick Ping',
+        stageNames: {
+          classic: 'Live Preview — 1. IDM Classic Windows',
+          fluent: 'Live Preview — 2. IDM Modern Fluent (Win11)',
+          graphite: 'Live Preview — 3. IDM Graphite Dark',
+          senior: 'Live Preview — 4. Warm Senior Daylight',
+        },
+      },
+      ar: {
+        c1Title: '١. كلاسيك ويندوز (IDM)',
+        c1Desc: 'أقرب شكل لبرنامج IDM الأصلي بحواف دقيقة وأزرق فولاذي وشريط أجزاء أخضر.',
+        c2Title: '٢. ويندوز ١١ الحديث',
+        c2Desc: 'تطوير عصري لشكل IDM بأسلوب ويندوز ١١ وحواف ناعمة 6px.',
+        c3Title: '٣. الداكن الجرافيتي',
+        c3Desc: 'خلفية داكنة متزنة ومريحة للعين ليلًا بدون ألوان صارخة.',
+        c4Title: '٤. النهاري الدافئ لكبار السن',
+        c4Desc: 'خلفية ورقية دافئة وخط واضح وأزرار كبيرة سهلة الاستخدام.',
+        stageHint: 'اضغط على أي تصميم بالأعلى أو بدّل اللغة',
+        tbAdd: '+ إضافة رابط',
+        tbResume: 'استئناف',
+        tbStop: 'إيقاف',
+        tbOptions: 'الإعدادات',
+        catAll: 'كل التحميلات',
+        catVideo: 'فيديو',
+        catDocs: 'مستندات',
+        catDone: 'مكتمل',
+        colFile: 'اسم الملف',
+        colSize: 'الحجم',
+        colStatus: 'الحالة',
+        stDownloading: '75% • 8.4 م.ب/ث',
+        stComplete: 'مكتمل',
+        stPaused: 'متوقف',
+        srItem1: 'الحلقة الرابعة - فيلم وثائقي',
+        srItem1Sub: 'محفوظ في مجلد الفيديو • جاهز للتشغيل',
+        srOpen: 'افتح الفيديو',
+        srItem2: 'ملخص المباراة',
+        extSub: 'إضافة المتصفح',
+        extConnected: 'الحالة: متصل',
+        extConnect: 'الاتصال بالبرنامج',
+        extPing: 'فحص سريع',
+        stageNames: {
+          classic: 'معاينة حية — ١. كلاسيك ويندوز (IDM)',
+          fluent: 'معاينة حية — ٢. ويندوز ١١ الحديث',
+          graphite: 'معاينة حية — ٣. الداكن الجرافيتي',
+          senior: 'معاينة حية — ٤. النهاري الدافئ لكبار السن',
+        },
+      },
+    };
+
+    let currentTheme = 'classic';
+    let currentLang = 'en';
+
+    const appRoot = document.getElementById('app');
+    const mockShell = document.getElementById('mockShell');
+    const stageTitle = document.getElementById('stageTitle');
+    const classicBody = document.getElementById('classicBody');
+    const seniorBody = document.getElementById('seniorBody');
+    const btnEn = document.getElementById('btnEn');
+    const btnAr = document.getElementById('btnAr');
+
+    function render() {
+      const dict = COPY[currentLang];
+      appRoot.dir = currentLang === 'ar' ? 'rtl' : 'ltr';
+      document.documentElement.lang = currentLang;
+
+      mockShell.className = 'mock-shell theme-' + currentTheme;
+      classicBody.style.display = currentTheme === 'senior' ? 'none' : 'grid';
+      seniorBody.style.display = currentTheme === 'senior' ? 'flex' : 'none';
+
+      stageTitle.textContent = dict.stageNames[currentTheme];
+      document.querySelectorAll('[data-i18n]').forEach((el) => {
+        const key = el.getAttribute('data-i18n');
+        if (dict[key]) el.textContent = dict[key];
+      });
+
+      document.querySelectorAll('[data-theme]').forEach((btn) => {
+        const isSel = btn.getAttribute('data-theme') === currentTheme;
+        btn.classList.toggle('active', btn.classList.contains('ctrl-btn') && isSel);
+        btn.classList.toggle('selected', btn.classList.contains('theme-card') && isSel);
+      });
+
+      btnEn.classList.toggle('active', currentLang === 'en');
+      btnAr.classList.toggle('active', currentLang === 'ar');
+    }
+
+    document.querySelectorAll('[data-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        currentTheme = btn.getAttribute('data-theme');
+        render();
+      });
+    });
+
+    btnEn.addEventListener('click', () => {
+      currentLang = 'en';
+      render();
+    });
+    btnAr.addEventListener('click', () => {
+      currentLang = 'ar';
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>

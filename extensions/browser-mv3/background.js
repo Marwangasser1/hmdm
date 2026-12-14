@@ -32,7 +32,11 @@ function ensurePort() {
     const nextPort = chrome.runtime.connectNative(HOST_NAME);
     nextPort.onMessage.addListener((msg) => {
       reconnectMs = 500;
-      updateSessionStatus('connected', JSON.stringify(msg));
+      const detail =
+        msg && msg.app && msg.version
+          ? `${msg.app} v${msg.version}`
+          : (msg && msg.type) || 'ok';
+      updateSessionStatus('connected', detail);
       const resolve = pendingCallbacks.shift();
       if (resolve) resolve({ ok: true, response: msg });
     });
