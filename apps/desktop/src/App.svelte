@@ -3,6 +3,12 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { DICTIONARY, type Lang } from './lib/i18n';
+  import {
+    applyThemePreference,
+    loadInitialTheme,
+    type ThemePreference,
+  } from './lib/theme';
+  import SegmentProgressBar, { type SegmentVisualState } from './lib/SegmentProgressBar.svelte';
 
   interface AppInfo {
     name: string;
@@ -36,6 +42,32 @@
     | { state: 'installed'; version: string; entrypoint_path: string }
     | { state: 'corrupted'; version: string; reason: string };
 
+  interface SegmentView {
+    segment_index: number;
+    state: 'pending' | 'active' | 'completed' | 'failed';
+  }
+
+  interface DownloadItem {
+    id: number;
+    filename: string;
+    url: string;
+    category_id: string | null;
+    status: 'queued' | 'downloading' | 'paused' | 'completed' | 'failed' | 'needs_refresh';
+    total_bytes: number | null;
+    downloaded_bytes: number;
+    segments: SegmentView[];
+  }
+
+  type CategoryFilter =
+    | 'all'
+    | 'video'
+    | 'compressed'
+    | 'documents'
+    | 'music'
+    | 'programs'
+    | 'unfinished'
+    | 'finished';
+
   const LANG_STORAGE_KEY = 'hmdm.lang';
 
   function loadInitialLang(): Lang {
@@ -49,14 +81,39 @@
   }
 
   let lang = $state<Lang>(loadInitialLang());
-  let uiMode = $state<'senior' | 'classic'>('classic');
+  let theme = $state<ThemePreference>(loadInitialTheme());
+  let oneClickDownload = $state(true);
+  let compatH264 = $state(true);
+
+  let selectedCategory = $state<CategoryFilter>('all');
+  let selectedDownloadId = $state<number | null>(null);
+  let showAddUrl = $state(false);
+  let newUrlInput = $state('');
+  let showOptions = $state(false);
+  let showDiagnostics = $state(false);
+
   let appInfo = $state<AppInfo | null>(null);
   let manifest = $state<ToolsManifest | null>(null);
   let toolStatuses = $state<Record<string, ToolStatus>>({});
   let ipcMessages = $state<IpcEventPayload[]>([]);
+  let downloads = $state<DownloadItem[]>([]);
   let errorMsg = $state<string | null>(null);
 
+  const THEME_MODES: ThemePreference[] = ['auto', 'daylight', 'graphite'];
+
   let t = $derived(DICTIONARY[lang]);
+  let primaryCategories = $derived<[CategoryFilter, string][]>([
+    ['all', t.catAll],
+    ['video', t.catVideo],
+    ['compressed', t.catCompressed],
+    ['documents', t.catDocuments],
+    ['music', t.catMusic],
+    ['programs', t.catPrograms],
+  ]);
+  let statusCategories = $derived<[CategoryFilter, string][]>([
+    ['unfinished', t.catUnfinished],
+    ['finished', t.catFinished],
+  ]);
 
   $effect(() => {
     document.documentElement.lang = lang;
@@ -68,6 +125,23 @@
     }
   });
 
+  $effect(() => {
+    applyThemePreference(theme);
+  });
+
+  let filteredDownloads = $derived.by(() => {
+    return downloads.filter((item) => {
+      if (selectedCategory === 'all') return true;
+      if (selectedCategory === 'finished') return item.status === 'completed';
+      if (selectedCategory === 'unfinished') return item.status !== 'completed';
+      return (item.category_id ?? '').toLowerCase() === selectedCategory;
+    });
+  });
+
+  let selectedDownload = $derived(
+    filteredDownloads.find((d) => d.id === selectedDownloadId) ?? null
+  );
+
   function mergeIpcEvents(incoming: IpcEventPayload[]) {
     const byId = new Map<number, IpcEventPayload>();
     for (const item of [...incoming, ...ipcMessages]) {
@@ -76,6 +150,49 @@
     ipcMessages = Array.from(byId.values())
       .sort((a, b) => b.id - a.id)
       .slice(0, 12);
+  }
+
+  function formatBytes(bytes: number | null): string {
+    if (bytes === null || bytes <= 0) return '—';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let val = bytes;
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+  }
+
+  function calcPercent(item: DownloadItem): number {
+    if (item.status === 'completed') return 100;
+    if (!item.total_bytes || item.total_bytes <= 0) return 0;
+    return Math.min(100, (item.downloaded_bytes / item.total_bytes) * 100);
+  }
+
+  function mapSegments(item: DownloadItem): SegmentVisualState[] | undefined {
+    if (!item.segments || item.segments.length === 0) return undefined;
+    return item.segments.map((seg) => {
+      if (seg.state === 'completed') return 'done';
+      if (seg.state === 'active') return 'active';
+      return 'pending';
+    });
+  }
+
+  function formatStatusLabel(status: DownloadItem['status']): string {
+    switch (status) {
+      case 'downloading':
+        return t.statusDownloading;
+      case 'paused':
+        return t.statusPaused;
+      case 'completed':
+        return t.statusCompleted;
+      case 'failed':
+      case 'needs_refresh':
+        return t.statusFailed;
+      default:
+        return t.statusQueued;
+    }
   }
 
   async function refreshBackendInfo() {
@@ -96,6 +213,41 @@
     }
   }
 
+  function handleAddUrlSubmit(event: SubmitEvent) {
+    event.preventDefault();
+    const trimmed = newUrlInput.trim();
+    if (!trimmed) return;
+    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+      errorMsg = 'URL must start with http:// or https://';
+      return;
+    }
+    errorMsg = null;
+    const rawName = trimmed.split('/').pop()?.split('?')[0] || 'download.bin';
+    const nextId = (downloads[0]?.id ?? 0) + 1;
+    downloads = [
+      {
+        id: nextId,
+        filename: rawName,
+        url: trimmed,
+        category_id: 'video',
+        status: 'queued',
+        total_bytes: null,
+        downloaded_bytes: 0,
+        segments: [],
+      },
+      ...downloads,
+    ];
+    selectedDownloadId = nextId;
+    newUrlInput = '';
+    showAddUrl = false;
+  }
+
+  function handleDeleteSelected() {
+    if (selectedDownloadId === null) return;
+    downloads = downloads.filter((d) => d.id !== selectedDownloadId);
+    selectedDownloadId = null;
+  }
+
   onMount(() => {
     void refreshBackendInfo();
     const unlistenPromise = listen<IpcEventPayload>('hmdm://ipc-message', (event) => {
@@ -107,180 +259,469 @@
   });
 </script>
 
-<main class="min-h-screen bg-[#f0f2f5] text-[#1f2328]">
-  <header class="border-b border-[#c8ced8] bg-[#ffffff] px-5 py-3 shadow-xs">
-    <div class="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3">
-      <div class="flex items-center gap-3">
-        <div class="flex h-9 w-9 items-center justify-center rounded border border-[#155ca3] bg-[#1a6fc4] text-sm font-bold text-white">
+<main class="flex min-h-screen flex-col bg-[var(--hmdm-frame)] text-[var(--hmdm-text)]">
+  <!-- Header -->
+  <header class="border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-4 py-2.5">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-2.5">
+        <div
+          class="flex h-8 w-8 items-center justify-center rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] text-sm font-bold text-[var(--hmdm-accent-text)]"
+        >
           <bdi dir="ltr">H</bdi>
         </div>
         <div>
           <div class="flex items-center gap-2">
-            <h1 class="text-lg font-bold tracking-tight text-[#0f172a]">
+            <h1 class="text-base font-bold leading-tight">
               <bdi dir="ltr">{appInfo ? appInfo.name : 'HMDM'}</bdi>
             </h1>
             {#if appInfo}
-              <span class="rounded border border-[#d0d7de] bg-[#f6f8fa] px-1.5 py-0.5 text-[11px] font-medium text-[#57606a]">
+              <span
+                class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--hmdm-text-muted)]"
+              >
                 <bdi dir="ltr">v{appInfo.version}</bdi>
               </span>
             {/if}
           </div>
-          <p class="text-xs text-[#57606a]">{t.subtitle}</p>
+          <p class="text-[11px] text-[var(--hmdm-text-muted)]">{t.subtitle}</p>
         </div>
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        <div class="inline-flex overflow-hidden rounded border border-[#c8ced8] bg-[#f6f8fa]" role="group">
+        <!-- Theme Selector -->
+        <div
+          class="inline-flex overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)]"
+          role="group"
+          aria-label="Theme"
+        >
+          {#each THEME_MODES as mode}
+            <button
+              type="button"
+              class="px-2.5 py-1 text-[11px] font-semibold transition {theme === mode
+                ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+                : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
+              onclick={() => (theme = mode)}
+            >
+              {mode === 'auto' ? t.themeAuto : mode === 'daylight' ? t.themeDaylight : t.themeGraphite}
+            </button>
+          {/each}
+        </div>
+
+        <!-- Language Selector -->
+        <div
+          class="inline-flex overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)]"
+          role="group"
+          aria-label="Language"
+        >
           <button
             type="button"
-            class="px-2.5 py-1 text-xs font-semibold transition {lang === 'en'
-              ? 'bg-[#1a6fc4] text-white'
-              : 'text-[#475569] hover:bg-[#e8edf3]'}"
+            class="px-2.5 py-1 text-[11px] font-semibold transition {lang === 'en'
+              ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+              : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
             onclick={() => (lang = 'en')}
           >
             <bdi dir="ltr">EN</bdi>
           </button>
           <button
             type="button"
-            class="px-2.5 py-1 text-xs font-semibold transition {lang === 'ar'
-              ? 'bg-[#1a6fc4] text-white'
-              : 'text-[#475569] hover:bg-[#e8edf3]'}"
+            class="px-2.5 py-1 text-[11px] font-semibold transition {lang === 'ar'
+              ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+              : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
             onclick={() => (lang = 'ar')}
           >
             العربية
-          </button>
-        </div>
-
-        <div class="inline-flex overflow-hidden rounded border border-[#c8ced8] bg-[#f6f8fa]" role="group">
-          <button
-            type="button"
-            class="px-3 py-1 text-xs font-semibold transition {uiMode === 'classic'
-              ? 'bg-[#1a6fc4] text-white'
-              : 'text-[#475569] hover:bg-[#e8edf3]'}"
-            onclick={() => (uiMode = 'classic')}
-          >
-            {t.classicMode}
-          </button>
-          <button
-            type="button"
-            class="px-3 py-1 text-xs font-semibold transition {uiMode === 'senior'
-              ? 'bg-[#16a34a] text-white'
-              : 'text-[#475569] hover:bg-[#e8edf3]'}"
-            onclick={() => (uiMode = 'senior')}
-          >
-            {t.seniorMode}
           </button>
         </div>
       </div>
     </div>
   </header>
 
-  <div class="mx-auto max-w-5xl p-5">
-    {#if errorMsg}
-      <div class="mb-4 rounded border border-[#fecaca] bg-[#fef2f2] px-3 py-2.5 text-sm text-[#991b1b]">
-        {errorMsg}
+  <!-- IDM Classic Toolbar -->
+  <nav
+    class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-4 py-2"
+    aria-label="Toolbar"
+  >
+    <div class="flex flex-wrap items-center gap-1.5">
+      <!-- Add URL -->
+      <button
+        type="button"
+        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+        onclick={() => (showAddUrl = !showAddUrl)}
+      >
+        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" fill="var(--hmdm-accent-soft)" stroke="var(--hmdm-accent)" stroke-width="1.6" />
+          <path d="M12 8v8M8 12h8" stroke="var(--hmdm-accent)" stroke-width="1.8" stroke-linecap="round" />
+        </svg>
+        <span>{t.tbAddUrl}</span>
+      </button>
+
+      <!-- Resume -->
+      <button
+        type="button"
+        disabled={!selectedDownload}
+        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-45 disabled:pointer-events-none"
+      >
+        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <polygon points="7,5 19,12 7,19" fill="var(--hmdm-seg-done-soft)" stroke="var(--hmdm-seg-done)" stroke-width="1.6" stroke-linejoin="round" />
+        </svg>
+        <span>{t.tbResume}</span>
+      </button>
+
+      <!-- Stop -->
+      <button
+        type="button"
+        disabled={!selectedDownload}
+        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-45 disabled:pointer-events-none"
+      >
+        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="6" y="6" width="12" height="12" rx="2" fill="var(--hmdm-surface-subtle)" stroke="var(--hmdm-warning)" stroke-width="1.6" />
+        </svg>
+        <span>{t.tbStop}</span>
+      </button>
+
+      <!-- Delete -->
+      <button
+        type="button"
+        disabled={!selectedDownload}
+        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-45 disabled:pointer-events-none"
+        onclick={handleDeleteSelected}
+      >
+        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" fill="var(--hmdm-danger-soft)" stroke="var(--hmdm-danger)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span>{t.tbDelete}</span>
+      </button>
+
+      <!-- Options -->
+      <button
+        type="button"
+        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+        onclick={() => (showOptions = !showOptions)}
+      >
+        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="3" fill="var(--hmdm-accent-soft)" stroke="var(--hmdm-accent)" stroke-width="1.6" />
+          <path d="M12 4v2.2M12 17.8V20M4 12h2.2M17.8 12H20M6.3 6.3l1.6 1.6M16.1 16.1l1.6 1.6M17.7 6.3l-1.6 1.6M7.9 16.1l-1.6 1.6" stroke="var(--hmdm-text-muted)" stroke-width="1.6" stroke-linecap="round" />
+        </svg>
+        <span>{t.tbOptions}</span>
+      </button>
+    </div>
+
+    <!-- 1-Click Instant Mode Status Pill -->
+    <button
+      type="button"
+      class="inline-flex items-center gap-2 rounded-[var(--hmdm-radius)] border px-3 py-1.5 text-xs font-semibold transition {oneClickDownload
+        ? 'border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] text-[var(--hmdm-seg-done)]'
+        : 'border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] text-[var(--hmdm-text-muted)]'}"
+      onclick={() => (showOptions = true)}
+    >
+      <span
+        class="h-2 w-2 rounded-full"
+        style:background-color={oneClickDownload ? 'var(--hmdm-seg-done)' : 'var(--hmdm-text-muted)'}
+      ></span>
+      <span>{oneClickDownload ? t.instantPillOn : t.instantPillOff}</span>
+    </button>
+  </nav>
+
+  {#if errorMsg}
+    <div
+      class="mx-4 mt-3 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] px-3 py-2 text-xs text-[var(--hmdm-danger)]"
+    >
+      {errorMsg}
+    </div>
+  {/if}
+
+  {#if showAddUrl}
+    <form
+      class="mx-4 mt-3 flex flex-wrap items-center gap-2 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-3"
+      onsubmit={handleAddUrlSubmit}
+    >
+      <label class="text-xs font-bold" for="addUrlField">{t.addUrlTitle}</label>
+      <input
+        id="addUrlField"
+        type="url"
+        dir="ltr"
+        bind:value={newUrlInput}
+        placeholder={t.addUrlPlaceholder}
+        class="min-w-[240px] flex-1 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+      />
+      <button
+        type="submit"
+        class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-3 py-1.5 text-xs font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)]"
+      >
+        {t.addUrlSubmit}
+      </button>
+      <button
+        type="button"
+        class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-3 py-1.5 text-xs font-semibold text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]"
+        onclick={() => (showAddUrl = false)}
+      >
+        {t.cancelBtn}
+      </button>
+    </form>
+  {/if}
+
+  <!-- Main IDM Split Workspace -->
+  <div class="mx-4 mt-3 flex flex-1 flex-col overflow-hidden rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] md:flex-row">
+    <!-- Categories Sidebar -->
+    <aside class="w-full shrink-0 border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5 md:w-48 md:border-b-0 md:border-e">
+      <div class="mb-2 px-2 text-[11px] font-bold uppercase tracking-wide text-[var(--hmdm-text-muted)]">
+        {t.categoriesHeading}
+      </div>
+      <ul class="space-y-0.5 text-xs">
+        {#each primaryCategories as [id, label]}
+          <li>
+            <button
+              type="button"
+              class="w-full rounded-[var(--hmdm-radius-sm)] px-2.5 py-1.5 text-start font-medium transition {selectedCategory === id
+                ? 'bg-[var(--hmdm-accent-soft)] font-bold text-[var(--hmdm-accent)]'
+                : 'text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]'}"
+              onclick={() => (selectedCategory = id)}
+            >
+              {label}
+            </button>
+          </li>
+        {/each}
+      </ul>
+      <div class="my-2 border-t border-[var(--hmdm-border)]"></div>
+      <ul class="space-y-0.5 text-xs">
+        {#each statusCategories as [id, label]}
+          <li>
+            <button
+              type="button"
+              class="w-full rounded-[var(--hmdm-radius-sm)] px-2.5 py-1.5 text-start font-medium transition {selectedCategory === id
+                ? 'bg-[var(--hmdm-accent-soft)] font-bold text-[var(--hmdm-accent)]'
+                : 'text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]'}"
+              onclick={() => (selectedCategory = id)}
+            >
+              {label}
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </aside>
+
+    <!-- Downloads Table Area -->
+    <div class="flex min-w-0 flex-1 flex-col">
+      <div class="overflow-x-auto">
+        <table class="w-full border-collapse text-xs">
+          <thead>
+            <tr class="border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] text-[var(--hmdm-text-muted)]">
+              <th class="px-3 py-2 text-start font-semibold">{t.colFileName}</th>
+              <th class="px-3 py-2 text-start font-semibold">{t.colSize}</th>
+              <th class="min-w-[170px] px-3 py-2 text-start font-semibold">{t.colProgress}</th>
+              <th class="px-3 py-2 text-start font-semibold">{t.colSpeed}</th>
+              <th class="px-3 py-2 text-start font-semibold">{t.colTimeLeft}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each filteredDownloads as item}
+              {@const pct = calcPercent(item)}
+              <tr
+                class="cursor-pointer border-b border-[var(--hmdm-border-subtle)] transition {selectedDownloadId === item.id
+                  ? 'bg-[var(--hmdm-accent-soft)]'
+                  : 'hover:bg-[var(--hmdm-surface-subtle)]'}"
+                onclick={() => (selectedDownloadId = item.id)}
+              >
+                <td class="max-w-[260px] truncate px-3 py-2 font-semibold">
+                  <bdi dir="ltr">{item.filename}</bdi>
+                </td>
+                <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">
+                  <bdi dir="ltr">{formatBytes(item.total_bytes)}</bdi>
+                </td>
+                <td class="px-3 py-2">
+                  <div class="flex flex-col gap-1">
+                    <SegmentProgressBar segments={mapSegments(item)} percent={pct} />
+                    <span class="text-[11px] font-medium text-[var(--hmdm-text-muted)]">
+                      {formatStatusLabel(item.status)} (<bdi dir="ltr">{pct.toFixed(0)}%</bdi>)
+                    </span>
+                  </div>
+                </td>
+                <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">—</td>
+                <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">—</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+
+      {#if filteredDownloads.length === 0}
+        <div class="flex flex-1 flex-col items-center justify-center p-6 text-center">
+          <p class="text-sm font-bold text-[var(--hmdm-text)]">{t.emptyTitle}</p>
+          <p class="mt-1 max-w-md text-xs text-[var(--hmdm-text-muted)]">{t.emptyDesc}</p>
+
+          <!-- Authentic IDM Segmented Progress Legend -->
+          <div class="mt-5 w-full max-w-md rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3 text-start">
+            <div class="mb-2 text-[11px] font-bold text-[var(--hmdm-text-muted)]">{t.legendHeading}</div>
+            <SegmentProgressBar
+              segments={['done', 'done', 'done', 'done', 'active', 'active', 'pending', 'pending', 'pending', 'pending']}
+              percent={60}
+            />
+            <div class="mt-2.5 flex flex-wrap items-center gap-4 text-[11px] text-[var(--hmdm-text-muted)]">
+              <span class="inline-flex items-center gap-1.5">
+                <span class="h-2.5 w-2.5 rounded-[2px]" style="background-color: var(--hmdm-seg-done)"></span>
+                {t.legendDone}
+              </span>
+              <span class="inline-flex items-center gap-1.5">
+                <span class="h-2.5 w-2.5 rounded-[2px]" style="background-color: var(--hmdm-seg-active)"></span>
+                {t.legendActive}
+              </span>
+              <span class="inline-flex items-center gap-1.5">
+                <span class="h-2.5 w-2.5 rounded-[2px]" style="background-color: var(--hmdm-seg-track)"></span>
+                {t.legendPending}
+              </span>
+            </div>
+          </div>
+        </div>
+      {/if}
+    </div>
+  </div>
+
+  <!-- Collapsible Bottom Diagnostics & Managed Tools Strip -->
+  <footer class="mx-4 my-3 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]">
+    <button
+      type="button"
+      class="flex w-full items-center justify-between px-4 py-2 text-xs font-bold text-[var(--hmdm-text-muted)] hover:text-[var(--hmdm-text)]"
+      onclick={() => (showDiagnostics = !showDiagnostics)}
+    >
+      <span>{t.diagToggle}</span>
+      <span dir="ltr">{showDiagnostics ? '▲' : '▼'}</span>
+    </button>
+
+    {#if showDiagnostics}
+      <div class="grid gap-4 border-t border-[var(--hmdm-border)] p-4 md:grid-cols-2">
+        <div>
+          <div class="mb-2 flex items-center justify-between">
+            <h2 class="text-xs font-bold">{t.ipcHeading}</h2>
+            <button
+              type="button"
+              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)]"
+              onclick={refreshBackendInfo}
+            >
+              {t.refreshBtn}
+            </button>
+          </div>
+          {#if appInfo}
+            <p class="mb-2 text-[11px] text-[var(--hmdm-text-muted)]">
+              {t.pipeLabel}:
+              <code class="rounded bg-[var(--hmdm-surface-subtle)] px-1.5 py-0.5 text-[var(--hmdm-accent)]">
+                <bdi dir="ltr">{appInfo.pipe_name}</bdi>
+              </code>
+            </p>
+          {/if}
+          {#if ipcMessages.length === 0}
+            <p class="rounded-[var(--hmdm-radius-sm)] border border-dashed border-[var(--hmdm-border)] p-3 text-center text-[11px] text-[var(--hmdm-text-muted)]">
+              {t.waitingIpc}
+            </p>
+          {:else}
+            <ul class="space-y-1.5">
+              {#each ipcMessages as msg}
+                <li class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-2.5 py-1.5 text-[11px]">
+                  <div class="font-semibold text-[var(--hmdm-seg-done)]">
+                    {t.messageFrom}: <bdi dir="ltr">{msg.source}</bdi>
+                  </div>
+                  {#if msg.tab_url}
+                    <div class="truncate text-[var(--hmdm-text-muted)]">
+                      <bdi dir="ltr">{msg.tab_url}</bdi>
+                    </div>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+
+        <div>
+          <h2 class="mb-2 text-xs font-bold">{t.toolsHeading}</h2>
+          {#if manifest}
+            <ul class="space-y-1.5 text-[11px]">
+              {#each Object.entries(manifest.tools) as [name, tool]}
+                {@const st = toolStatuses[name]}
+                <li class="flex items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5">
+                  <div>
+                    <span class="font-bold"><bdi dir="ltr">{name}</bdi></span>
+                    <span class="mx-1 text-[var(--hmdm-text-muted)]"><bdi dir="ltr">{tool.version}</bdi></span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    {#if st?.state === 'installed'}
+                      <span class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-1.5 py-0.5 font-semibold text-[var(--hmdm-seg-done)]">
+                        {t.toolInstalled}
+                      </span>
+                    {:else if st?.state === 'corrupted'}
+                      <span
+                        class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] px-1.5 py-0.5 font-semibold text-[var(--hmdm-danger)]"
+                        title={st.reason}
+                      >
+                        {t.toolCorrupted}
+                      </span>
+                    {:else}
+                      <span class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-1.5 py-0.5 text-[var(--hmdm-text-muted)]">
+                        {t.toolMissing}
+                      </span>
+                    {/if}
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="text-[11px] text-[var(--hmdm-text-muted)]">{t.loadingTools}</p>
+          {/if}
+        </div>
       </div>
     {/if}
+  </footer>
 
-    <section class="grid gap-4 md:grid-cols-2">
-      <div class="rounded border border-[#c8ced8] bg-[#ffffff] p-4 shadow-2xs">
-        <div class="flex items-center justify-between border-b border-[#e5e9f0] pb-2.5">
-          <h2 class="text-sm font-bold text-[#0f172a]">{t.ipcHeading}</h2>
+  <!-- Options Modal -->
+  {#if showOptions}
+    <div
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="optionsModalTitle"
+    >
+      <div class="w-full max-w-md rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-4 shadow-lg">
+        <div class="mb-3 flex items-center justify-between border-b border-[var(--hmdm-border)] pb-2">
+          <h2 id="optionsModalTitle" class="text-sm font-bold">{t.optionsTitle}</h2>
           <button
             type="button"
-            class="rounded border border-[#c8ced8] bg-[#f6f8fa] px-2.5 py-1 text-xs font-semibold text-[#1f2328] hover:bg-[#eaeef3]"
-            onclick={refreshBackendInfo}
+            class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] px-2 py-0.5 text-xs hover:bg-[var(--hmdm-surface-hover)]"
+            onclick={() => (showOptions = false)}
           >
-            {t.refreshBtn}
+            {t.closeBtn}
           </button>
         </div>
 
-        {#if appInfo}
-          <p class="mt-2.5 text-xs text-[#57606a]">
-            {t.pipeLabel}:
-            <code class="rounded bg-[#f6f8fa] px-1.5 py-0.5 text-[11px] text-[#1a6fc4] border border-[#e5e9f0]">
-              <bdi dir="ltr">{appInfo.pipe_name}</bdi>
-            </code>
-          </p>
-        {/if}
+        <div class="space-y-3 text-xs">
+          <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
+            <input
+              type="checkbox"
+              class="mt-0.5 accent-[var(--hmdm-accent)]"
+              bind:checked={oneClickDownload}
+            />
+            <div>
+              <div class="font-bold">{t.optOneClickTitle}</div>
+              <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optOneClickDesc}</div>
+            </div>
+          </label>
 
-        {#if ipcMessages.length === 0}
-          <p class="mt-3 rounded border border-dashed border-[#c8ced8] bg-[#f8fafc] p-4 text-center text-xs text-[#57606a]">
-            {t.waitingIpc}
-          </p>
-        {:else}
-          <ul class="mt-3 space-y-2">
-            {#each ipcMessages as msg}
-              <li class="rounded border border-[#bbf7d0] bg-[#f0fdf4] px-3 py-2 text-xs">
-                <div class="font-semibold text-[#166534]">
-                  {t.messageFrom}: <bdi dir="ltr">{msg.source}</bdi>
-                </div>
-                {#if msg.tab_url}
-                  <div class="mt-1 truncate text-[11px] text-[#334155]">
-                    <bdi dir="ltr">{msg.tab_url}</bdi>
-                  </div>
-                {/if}
-              </li>
-            {/each}
-          </ul>
-        {/if}
+          <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
+            <input
+              type="checkbox"
+              class="mt-0.5 accent-[var(--hmdm-accent)]"
+              bind:checked={compatH264}
+            />
+            <div>
+              <div class="font-bold">{t.optCompatTitle}</div>
+              <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optCompatDesc}</div>
+            </div>
+          </label>
+
+          <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-frame)] px-3 py-2 text-[11px]">
+            <span class="font-bold">{t.optSummaryLabel}:</span>
+            <span class="text-[var(--hmdm-text-muted)]">
+              {oneClickDownload ? t.optSummaryEnabled : t.optSummaryDisabled}
+            </span>
+          </div>
+        </div>
       </div>
-
-      <div class="rounded border border-[#c8ced8] bg-[#ffffff] p-4 shadow-2xs">
-        <div class="border-b border-[#e5e9f0] pb-2.5">
-          <h2 class="text-sm font-bold text-[#0f172a]">{t.toolsHeading}</h2>
-        </div>
-        {#if manifest}
-          <ul class="mt-3 space-y-2 text-xs">
-            {#each Object.entries(manifest.tools) as [name, tool]}
-              {@const st = toolStatuses[name]}
-              <li class="flex items-center justify-between gap-2 rounded border border-[#e5e9f0] bg-[#f8fafc] px-3 py-2">
-                <div class="min-w-0">
-                  <span class="font-bold text-[#0f172a]"><bdi dir="ltr">{name}</bdi></span>
-                  <span class="mx-1.5 text-[#57606a]"><bdi dir="ltr">{tool.version}</bdi></span>
-                </div>
-                <div class="flex items-center gap-2 shrink-0">
-                  {#if st?.state === 'installed'}
-                    <span class="rounded border border-[#bbf7d0] bg-[#f0fdf4] px-2 py-0.5 text-[11px] font-semibold text-[#166534]">
-                      {t.toolInstalled}
-                    </span>
-                  {:else if st?.state === 'corrupted'}
-                    <span
-                      class="rounded border border-[#fecaca] bg-[#fef2f2] px-2 py-0.5 text-[11px] font-semibold text-[#991b1b]"
-                      title={st.reason}
-                    >
-                      {t.toolCorrupted}
-                    </span>
-                  {:else}
-                    <span class="rounded border border-[#d0d7de] bg-[#ffffff] px-2 py-0.5 text-[11px] font-medium text-[#57606a]">
-                      {t.toolMissing}
-                    </span>
-                  {/if}
-                  <span class="font-mono text-[11px] text-[#64748b]">
-                    <bdi dir="ltr">{tool.sha256.slice(0, 10)}…</bdi>
-                  </span>
-                </div>
-              </li>
-            {/each}
-          </ul>
-        {:else}
-          <p class="mt-3 text-xs text-[#57606a]">{t.loadingTools}</p>
-        {/if}
-      </div>
-    </section>
-
-    <section class="mt-4 rounded border border-[#c8ced8] bg-[#ffffff] p-4 shadow-2xs">
-      {#if uiMode === 'senior'}
-        <div class="py-2 text-center">
-          <p class="text-base font-bold text-[#0f172a]">{t.seniorBannerTitle}</p>
-          <p class="mt-1.5 text-xs text-[#57606a]">{t.seniorBannerDesc}</p>
-        </div>
-      {:else}
-        <div class="text-xs text-[#334155]">
-          <span class="font-bold text-[#1a6fc4]">{t.classicShellTag}:</span>
-          {t.classicShellDesc}
-        </div>
-      {/if}
-    </section>
-  </div>
+    </div>
+  {/if}
 </main>

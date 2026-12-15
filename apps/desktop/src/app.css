@@ -1,11 +1,89 @@
 @import "tailwindcss";
 
-:root {
+:root,
+:root[data-theme="daylight"],
+:root[data-theme="auto"] {
   color-scheme: light;
+  --hmdm-radius-sm: 5px;
+  --hmdm-radius: 6px;
+  --hmdm-frame: #faf8f5;
+  --hmdm-surface: #ffffff;
+  --hmdm-surface-subtle: #f4f1ea;
+  --hmdm-surface-hover: #eae4d8;
+  --hmdm-border: #d6d0c4;
+  --hmdm-border-subtle: #e7e2d8;
+  --hmdm-text: #18181b;
+  --hmdm-text-muted: #52525b;
+  --hmdm-accent: #1d4ed8;
+  --hmdm-accent-hover: #1e40af;
+  --hmdm-accent-soft: #eff6ff;
+  --hmdm-accent-text: #ffffff;
+  --hmdm-seg-done: #15803d;
+  --hmdm-seg-done-soft: #f0fdf4;
+  --hmdm-seg-done-border: #bbf7d0;
+  --hmdm-seg-active: #1d4ed8;
+  --hmdm-seg-track: #e5e1d8;
+  --hmdm-danger: #dc2626;
+  --hmdm-danger-soft: #fef2f2;
+  --hmdm-danger-border: #fecaca;
+  --hmdm-warning: #d97706;
+}
+
+:root[data-theme="graphite"] {
+  color-scheme: dark;
+  --hmdm-frame: #1e1e1e;
+  --hmdm-surface: #252526;
+  --hmdm-surface-subtle: #2d2d30;
+  --hmdm-surface-hover: #36363b;
+  --hmdm-border: #3e3e42;
+  --hmdm-border-subtle: #323236;
+  --hmdm-text: #e6e6e6;
+  --hmdm-text-muted: #a0a0a6;
+  --hmdm-accent: #3b9eff;
+  --hmdm-accent-hover: #2589eb;
+  --hmdm-accent-soft: #223247;
+  --hmdm-accent-text: #ffffff;
+  --hmdm-seg-done: #3fb950;
+  --hmdm-seg-done-soft: #172b1d;
+  --hmdm-seg-done-border: #284e34;
+  --hmdm-seg-active: #3b9eff;
+  --hmdm-seg-track: #37373d;
+  --hmdm-danger: #f87171;
+  --hmdm-danger-soft: #311a1a;
+  --hmdm-danger-border: #5c2a2a;
+  --hmdm-warning: #f59e0b;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"] {
+    color-scheme: dark;
+    --hmdm-frame: #1e1e1e;
+    --hmdm-surface: #252526;
+    --hmdm-surface-subtle: #2d2d30;
+    --hmdm-surface-hover: #36363b;
+    --hmdm-border: #3e3e42;
+    --hmdm-border-subtle: #323236;
+    --hmdm-text: #e6e6e6;
+    --hmdm-text-muted: #a0a0a6;
+    --hmdm-accent: #3b9eff;
+    --hmdm-accent-hover: #2589eb;
+    --hmdm-accent-soft: #223247;
+    --hmdm-accent-text: #ffffff;
+    --hmdm-seg-done: #3fb950;
+    --hmdm-seg-done-soft: #172b1d;
+    --hmdm-seg-done-border: #284e34;
+    --hmdm-seg-active: #3b9eff;
+    --hmdm-seg-track: #37373d;
+    --hmdm-danger: #f87171;
+    --hmdm-danger-soft: #311a1a;
+    --hmdm-danger-border: #5c2a2a;
+    --hmdm-warning: #f59e0b;
+  }
 }
 
 body {
-  background-color: #f0f2f5;
-  color: #1f2328;
+  margin: 0;
+  background-color: var(--hmdm-frame);
+  color: var(--hmdm-text);
   font-family: "Segoe UI", Tahoma, Arial, sans-serif;
 }

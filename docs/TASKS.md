@@ -37,8 +37,8 @@
   - [ ] تصفية إعلانات pre-roll (`.m3u8` > 5 دقائق يفوز) + كشف **DRM** برسالة عربية واضحة + كشف الترجمات `.vtt`/`.srt`.
 - [ ] **1.6 Desktop UI (Svelte 5 + Tailwind) & Installer:**
   - [ ] **Tray + Lifecycle:** `prevent_exit()`, تدمير النافذة المخفية بعد 60s, ضغط الأحداث `4–10 Hz` عبر `Channel`.
-  - [ ] **Senior Mode (الافتراضي):** معالج عربي أول مرة + بطاقات كبيرة + Windows Toast تفاعلي (`"افتح الفيديو"`) + زر **"نسخ تقرير تشخيصي"**.
-  - [ ] **Classic Table:** جدول أساسي للتحميلات في النافذة الرئيسية.
+  - [ ] **Unified IDM Classic Workspace:** شريط أدوات IDM بأيقونات SVG، شجرة التصنيفات، جدول التحميلات بشريط الأجزاء المقسّم، ثيمات **Warm Daylight / Graphite Dark / Auto**، ومحول لغة `EN (LTR)` / `العربية (RTL)`.
+  - [ ] **1-Click Instant Download Setting:** خيار إعدادات للتحميل الفوري بضغطة واحدة بدون نوافذ (مع إشعار Windows Toast `"افتح الفيديو"` وزر **"نسخ تقرير تشخيصي"**).
   - [ ] **NSIS Per-User Installer + Tauri Updater:** تسجيل `HKCU` Native Messaging + External Extension + Autostart بدون Admin.
 - [ ] **Exit Check:** الجد يحمل فيديو YouTube وفيديو Facebook وحلقة HLS بضغطة واحدة، والملفات تعمل بالصوت والصورة على مشغل Windows الافتراضي.
 

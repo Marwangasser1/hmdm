@@ -1,207 +1,342 @@
 <!doctype html>
-<html lang="en" dir="ltr">
+<html lang="en" dir="ltr" data-theme="auto">
 <head>
   <meta charset="UTF-8" />
   <title>HMDM</title>
   <style>
+    :root,
+    :root[data-theme="daylight"],
+    :root[data-theme="auto"] {
+      color-scheme: light;
+      --hmdm-radius-sm: 5px;
+      --hmdm-radius: 6px;
+      --hmdm-frame: #faf8f5;
+      --hmdm-surface: #ffffff;
+      --hmdm-surface-subtle: #f4f1ea;
+      --hmdm-surface-hover: #eae4d8;
+      --hmdm-border: #d6d0c4;
+      --hmdm-border-subtle: #e7e2d8;
+      --hmdm-text: #18181b;
+      --hmdm-text-muted: #52525b;
+      --hmdm-accent: #1d4ed8;
+      --hmdm-accent-hover: #1e40af;
+      --hmdm-accent-soft: #eff6ff;
+      --hmdm-accent-text: #ffffff;
+      --hmdm-seg-done: #15803d;
+      --hmdm-seg-done-soft: #f0fdf4;
+      --hmdm-seg-done-border: #bbf7d0;
+      --hmdm-seg-active: #1d4ed8;
+      --hmdm-seg-track: #e5e1d8;
+      --hmdm-danger: #dc2626;
+      --hmdm-danger-soft: #fef2f2;
+      --hmdm-danger-border: #fecaca;
+      --hmdm-warning: #d97706;
+    }
+
+    :root[data-theme="graphite"] {
+      color-scheme: dark;
+      --hmdm-frame: #1e1e1e;
+      --hmdm-surface: #252526;
+      --hmdm-surface-subtle: #2d2d30;
+      --hmdm-surface-hover: #36363b;
+      --hmdm-border: #3e3e42;
+      --hmdm-border-subtle: #323236;
+      --hmdm-text: #e6e6e6;
+      --hmdm-text-muted: #a0a0a6;
+      --hmdm-accent: #3b9eff;
+      --hmdm-accent-hover: #2589eb;
+      --hmdm-accent-soft: #223247;
+      --hmdm-accent-text: #ffffff;
+      --hmdm-seg-done: #3fb950;
+      --hmdm-seg-done-soft: #172b1d;
+      --hmdm-seg-done-border: #284e34;
+      --hmdm-seg-active: #3b9eff;
+      --hmdm-seg-track: #37373d;
+      --hmdm-danger: #f87171;
+      --hmdm-danger-soft: #311a1a;
+      --hmdm-danger-border: #5c2a2a;
+      --hmdm-warning: #f59e0b;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root[data-theme="auto"] {
+        color-scheme: dark;
+        --hmdm-frame: #1e1e1e;
+        --hmdm-surface: #252526;
+        --hmdm-surface-subtle: #2d2d30;
+        --hmdm-surface-hover: #36363b;
+        --hmdm-border: #3e3e42;
+        --hmdm-border-subtle: #323236;
+        --hmdm-text: #e6e6e6;
+        --hmdm-text-muted: #a0a0a6;
+        --hmdm-accent: #3b9eff;
+        --hmdm-accent-hover: #2589eb;
+        --hmdm-accent-soft: #223247;
+        --hmdm-accent-text: #ffffff;
+        --hmdm-seg-done: #3fb950;
+        --hmdm-seg-done-soft: #172b1d;
+        --hmdm-seg-done-border: #284e34;
+        --hmdm-seg-active: #3b9eff;
+        --hmdm-seg-track: #37373d;
+        --hmdm-danger: #f87171;
+        --hmdm-danger-soft: #311a1a;
+        --hmdm-danger-border: #5c2a2a;
+        --hmdm-warning: #f59e0b;
+      }
+    }
+
     * {
       box-sizing: border-box;
     }
+
     body {
-      width: 320px;
+      width: 344px;
       margin: 0;
-      background: #ffffff;
-      color: #1f2328;
+      background: var(--hmdm-surface);
+      color: var(--hmdm-text);
       font-family: "Segoe UI", Tahoma, Arial, sans-serif;
       font-size: 13px;
       line-height: 1.45;
     }
+
     .header {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
       padding: 10px 12px;
-      background: #f3f5f8;
-      border-bottom: 1px solid #d0d7de;
+      background: var(--hmdm-frame);
+      border-bottom: 1px solid var(--hmdm-border);
     }
+
     .brand {
       display: flex;
       align-items: center;
       gap: 8px;
       min-width: 0;
     }
+
     .brand-icon {
       width: 24px;
       height: 24px;
-      border-radius: 4px;
+      border-radius: var(--hmdm-radius-sm);
       flex-shrink: 0;
     }
+
     .brand-text {
       display: flex;
       flex-direction: column;
       min-width: 0;
     }
+
     .brand-title {
       font-size: 14px;
       font-weight: 700;
-      color: #0f172a;
+      color: var(--hmdm-text);
       line-height: 1.2;
       letter-spacing: 0.01em;
     }
+
     .brand-sub {
       font-size: 11px;
-      color: #57606a;
+      color: var(--hmdm-text-muted);
       line-height: 1.2;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .lang-group {
-      display: inline-flex;
-      border: 1px solid #c8ced8;
-      border-radius: 4px;
-      overflow: hidden;
-      background: #ffffff;
+
+    .controls-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 4px;
       flex-shrink: 0;
     }
-    .lang-btn {
+
+    .seg-group {
+      display: inline-flex;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius-sm);
+      overflow: hidden;
+      background: var(--hmdm-surface);
+      flex-shrink: 0;
+    }
+
+    .seg-btn {
       border: 0;
       background: transparent;
-      color: #475569;
-      padding: 3px 8px;
-      font-size: 11px;
+      color: var(--hmdm-text-muted);
+      padding: 2px 7px;
+      font-size: 10px;
       font-weight: 600;
       cursor: pointer;
+      font-family: inherit;
+      line-height: 1.4;
+      white-space: nowrap;
     }
-    .lang-btn.active {
-      background: #1a6fc4;
-      color: #ffffff;
+
+    .seg-btn + .seg-btn {
+      border-inline-start: 1px solid var(--hmdm-border-subtle);
     }
+
+    .seg-btn:hover {
+      background: var(--hmdm-surface-hover);
+      color: var(--hmdm-text);
+    }
+
+    .seg-btn.active {
+      background: var(--hmdm-accent);
+      color: var(--hmdm-accent-text);
+    }
+
     .content {
       padding: 12px;
+      background: var(--hmdm-surface);
     }
+
     .status-card {
       display: flex;
       align-items: center;
       gap: 8px;
       padding: 8px 10px;
-      border: 1px solid #d0d7de;
-      border-radius: 4px;
-      background: #f8fafc;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-surface-subtle);
       margin-bottom: 10px;
     }
+
     .dot {
       width: 9px;
       height: 9px;
       border-radius: 50%;
       flex-shrink: 0;
-      background: #94a3b8;
+      background: var(--hmdm-text-muted);
     }
+
     .dot.connected {
-      background: #16a34a;
+      background: var(--hmdm-seg-done);
     }
+
     .dot.connecting {
-      background: #d97706;
+      background: var(--hmdm-warning);
     }
+
     .dot.disconnected,
     .dot.error {
-      background: #dc2626;
+      background: var(--hmdm-danger);
     }
+
     .status-body {
       min-width: 0;
       flex: 1;
     }
+
     .status-label {
       font-size: 12px;
       font-weight: 600;
-      color: #1f2328;
+      color: var(--hmdm-text);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
+
     .status-detail {
       font-size: 11px;
-      color: #57606a;
+      color: var(--hmdm-text-muted);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
+
     .actions {
       display: flex;
       flex-direction: column;
       gap: 7px;
     }
+
     .btn {
       width: 100%;
       padding: 8px 12px;
-      border-radius: 4px;
+      border-radius: var(--hmdm-radius);
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
       font-family: inherit;
-      transition: background-color 0.12s ease;
+      transition: background-color 0.12s ease, border-color 0.12s ease;
     }
+
     .btn-primary {
-      border: 1px solid #155ca3;
-      background: #1a6fc4;
-      color: #ffffff;
+      border: 1px solid var(--hmdm-accent);
+      background: var(--hmdm-accent);
+      color: var(--hmdm-accent-text);
     }
+
     .btn-primary:hover {
-      background: #155ca3;
+      background: var(--hmdm-accent-hover);
+      border-color: var(--hmdm-accent-hover);
     }
+
     .btn-secondary {
-      border: 1px solid #c8ced8;
-      background: #f3f5f8;
-      color: #1f2328;
+      border: 1px solid var(--hmdm-border);
+      background: var(--hmdm-surface-subtle);
+      color: var(--hmdm-text);
     }
+
     .btn-secondary:hover {
-      background: #e6ebf1;
+      background: var(--hmdm-surface-hover);
     }
+
     .btn:disabled {
       opacity: 0.65;
       cursor: wait;
     }
+
     .result-banner {
       margin-top: 10px;
       padding: 7px 10px;
-      border-radius: 4px;
+      border-radius: var(--hmdm-radius);
       font-size: 12px;
-      border: 1px solid #d0d7de;
-      background: #f8fafc;
-      color: #334155;
+      border: 1px solid var(--hmdm-border);
+      background: var(--hmdm-surface-subtle);
+      color: var(--hmdm-text);
       word-break: break-word;
     }
+
     .result-banner.ok {
-      border-color: #bbf7d0;
-      background: #f0fdf4;
-      color: #166534;
+      border-color: var(--hmdm-seg-done-border);
+      background: var(--hmdm-seg-done-soft);
+      color: var(--hmdm-seg-done);
     }
+
     .result-banner.err {
-      border-color: #fecaca;
-      background: #fef2f2;
-      color: #991b1b;
+      border-color: var(--hmdm-danger-border);
+      background: var(--hmdm-danger-soft);
+      color: var(--hmdm-danger);
     }
+
     details.tech-details {
       margin-top: 8px;
-      border: 1px solid #e2e8f0;
-      border-radius: 4px;
-      background: #f8fafc;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-surface-subtle);
     }
+
     details.tech-details summary {
       padding: 6px 10px;
       font-size: 11px;
       font-weight: 600;
-      color: #475569;
+      color: var(--hmdm-text-muted);
       cursor: pointer;
       user-select: none;
     }
+
     details.tech-details pre {
       margin: 0;
       padding: 8px 10px;
-      border-top: 1px solid #e2e8f0;
-      background: #ffffff;
-      color: #1e293b;
+      border-top: 1px solid var(--hmdm-border);
+      background: var(--hmdm-frame);
+      color: var(--hmdm-text);
       font-family: Consolas, "Courier New", monospace;
       font-size: 11px;
       white-space: pre-wrap;
@@ -221,9 +356,16 @@
         <span id="brandSub" class="brand-sub">Desktop Integration</span>
       </div>
     </div>
-    <div class="lang-group" role="group" aria-label="Language">
-      <button id="langEn" class="lang-btn active" type="button" dir="ltr">EN</button>
-      <button id="langAr" class="lang-btn" type="button" dir="rtl">العربية</button>
+    <div class="controls-stack">
+      <div class="seg-group" role="group" aria-label="Language">
+        <button id="langEn" class="seg-btn active" type="button" dir="ltr">EN</button>
+        <button id="langAr" class="seg-btn" type="button" dir="rtl">العربية</button>
+      </div>
+      <div class="seg-group" role="group" aria-label="Theme">
+        <button id="themeAuto" class="seg-btn active" type="button">Auto</button>
+        <button id="themeDaylight" class="seg-btn" type="button">Daylight</button>
+        <button id="themeGraphite" class="seg-btn" type="button">Graphite</button>
+      </div>
     </div>
   </header>
 

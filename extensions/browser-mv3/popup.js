@@ -10,6 +10,9 @@ const STRINGS = {
     pingOk: 'Desktop app responded.',
     failed: 'Connection failed.',
     detailsSummary: 'Technical details',
+    themeAuto: 'Auto',
+    themeDaylight: 'Daylight',
+    themeGraphite: 'Graphite',
     statusMap: {
       connected: 'Status: Connected',
       connecting: 'Status: Connecting',
@@ -30,6 +33,9 @@ const STRINGS = {
     pingOk: 'التطبيق يعمل ويستجيب.',
     failed: 'تعذر الاتصال بالتطبيق.',
     detailsSummary: 'تفاصيل تقنية',
+    themeAuto: 'تلقائي',
+    themeDaylight: 'نهاري',
+    themeGraphite: 'داكن',
     statusMap: {
       connected: 'الحالة: متصل',
       connecting: 'الحالة: جاري الاتصال',
@@ -42,11 +48,18 @@ const STRINGS = {
 };
 
 const LANG_KEY = 'hmdmUiLang';
+const THEME_KEY = 'hmdmUiTheme';
+const VALID_THEMES = ['auto', 'daylight', 'graphite'];
+
 let currentLang = 'en';
+let currentTheme = 'auto';
 
 const brandSub = document.getElementById('brandSub');
 const langEnBtn = document.getElementById('langEn');
 const langArBtn = document.getElementById('langAr');
+const themeAutoBtn = document.getElementById('themeAuto');
+const themeDaylightBtn = document.getElementById('themeDaylight');
+const themeGraphiteBtn = document.getElementById('themeGraphite');
 const statusDot = document.getElementById('statusDot');
 const statusLabel = document.getElementById('statusLabel');
 const statusDetail = document.getElementById('statusDetail');
@@ -85,6 +98,15 @@ function renderResultBanner() {
   }
 }
 
+function applyTheme(theme) {
+  currentTheme = VALID_THEMES.includes(theme) ? theme : 'auto';
+  document.documentElement.setAttribute('data-theme', currentTheme);
+
+  themeAutoBtn.classList.toggle('active', currentTheme === 'auto');
+  themeDaylightBtn.classList.toggle('active', currentTheme === 'daylight');
+  themeGraphiteBtn.classList.toggle('active', currentTheme === 'graphite');
+}
+
 function applyLanguage(lang) {
   currentLang = lang === 'ar' ? 'ar' : 'en';
   document.documentElement.lang = currentLang;
@@ -98,6 +120,9 @@ function applyLanguage(lang) {
   testBtn.textContent = dict.connectBtn;
   pingBtn.textContent = dict.pingBtn;
   detailsSummary.textContent = dict.detailsSummary;
+  themeAutoBtn.textContent = dict.themeAuto;
+  themeDaylightBtn.textContent = dict.themeDaylight;
+  themeGraphiteBtn.textContent = dict.themeGraphite;
 
   renderStatus();
   renderResultBanner();
@@ -107,6 +132,13 @@ function saveLanguage(lang) {
   applyLanguage(lang);
   if (chrome.storage && chrome.storage.local) {
     chrome.storage.local.set({ [LANG_KEY]: currentLang }).catch(() => {});
+  }
+}
+
+function saveTheme(theme) {
+  applyTheme(theme);
+  if (chrome.storage && chrome.storage.local) {
+    chrome.storage.local.set({ [THEME_KEY]: currentTheme }).catch(() => {});
   }
 }
 
@@ -159,6 +191,9 @@ function sendAction(action, pendingKey, successKey) {
 
 langEnBtn.addEventListener('click', () => saveLanguage('en'));
 langArBtn.addEventListener('click', () => saveLanguage('ar'));
+themeAutoBtn.addEventListener('click', () => saveTheme('auto'));
+themeDaylightBtn.addEventListener('click', () => saveTheme('daylight'));
+themeGraphiteBtn.addEventListener('click', () => saveTheme('graphite'));
 
 testBtn.addEventListener('click', () => {
   sendAction('send_hello', 'connecting', 'connectedOk');
@@ -169,12 +204,15 @@ pingBtn.addEventListener('click', () => {
 });
 
 if (chrome.storage && chrome.storage.local) {
-  chrome.storage.local.get([LANG_KEY], (res) => {
-    const saved = res && res[LANG_KEY] ? res[LANG_KEY] : 'en';
-    applyLanguage(saved);
+  chrome.storage.local.get([LANG_KEY, THEME_KEY], (res) => {
+    const savedLang = res && res[LANG_KEY] ? res[LANG_KEY] : 'en';
+    const savedTheme = res && res[THEME_KEY] ? res[THEME_KEY] : 'auto';
+    applyTheme(savedTheme);
+    applyLanguage(savedLang);
     loadSessionPortStatus();
   });
 } else {
+  applyTheme('auto');
   applyLanguage('en');
   loadSessionPortStatus();
 }
