@@ -5,6 +5,7 @@
   import { DICTIONARY, type Lang } from './lib/i18n';
   import {
     applyThemePreference,
+    isThemePreference,
     loadInitialTheme,
     type ThemePreference,
   } from './lib/theme';
@@ -195,57 +196,95 @@
     }
   }
 
-  async function refreshBackendInfo() {
-    errorMsg = null;
+  async function persistSetting(key: string, value: unknown) {
     try {
-      const [info, toolsManifest, statuses, recentEvents] = await Promise.all([
-        invoke<AppInfo>('get_app_info'),
-        invoke<ToolsManifest>('get_tools_manifest'),
-        invoke<Record<string, ToolStatus>>('get_tools_status'),
-        invoke<IpcEventPayload[]>('get_recent_ipc_events'),
-      ]);
-      appInfo = info;
-      manifest = toolsManifest;
-      toolStatuses = statuses;
-      mergeIpcEvents(recentEvents);
+      await invoke('set_setting', { key, value });
     } catch (err) {
       errorMsg = String(err);
     }
   }
 
-  function handleAddUrlSubmit(event: SubmitEvent) {
+  function selectTheme(next: ThemePreference) {
+    theme = next;
+    void persistSetting('theme', next);
+  }
+
+  function selectLang(next: Lang) {
+    lang = next;
+    void persistSetting('lang', next);
+  }
+
+  function toggleOneClick(checked: boolean) {
+    oneClickDownload = checked;
+    void persistSetting('one_click_download', checked);
+  }
+
+  function toggleCompatH264(checked: boolean) {
+    compatH264 = checked;
+    void persistSetting('compat_h264_720p', checked);
+  }
+
+  async function refreshBackendInfo() {
+    errorMsg = null;
+    try {
+      const [info, toolsManifest, statuses, recentEvents, settings, dbDownloads] = await Promise.all([
+        invoke<AppInfo>('get_app_info'),
+        invoke<ToolsManifest>('get_tools_manifest'),
+        invoke<Record<string, ToolStatus>>('get_tools_status'),
+        invoke<IpcEventPayload[]>('get_recent_ipc_events'),
+        invoke<Record<string, unknown>>('get_settings'),
+        invoke<DownloadItem[]>('list_downloads'),
+      ]);
+      appInfo = info;
+      manifest = toolsManifest;
+      toolStatuses = statuses;
+      mergeIpcEvents(recentEvents);
+      downloads = dbDownloads;
+
+      if (isThemePreference(settings.theme)) {
+        theme = settings.theme;
+      }
+      if (settings.lang === 'en' || settings.lang === 'ar') {
+        lang = settings.lang;
+      }
+      if (typeof settings.one_click_download === 'boolean') {
+        oneClickDownload = settings.one_click_download;
+      }
+      if (typeof settings.compat_h264_720p === 'boolean') {
+        compatH264 = settings.compat_h264_720p;
+      }
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleAddUrlSubmit(event: SubmitEvent) {
     event.preventDefault();
     const trimmed = newUrlInput.trim();
     if (!trimmed) return;
-    if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
-      errorMsg = 'URL must start with http:// or https://';
-      return;
-    }
     errorMsg = null;
-    const rawName = trimmed.split('/').pop()?.split('?')[0] || 'download.bin';
-    const nextId = (downloads[0]?.id ?? 0) + 1;
-    downloads = [
-      {
-        id: nextId,
-        filename: rawName,
-        url: trimmed,
-        category_id: 'video',
-        status: 'queued',
-        total_bytes: null,
-        downloaded_bytes: 0,
-        segments: [],
-      },
-      ...downloads,
-    ];
-    selectedDownloadId = nextId;
-    newUrlInput = '';
-    showAddUrl = false;
+    try {
+      const added = await invoke<DownloadItem>('add_download_url', { rawUrl: trimmed });
+      downloads = [added, ...downloads];
+      selectedDownloadId = added.id;
+      newUrlInput = '';
+      showAddUrl = false;
+    } catch (err) {
+      errorMsg = String(err);
+    }
   }
 
-  function handleDeleteSelected() {
+  async function handleDeleteSelected() {
     if (selectedDownloadId === null) return;
-    downloads = downloads.filter((d) => d.id !== selectedDownloadId);
-    selectedDownloadId = null;
+    const idToDelete = selectedDownloadId;
+    errorMsg = null;
+    try {
+      await invoke<boolean>('delete_download_entry', { id: idToDelete });
+      downloads = downloads.filter((d) => d.id !== idToDelete);
+      selectedDownloadId = null;
+    } catch (err) {
+      errorMsg = String(err);
+    }
   }
 
   onMount(() => {
@@ -299,7 +338,7 @@
               class="px-2.5 py-1 text-[11px] font-semibold transition {theme === mode
                 ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
                 : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
-              onclick={() => (theme = mode)}
+              onclick={() => selectTheme(mode)}
             >
               {mode === 'auto' ? t.themeAuto : mode === 'daylight' ? t.themeDaylight : t.themeGraphite}
             </button>
@@ -317,7 +356,7 @@
             class="px-2.5 py-1 text-[11px] font-semibold transition {lang === 'en'
               ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
               : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
-            onclick={() => (lang = 'en')}
+            onclick={() => selectLang('en')}
           >
             <bdi dir="ltr">EN</bdi>
           </button>
@@ -326,7 +365,7 @@
             class="px-2.5 py-1 text-[11px] font-semibold transition {lang === 'ar'
               ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
               : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
-            onclick={() => (lang = 'ar')}
+            onclick={() => selectLang('ar')}
           >
             العربية
           </button>
@@ -694,7 +733,8 @@
             <input
               type="checkbox"
               class="mt-0.5 accent-[var(--hmdm-accent)]"
-              bind:checked={oneClickDownload}
+              checked={oneClickDownload}
+              onchange={(e) => toggleOneClick((e.currentTarget as HTMLInputElement).checked)}
             />
             <div>
               <div class="font-bold">{t.optOneClickTitle}</div>
@@ -706,13 +746,57 @@
             <input
               type="checkbox"
               class="mt-0.5 accent-[var(--hmdm-accent)]"
-              bind:checked={compatH264}
+              checked={compatH264}
+              onchange={(e) => toggleCompatH264((e.currentTarget as HTMLInputElement).checked)}
             />
             <div>
               <div class="font-bold">{t.optCompatTitle}</div>
               <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optCompatDesc}</div>
             </div>
           </label>
+
+          <div class="grid grid-cols-2 gap-2.5">
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5">
+              <div class="mb-1.5 text-[11px] font-bold">{t.optThemeLabel}</div>
+              <div class="inline-flex w-full overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]">
+                {#each THEME_MODES as mode}
+                  <button
+                    type="button"
+                    class="flex-1 px-1.5 py-1 text-[11px] font-semibold transition {theme === mode
+                      ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+                      : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]'}"
+                    onclick={() => selectTheme(mode)}
+                  >
+                    {mode === 'auto' ? t.themeAuto : mode === 'daylight' ? t.themeDaylight : t.themeGraphite}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5">
+              <div class="mb-1.5 text-[11px] font-bold">{t.optLangLabel}</div>
+              <div class="inline-flex w-full overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]">
+                <button
+                  type="button"
+                  class="flex-1 px-2 py-1 text-[11px] font-semibold transition {lang === 'en'
+                    ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+                    : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]'}"
+                  onclick={() => selectLang('en')}
+                >
+                  <bdi dir="ltr">EN</bdi>
+                </button>
+                <button
+                  type="button"
+                  class="flex-1 px-2 py-1 text-[11px] font-semibold transition {lang === 'ar'
+                    ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+                    : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]'}"
+                  onclick={() => selectLang('ar')}
+                >
+                  العربية
+                </button>
+              </div>
+            </div>
+          </div>
 
           <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-frame)] px-3 py-2 text-[11px]">
             <span class="font-bold">{t.optSummaryLabel}:</span>

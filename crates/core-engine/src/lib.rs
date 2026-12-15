@@ -1,3 +1,4 @@
+pub mod db;
 pub mod ipc;
 pub mod motw;
 pub mod pipe;

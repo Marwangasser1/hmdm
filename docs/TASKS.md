@@ -22,7 +22,7 @@
   - [x] تنظيف الأسماء العربية: حذف أحرف Bidi (`U+200E/F`, `U+202A–202E`, `U+2066–2069`), فك RFC 5987, تطبيع NFC، حظر الأسماء المحجوزة (`CON`, `NUL`...), قصر الاسم `<= 150` والمسار الكامل `< 240`.
   - [x] تشفير `headers_json` بـ Windows **DPAPI** (`CryptProtectData`) وحجب الكوكيز من اللوجات.
   - [x] دالة **Mark-of-the-Web** عبر `:Zone.Identifier` (`ZoneId=3` + تنظيف `HostUrl`/`ReferrerUrl`).
-- [ ] **1.2 SQLite WAL + Migrations:** إعداد `rusqlite` (`bundled`) + `rusqlite_migration` لجداول `downloads`, `segments`, `streams`, `tool_versions`, `settings`.
+- [x] **1.2 SQLite WAL + Migrations:** إعداد `rusqlite` (`bundled`) + `rusqlite_migration` لجداول `downloads`, `segments`, `streams`, `tool_versions`, `settings`, `categories`, `queues` مع تشفير DPAPI ومسح الأسرار عند الاكتمال وربطها بتطبيق سطح المكتب.
 - [ ] **1.3 Sidecar Runners & Windows Job Objects:**
   - [ ] تغليف كل Job بـ `KILL_ON_JOB_CLOSE` + `CREATE_NO_WINDOW`.
   - [ ] **`yt-dlp` + `Deno`:** إعداد Senior (`-S "res:720,vcodec:h264,acodec:m4a" --merge-output-format mp4`)، تمرير `cookies.txt` مؤقت فقط عند age-gate، تحديث يومي وعند الفشل (stable -> nightly)، تحليل `--newline --progress-template` JSON (Golden fixtures).

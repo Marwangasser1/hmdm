@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use core_engine::db::{Database, DownloadSourceKind, DownloadWithSegments, NewDownload};
 use core_engine::ipc::{resolve_pipe_name, IpcRequest, IpcResponse};
 use core_engine::pipe::{send_pipe_request, PipeServer};
+use core_engine::sanitize::{build_safe_output_path, sanitize_filename};
+use core_engine::security::validate_download_url;
 use core_engine::tools::{default_tools_base_dir, inspect_tools_status, ToolStatus, ToolsManifest};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -34,6 +38,7 @@ struct AppState {
     info: AppInfo,
     quitting: AtomicBool,
     pipe_server: Mutex<Option<PipeServer>>,
+    db: Mutex<Database>,
     next_event_id: AtomicU64,
     recent_ipc_events: Mutex<VecDeque<IpcEventPayload>>,
     hide_generation: AtomicU64,
@@ -63,6 +68,122 @@ fn get_tools_status() -> Result<BTreeMap<String, ToolStatus>, String> {
     let base_dir = default_tools_base_dir()
         .ok_or_else(|| "LOCALAPPDATA environment variable is unavailable".to_string())?;
     Ok(inspect_tools_status(&base_dir, &manifest))
+}
+
+#[tauri::command]
+fn get_settings(
+    state: tauri::State<'_, AppState>,
+) -> Result<BTreeMap<String, serde_json::Value>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_all_settings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_setting(
+    state: tauri::State<'_, AppState>,
+    key: String,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.set_setting_json(&key, &value).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_downloads(state: tauri::State<'_, AppState>) -> Result<Vec<DownloadWithSegments>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_downloads().map_err(|e| e.to_string())
+}
+
+fn default_download_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Videos").join("HMDM"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn infer_category_id(filename: &str) -> Option<String> {
+    let ext = filename.rsplit('.').next()?.to_ascii_lowercase();
+    if ["mp4", "mkv", "webm", "avi", "mov", "m4v", "flv", "ts"].contains(&ext.as_str()) {
+        Some("video".to_string())
+    } else if ["zip", "rar", "7z", "tar", "gz", "bz2", "xz"].contains(&ext.as_str()) {
+        Some("compressed".to_string())
+    } else if [
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "epub",
+    ]
+    .contains(&ext.as_str())
+    {
+        Some("documents".to_string())
+    } else if ["mp3", "m4a", "flac", "wav", "aac", "ogg", "opus"].contains(&ext.as_str()) {
+        Some("music".to_string())
+    } else if ["exe", "msi", "msix", "appx"].contains(&ext.as_str()) {
+        Some("programs".to_string())
+    } else {
+        None
+    }
+}
+
+fn add_download_to_db(
+    db: &Database,
+    raw_url: &str,
+    base_dir: &Path,
+) -> Result<DownloadWithSegments, String> {
+    let parsed = validate_download_url(raw_url.trim()).map_err(|e| e.to_string())?;
+    let raw_seg = parsed
+        .path_segments()
+        .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+        .unwrap_or("download.bin");
+    let safe_name = sanitize_filename(raw_seg);
+    let safe_path = build_safe_output_path(base_dir, &safe_name).map_err(|e| e.to_string())?;
+    let stored_name = safe_path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or(safe_name);
+    let category_id = infer_category_id(&stored_name);
+
+    let id = db
+        .insert_download(&NewDownload {
+            url: parsed.as_str().to_string(),
+            final_url: None,
+            page_url: None,
+            source_kind: DownloadSourceKind::Direct,
+            title: None,
+            filename: stored_name,
+            save_path: safe_path.display().to_string(),
+            category_id,
+            queue_id: Some("main".to_string()),
+            priority: 0,
+            total_bytes: None,
+            expected_size_estimated: false,
+            etag: None,
+            last_modified: None,
+            supports_range: false,
+            headers_json: None,
+        })
+        .map_err(|e| e.to_string())?;
+
+    let download = db
+        .get_download(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "inserted download record disappeared".to_string())?;
+    Ok(DownloadWithSegments {
+        download,
+        segments: Vec::new(),
+    })
+}
+
+#[tauri::command]
+fn add_download_url(
+    state: tauri::State<'_, AppState>,
+    raw_url: String,
+) -> Result<DownloadWithSegments, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let base_dir = default_download_dir();
+    add_download_to_db(&db, &raw_url, &base_dir)
+}
+
+#[tauri::command]
+fn delete_download_entry(state: tauri::State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_download(id).map_err(|e| e.to_string())
 }
 
 fn push_recent_ipc_event(queue: &mut VecDeque<IpcEventPayload>, payload: IpcEventPayload) {
@@ -109,6 +230,16 @@ fn now_millis() -> u128 {
 pub fn run() {
     let pipe_name =
         resolve_pipe_name().unwrap_or_else(|_| r"\\.\pipe\hmdm-ipc-fallback".to_string());
+    let db = match Database::default_db_path() {
+        Some(path) => Database::open(&path).unwrap_or_else(|err| {
+            eprintln!(
+                "HMDM SQLite open failed ({}): {err}; falling back to in-memory DB",
+                path.display()
+            );
+            Database::open_in_memory().expect("in-memory SQLite DB")
+        }),
+        None => Database::open_in_memory().expect("in-memory SQLite DB"),
+    };
 
     let app_state = AppState {
         info: AppInfo {
@@ -119,6 +250,7 @@ pub fn run() {
         },
         quitting: AtomicBool::new(false),
         pipe_server: Mutex::new(None),
+        db: Mutex::new(db),
         next_event_id: AtomicU64::new(1),
         recent_ipc_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_IPC_EVENTS)),
         hide_generation: AtomicU64::new(0),
@@ -130,7 +262,12 @@ pub fn run() {
             get_app_info,
             get_tools_manifest,
             get_recent_ipc_events,
-            get_tools_status
+            get_tools_status,
+            get_settings,
+            set_setting,
+            list_downloads,
+            add_download_url,
+            delete_download_entry
         ])
         .setup(move |app| {
             let show_item = MenuItem::with_id(app, "show", "Show HMDM", true, None::<&str>)?;
@@ -289,5 +426,20 @@ mod tests {
         assert_eq!(queue.len(), MAX_RECENT_IPC_EVENTS);
         assert_eq!(queue.front().map(|e| e.id), Some(25));
         assert_eq!(queue.back().map(|e| e.id), Some(6));
+    }
+
+    #[test]
+    fn add_download_to_db_validates_url_sanitizes_name_and_infers_category() {
+        let db = Database::open_in_memory().expect("in-memory DB");
+        let base_dir = Path::new(r"C:\Users\Test\Videos\HMDM");
+
+        assert!(add_download_to_db(&db, "--exec=calc.exe", base_dir).is_err());
+        assert!(add_download_to_db(&db, "ftp://example.com/a.zip", base_dir).is_err());
+
+        let item = add_download_to_db(&db, "https://cdn.example.com/watch/CON.mp4?t=1", base_dir)
+            .expect("valid URL must persist to SQLite");
+        assert_eq!(item.download.filename, "_CON.mp4");
+        assert_eq!(item.download.category_id.as_deref(), Some("video"));
+        assert_eq!(db.list_downloads().expect("list_downloads").len(), 1);
     }
 }
