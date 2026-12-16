@@ -1,0 +1,7 @@
+[youtube] abc123: Extracting URL https://www.youtube.com/watch?v=abc123
+HMDM_PROGRESS:{"status":"downloading","downloaded_bytes":1048576,"total_bytes":4194304,"total_bytes_estimate":null,"speed":524288.0,"eta":6,"filename":"فيلم.mp4"}
+HMDM_PROGRESS:{"status":"downloading","downloaded_bytes":2097152,"total_bytes":null,"total_bytes_estimate":8388608,"speed":1048576.0,"eta":6,"filename":"stream.mp4"}
+HMDM_PROGRESS:{"status":"finished","downloaded_bytes":4194304,"total_bytes":4194304,"total_bytes_estimate":null,"speed":null,"eta":0,"filename":"فيلم.mp4"}
+[Merger] Merging formats into "C:\Users\Test\Videos\HMDM\فيلم.mp4"
+ERROR: [youtube] abc123: Sign in to confirm your age. This video may be inappropriate for some users.
+ERROR: [generic] xyz789: This video is DRM protected

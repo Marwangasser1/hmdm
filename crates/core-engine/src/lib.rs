@@ -1,9 +1,11 @@
 pub mod db;
 pub mod formats;
 pub mod ipc;
+pub mod job_object;
 pub mod motw;
 pub mod pipe;
 pub mod sanitize;
 pub mod secrets;
 pub mod security;
+pub mod sidecars;
 pub mod tools;

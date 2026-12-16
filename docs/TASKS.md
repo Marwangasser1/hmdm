@@ -23,10 +23,10 @@
   - [x] تشفير `headers_json` بـ Windows **DPAPI** (`CryptProtectData`) وحجب الكوكيز من اللوجات.
   - [x] دالة **Mark-of-the-Web** عبر `:Zone.Identifier` (`ZoneId=3` + تنظيف `HostUrl`/`ReferrerUrl`).
 - [x] **1.2 SQLite WAL + Migrations:** إعداد `rusqlite` (`bundled`) + `rusqlite_migration` لجداول `downloads`, `segments`, `streams`, `tool_versions`, `settings`, `categories`, `queues` مع تشفير DPAPI ومسح الأسرار عند الاكتمال وربطها بتطبيق سطح المكتب.
-- [ ] **1.3 Sidecar Runners & Windows Job Objects:**
-  - [ ] تغليف كل Job بـ `KILL_ON_JOB_CLOSE` + `CREATE_NO_WINDOW`.
-  - [ ] **`yt-dlp` + `Deno`:** إعداد Senior (`-S "res:720,vcodec:h264,acodec:m4a" --merge-output-format mp4`)، تمرير `cookies.txt` مؤقت فقط عند age-gate، تحديث يومي وعند الفشل (stable -> nightly)، تحليل `--newline --progress-template` JSON (Golden fixtures).
-  - [ ] **`N_m3u8DL-RE` + `FFmpeg`:** تمرير Headers والترجمة `.vtt`/`.srt` وتفضيل الصوت العربي (`--select-audio` / `--select-subtitle`)، واختبارات Golden fixtures لمخرجات CLI.
+- [x] **1.3 Sidecar Runners & Windows Job Objects:**
+  - [x] تغليف كل Job بـ `KILL_ON_JOB_CLOSE` + `CREATE_NO_WINDOW` (`job_object.rs`).
+  - [x] **`yt-dlp` + `Deno`:** صيغ متعددة (`FormatPreset`: MP4 720p/1080p/Best/480p، MKV/WebM، صوت فقط MP3/M4A/Opus)، تمرير `cookies.txt` مؤقت فقط عند age-gate، سياسة التحديث اليومي وعند الفشل (stable -> nightly)، تحليل `--newline --progress-template` JSON + كشف DRM (Golden fixtures).
+  - [x] **`N_m3u8DL-RE` + `FFmpeg`:** تمرير Headers والترجمة `.vtt`/`.srt` وتفضيل الصوت العربي (`--select-audio` / `--select-subtitle`)، واختبارات Golden fixtures لمخرجات CLI.
 - [ ] **1.4 Custom Rust HTTP Engine (v0.1 Static Segments):**
   - [ ] فحص بـ `GET Range: bytes=0-` (الاحتفاظ بالاتصال كـ Segment 1)، `reqwest` + `rustls-platform-verifier` + `ring`.
   - [ ] `N` شرائح ثابتة + `FlushFileBuffers` قبل Commit SQLite (كل 2–5s) + إعادة تحميل آخر 64 KB عند Resume + تحقق `ETag`/`Last-Modified` + Backoff على `429/503`.
