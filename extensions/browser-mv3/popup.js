@@ -24,6 +24,13 @@ const STRINGS = {
       idle: 'Status: Standby',
       unavailable: 'Status: Unavailable',
     },
+    detailMap: {
+      'com.hmdm.host': 'com.hmdm.host',
+      'Port opened': 'Port opened',
+      'Native host disconnected': 'Native host disconnected',
+      'Failed to open Native Messaging port': 'Failed to open Native Messaging port',
+      ok: 'Connected',
+    },
   },
   ar: {
     brandSub: 'التكامل مع التطبيق',
@@ -50,6 +57,13 @@ const STRINGS = {
       idle: 'الحالة: في وضع الاستعداد',
       unavailable: 'الحالة: غير متاح',
     },
+    detailMap: {
+      'com.hmdm.host': 'com.hmdm.host',
+      'Port opened': 'تم فتح قناة الاتصال',
+      'Native host disconnected': 'انقطع الاتصال بالتطبيق',
+      'Failed to open Native Messaging port': 'تعذر فتح قناة الاتصال',
+      ok: 'متصل',
+    },
   },
 };
 
@@ -61,6 +75,7 @@ let currentLang = 'en';
 let currentTheme = 'auto';
 
 const brandSub = document.getElementById('brandSub');
+const gearMenuWrap = document.getElementById('gearMenuWrap');
 const settingsToggle = document.getElementById('settingsToggle');
 const settingsPanel = document.getElementById('settingsPanel');
 const labelLanguage = document.getElementById('labelLanguage');
@@ -91,12 +106,21 @@ function setSettingsOpen(open) {
   settingsToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
 }
 
+function localizeStatusDetail(rawDetail) {
+  const detail = rawDetail || 'com.hmdm.host';
+  const dict = t();
+  if (dict.detailMap && dict.detailMap[detail]) {
+    return dict.detailMap[detail];
+  }
+  return detail;
+}
+
 function renderStatus() {
   const dict = t();
   const stateKey = dict.statusMap[lastState.status] ? lastState.status : 'idle';
   statusDot.className = `dot ${stateKey}`;
   statusLabel.textContent = dict.statusMap[stateKey];
-  statusDetail.textContent = lastState.detail || 'com.hmdm.host';
+  statusDetail.textContent = localizeStatusDetail(lastState.detail);
 }
 
 function renderResultBanner() {
@@ -134,6 +158,7 @@ function applyLanguage(lang) {
   brandSub.textContent = dict.brandSub;
   settingsToggle.title = dict.settingsTitle;
   settingsToggle.setAttribute('aria-label', dict.settingsTitle);
+  settingsPanel.setAttribute('aria-label', dict.settingsTitle);
   labelLanguage.textContent = dict.labelLanguage;
   labelTheme.textContent = dict.labelTheme;
   testBtn.textContent = dict.connectBtn;
@@ -208,8 +233,15 @@ function sendAction(action, pendingKey, successKey) {
   });
 }
 
-settingsToggle.addEventListener('click', () => {
+settingsToggle.addEventListener('click', (event) => {
+  event.stopPropagation();
   setSettingsOpen(settingsPanel.hidden);
+});
+
+document.addEventListener('click', (event) => {
+  if (!settingsPanel.hidden && gearMenuWrap && !gearMenuWrap.contains(event.target)) {
+    setSettingsOpen(false);
+  }
 });
 
 document.addEventListener('keydown', (event) => {

@@ -98,6 +98,7 @@
   let selectedCategory = $state<CategoryFilter>('all');
   let selectedDownloadId = $state<number | null>(null);
   let showQuickSettings = $state(false);
+  let quickSettingsRef = $state<HTMLDivElement | null>(null);
   let showAddUrl = $state(false);
   let newUrlInput = $state('');
   let showOptions = $state(false);
@@ -309,6 +310,23 @@
     }
   }
 
+  function handleWindowClick(event: MouseEvent) {
+    if (
+      showQuickSettings &&
+      quickSettingsRef &&
+      event.target instanceof Node &&
+      !quickSettingsRef.contains(event.target)
+    ) {
+      showQuickSettings = false;
+    }
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.key === 'Escape' && showQuickSettings) {
+      showQuickSettings = false;
+    }
+  }
+
   onMount(() => {
     void refreshBackendInfo();
     const unlistenPromise = listen<IpcEventPayload>('hmdm://ipc-message', (event) => {
@@ -319,6 +337,8 @@
     };
   });
 </script>
+
+<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
 
 <main class="flex min-h-screen flex-col bg-[var(--hmdm-frame)] text-[var(--hmdm-text)]">
   <!-- Header -->
@@ -348,7 +368,7 @@
       </div>
 
       <!-- Single Compact Gear Button for Quick Language & Theme -->
-      <div class="relative">
+      <div class="relative" bind:this={quickSettingsRef}>
         <button
           type="button"
           title={t.quickSettingsTitle}

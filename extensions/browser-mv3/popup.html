@@ -31,6 +31,7 @@
       --hmdm-danger-soft: #fef2f2;
       --hmdm-danger-border: #fecaca;
       --hmdm-warning: #d97706;
+      --hmdm-menu-shadow: 0 8px 20px rgba(24, 24, 27, 0.14);
     }
 
     :root[data-theme="graphite"] {
@@ -56,6 +57,7 @@
       --hmdm-danger-soft: #311a1a;
       --hmdm-danger-border: #5c2a2a;
       --hmdm-warning: #f59e0b;
+      --hmdm-menu-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
     }
 
     @media (prefers-color-scheme: dark) {
@@ -82,6 +84,7 @@
         --hmdm-danger-soft: #311a1a;
         --hmdm-danger-border: #5c2a2a;
         --hmdm-warning: #f59e0b;
+        --hmdm-menu-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
       }
     }
 
@@ -91,6 +94,7 @@
 
     body {
       width: 320px;
+      min-height: 240px;
       margin: 0;
       background: var(--hmdm-surface);
       color: var(--hmdm-text);
@@ -100,6 +104,7 @@
     }
 
     .header {
+      position: relative;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -107,6 +112,7 @@
       padding: 10px 12px;
       background: var(--hmdm-frame);
       border-bottom: 1px solid var(--hmdm-border);
+      overflow: visible;
     }
 
     .brand {
@@ -146,6 +152,11 @@
       text-overflow: ellipsis;
     }
 
+    .gear-menu-wrap {
+      position: relative;
+      flex-shrink: 0;
+    }
+
     .gear-btn {
       width: 28px;
       height: 28px;
@@ -170,11 +181,17 @@
     }
 
     .settings-panel {
-      margin: 10px 12px 0;
+      position: absolute;
+      top: calc(100% + 6px);
+      inset-inline-end: 0;
+      z-index: 50;
+      width: 236px;
+      margin: 0;
       padding: 10px;
       border: 1px solid var(--hmdm-border);
       border-radius: var(--hmdm-radius);
-      background: var(--hmdm-frame);
+      background: var(--hmdm-surface);
+      box-shadow: var(--hmdm-menu-shadow);
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -400,49 +417,51 @@
         <span id="brandSub" class="brand-sub">Desktop Integration</span>
       </div>
     </div>
-    <button
-      id="settingsToggle"
-      class="gear-btn"
-      type="button"
-      title="Settings"
-      aria-label="Settings"
-      aria-expanded="false"
-      aria-controls="settingsPanel"
-    >
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path
-          d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"
-          stroke="currentColor"
-          stroke-width="1.8"
-        />
-        <path
-          d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
-          stroke="currentColor"
-          stroke-width="1.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        />
-      </svg>
-    </button>
-  </header>
+    <div id="gearMenuWrap" class="gear-menu-wrap">
+      <button
+        id="settingsToggle"
+        class="gear-btn"
+        type="button"
+        title="Settings"
+        aria-label="Settings"
+        aria-expanded="false"
+        aria-controls="settingsPanel"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"
+            stroke="currentColor"
+            stroke-width="1.8"
+          />
+          <path
+            d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
 
-  <section id="settingsPanel" class="settings-panel" hidden>
-    <div class="settings-row">
-      <span id="labelLanguage" class="settings-label">Language</span>
-      <div class="seg-group" role="group" aria-label="Language">
-        <button id="langEn" class="seg-btn active" type="button" dir="ltr">EN</button>
-        <button id="langAr" class="seg-btn" type="button" dir="rtl">العربية</button>
+      <div id="settingsPanel" class="settings-panel" role="dialog" aria-label="Settings" hidden>
+        <div class="settings-row">
+          <span id="labelLanguage" class="settings-label">Language</span>
+          <div class="seg-group" role="group" aria-label="Language">
+            <button id="langEn" class="seg-btn active" type="button" dir="ltr">EN</button>
+            <button id="langAr" class="seg-btn" type="button" dir="rtl">العربية</button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <span id="labelTheme" class="settings-label">Theme</span>
+          <div class="seg-group" role="group" aria-label="Theme">
+            <button id="themeAuto" class="seg-btn active" type="button">Auto</button>
+            <button id="themeDaylight" class="seg-btn" type="button">Daylight</button>
+            <button id="themeGraphite" class="seg-btn" type="button">Graphite</button>
+          </div>
+        </div>
       </div>
     </div>
-    <div class="settings-row">
-      <span id="labelTheme" class="settings-label">Theme</span>
-      <div class="seg-group" role="group" aria-label="Theme">
-        <button id="themeAuto" class="seg-btn active" type="button">Auto</button>
-        <button id="themeDaylight" class="seg-btn" type="button">Daylight</button>
-        <button id="themeGraphite" class="seg-btn" type="button">Graphite</button>
-      </div>
-    </div>
-  </section>
+  </header>
 
   <main class="content">
     <div class="status-card">
