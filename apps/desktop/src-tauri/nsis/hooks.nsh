@@ -1,0 +1,70 @@
+; HMDM Per-User NSIS Installer Hooks (Zero Admin Required)
+; Registers Native Messaging manifest & HKCU keys cleanly.
+
+Function HMDM_EscapeBackslashesFn
+  Exch $R0 ; input string
+  Push $R1 ; index
+  Push $R2 ; char
+  Push $R3 ; result
+  Push $R4 ; len
+  StrCpy $R3 ""
+  StrLen $R4 $R0
+  StrCpy $R1 0
+  loop:
+    IntCmp $R1 $R4 done done 0
+    StrCpy $R2 $R0 1 $R1
+    StrCmp $R2 "\" 0 copyChar
+      StrCpy $R3 "$R3\\"
+      Goto nextChar
+    copyChar:
+      StrCpy $R3 "$R3$R2"
+    nextChar:
+      IntOp $R1 $R1 + 1
+      Goto loop
+  done:
+    StrCpy $R0 $R3
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Exch $R0
+FunctionEnd
+
+!macro NSIS_HOOK_POSTINSTALL
+  CreateDirectory "$LOCALAPPDATA\HMDM"
+
+  ; Escape INSTDIR backslashes for JSON manifest path
+  Push "$INSTDIR\hmdm-nmh.exe"
+  Call HMDM_EscapeBackslashesFn
+  Pop $R9
+
+  FileOpen $R8 "$LOCALAPPDATA\HMDM\com.hmdm.host.json" w
+  FileWrite $R8 '{$\r$\n'
+  FileWrite $R8 '  "name": "com.hmdm.host",$\r$\n'
+  FileWrite $R8 '  "description": "HMDM Native Messaging Host Bridge",$\r$\n'
+  FileWrite $R8 '  "path": "$R9",$\r$\n'
+  FileWrite $R8 '  "type": "stdio",$\r$\n'
+  FileWrite $R8 '  "allowed_origins": [$\r$\n'
+  FileWrite $R8 '    "chrome-extension://npooggihicekechajagjpdaednkngmdb/"$\r$\n'
+  FileWrite $R8 '  ]$\r$\n'
+  FileWrite $R8 '}$\r$\n'
+  FileClose $R8
+
+  ; HKCU Native Messaging Host registration (Chrome + Edge, no Admin)
+  WriteRegStr HKCU "Software\Google\Chrome\NativeMessagingHosts\com.hmdm.host" "" "$LOCALAPPDATA\HMDM\com.hmdm.host.json"
+  WriteRegStr HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.hmdm.host" "" "$LOCALAPPDATA\HMDM\com.hmdm.host.json"
+
+  ; Per-user background Autostart (--minimized starts silently in Tray)
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "HMDM" '"$INSTDIR\hmdm.exe" --minimized'
+
+  ; External Extension auto-install keys (activate once Chrome Web Store / Edge Add-ons IDs are issued in Task 0.5):
+  ; WriteRegStr HKCU "Software\Google\Chrome\Extensions\<CWS_EXT_ID>" "update_url" "https://clients2.google.com/service/update2/crx"
+  ; WriteRegStr HKCU "Software\Microsoft\Edge\Extensions\<EDGE_EXT_ID>" "update_url" "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.hmdm.host"
+  DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.hmdm.host"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "HMDM"
+  Delete "$LOCALAPPDATA\HMDM\com.hmdm.host.json"
+!macroend

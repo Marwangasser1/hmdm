@@ -38,6 +38,13 @@ export interface UiDictionary {
   statusPaused: string;
   statusCompleted: string;
   statusFailed: string;
+  statusNeedsRefresh: string;
+  openVideoBtn: string;
+  openFolderBtn: string;
+  completedBannerPrefix: string;
+  dismissBtn: string;
+  copyDiagBtn: string;
+  copyDiagDone: string;
   addUrlTitle: string;
   addUrlPlaceholder: string;
   addUrlFormatLabel: string;
@@ -106,6 +113,13 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     statusPaused: 'Paused',
     statusCompleted: 'Complete',
     statusFailed: 'Failed',
+    statusNeedsRefresh: 'Link Expired',
+    openVideoBtn: 'Open Video',
+    openFolderBtn: 'Folder',
+    completedBannerPrefix: 'Download finished:',
+    dismissBtn: 'Dismiss',
+    copyDiagBtn: 'Copy Diagnostic Report',
+    copyDiagDone: 'Report Copied',
     addUrlTitle: 'Add Download URL',
     addUrlPlaceholder: 'https://example.com/video.mp4',
     addUrlFormatLabel: 'Format',
@@ -174,6 +188,13 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     statusPaused: 'متوقف',
     statusCompleted: 'مكتمل',
     statusFailed: 'فشل',
+    statusNeedsRefresh: 'انتهت صلاحية الرابط',
+    openVideoBtn: 'افتح الفيديو',
+    openFolderBtn: 'المجلد',
+    completedBannerPrefix: 'اكتمل التحميل:',
+    dismissBtn: 'إخفاء',
+    copyDiagBtn: 'نسخ تقرير تشخيصي',
+    copyDiagDone: 'تم نسخ التقرير',
     addUrlTitle: 'إضافة رابط تحميل',
     addUrlPlaceholder: 'https://example.com/video.mp4',
     addUrlFormatLabel: 'الصيغة',

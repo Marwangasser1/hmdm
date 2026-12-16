@@ -21,4 +21,14 @@ core-engine = { path = "../../../crates/core-engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["io-util", "process", "sync", "time"] }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]

@@ -35,11 +35,11 @@
   - [x] `storage.session` ring buffer لـ `tabId`/`frameId` + `webRequest.onBeforeSendHeaders` (`extraHeaders`) + `cookies.getAll(partitionKey)`.
   - [x] `content.js` (`all_frames: true`): زر Shadow DOM + Popover API (`popover="manual"`) + إعادة الربط في Fullscreen + ربط `<video src="blob:">` + **Toolbar Badge** كبديل دائم.
   - [x] تصفية إعلانات pre-roll (`.m3u8` > 5 دقائق يفوز) + كشف **DRM** برسالة عربية واضحة + كشف الترجمات `.vtt`/`.srt`.
-- [ ] **1.6 Desktop UI (Svelte 5 + Tailwind) & Installer:**
-  - [ ] **Tray + Lifecycle:** `prevent_exit()`, تدمير النافذة المخفية بعد 60s, ضغط الأحداث `4–10 Hz` عبر `Channel`.
-  - [ ] **Unified IDM Classic Workspace:** شريط أدوات IDM بأيقونات SVG، شجرة التصنيفات، جدول التحميلات بشريط الأجزاء المقسّم، ثيمات **Warm Daylight / Graphite Dark / Auto**، ومحول لغة `EN (LTR)` / `العربية (RTL)`.
-  - [ ] **1-Click Instant Download Setting:** خيار إعدادات للتحميل الفوري بضغطة واحدة بدون نوافذ (مع إشعار Windows Toast `"افتح الفيديو"` وزر **"نسخ تقرير تشخيصي"**).
-  - [ ] **NSIS Per-User Installer + Tauri Updater:** تسجيل `HKCU` Native Messaging + External Extension + Autostart بدون Admin.
+- [x] **1.6 Desktop UI (Svelte 5 + Tailwind) & Installer:**
+  - [x] **Tray + Lifecycle:** `prevent_exit()`, تدمير النافذة المخفية بعد 60s, ضغط الأحداث `4–10 Hz` عبر `Channel` (`200ms` / 5 Hz).
+  - [x] **Unified IDM Classic Workspace:** شريط أدوات IDM بأيقونات SVG، شجرة التصنيفات، جدول التحميلات بشريط الأجزاء المقسّم، ثيمات **Warm Daylight / Graphite Dark / Auto**، ومحول لغة `EN (LTR)` / `العربية (RTL)`.
+  - [x] **1-Click Instant Download Setting:** خيار إعدادات للتحميل الفوري بضغطة واحدة بدون نوافذ (مع إشعار Windows Toast `"افتح الفيديو"` وزر **"نسخ تقرير تشخيصي"**).
+  - [x] **NSIS Per-User Installer Hooks (`hooks.nsh`):** تسجيل `HKCU` Native Messaging + قالب External Extension + Autostart `--minimized` بدون Admin *(توقيع `Tauri Updater` يُفعّل مع مفاتيح النشر في `0.5`)*.
 - [ ] **Exit Check:** الجد يحمل فيديو YouTube وفيديو Facebook وحلقة HLS بضغطة واحدة، والملفات تعمل بالصوت والصورة على مشغل Windows الافتراضي.
 
 ---

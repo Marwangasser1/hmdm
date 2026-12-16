@@ -58,12 +58,35 @@
     id: number;
     filename: string;
     url: string;
+    save_path: string;
     category_id: string | null;
     format_preset: string;
     status: 'queued' | 'downloading' | 'paused' | 'completed' | 'failed' | 'needs_refresh';
     total_bytes: number | null;
     downloaded_bytes: number;
+    speed_bytes_per_sec?: number | null;
+    eta_seconds?: number | null;
+    error_code?: string | null;
+    error_message?: string | null;
     segments: SegmentView[];
+  }
+
+  interface DownloadProgressPayload {
+    download_id: number;
+    status: DownloadItem['status'];
+    downloaded_bytes: number;
+    total_bytes: number | null;
+    speed_bytes_per_sec: number | null;
+    eta_seconds: number | null;
+    segments: SegmentView[];
+    error_code: string | null;
+    error_message: string | null;
+  }
+
+  interface DownloadCompletedPayload {
+    download_id: number;
+    filename: string;
+    save_path: string;
   }
 
   type CategoryFilter =
@@ -110,6 +133,8 @@
   let ipcMessages = $state<IpcEventPayload[]>([]);
   let downloads = $state<DownloadItem[]>([]);
   let errorMsg = $state<string | null>(null);
+  let completedBanner = $state<DownloadCompletedPayload | null>(null);
+  let diagCopied = $state(false);
 
   let t = $derived(DICTIONARY[lang]);
   let primaryCategories = $derived<[CategoryFilter, string][]>([
@@ -189,6 +214,24 @@
     });
   }
 
+  function formatSpeed(speed: number | null | undefined): string {
+    if (!speed || speed <= 0) return '—';
+    if (speed >= 1024 * 1024) return `${(speed / (1024 * 1024)).toFixed(1)} MB/s`;
+    if (speed >= 1024) return `${(speed / 1024).toFixed(0)} KB/s`;
+    return `${speed.toFixed(0)} B/s`;
+  }
+
+  function formatEta(seconds: number | null | undefined): string {
+    if (seconds === null || seconds === undefined || seconds <= 0) return '—';
+    const hrs = Math.floor(seconds / 3600);
+    const mins = Math.floor((seconds % 3600) / 60);
+    const secs = Math.floor(seconds % 60);
+    if (hrs > 0) {
+      return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+
   function formatStatusLabel(status: DownloadItem['status']): string {
     switch (status) {
       case 'downloading':
@@ -197,8 +240,9 @@
         return t.statusPaused;
       case 'completed':
         return t.statusCompleted;
-      case 'failed':
       case 'needs_refresh':
+        return t.statusNeedsRefresh;
+      case 'failed':
         return t.statusFailed;
       default:
         return t.statusQueued;
@@ -292,6 +336,61 @@
       selectedDownloadId = added.id;
       newUrlInput = '';
       showAddUrl = false;
+      if (oneClickDownload) {
+        await invoke('start_or_resume_download', { id: added.id });
+      }
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleResumeSelected() {
+    if (selectedDownloadId === null) return;
+    errorMsg = null;
+    try {
+      await invoke('start_or_resume_download', { id: selectedDownloadId });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handlePauseSelected() {
+    if (selectedDownloadId === null) return;
+    errorMsg = null;
+    try {
+      await invoke('pause_download', { id: selectedDownloadId });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleOpenFile(id: number) {
+    errorMsg = null;
+    try {
+      await invoke('open_download_file', { id });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleOpenFolder(id: number) {
+    errorMsg = null;
+    try {
+      await invoke('open_download_folder', { id });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleCopyDiagnostics() {
+    errorMsg = null;
+    try {
+      const report = await invoke<string>('get_diagnostic_report');
+      await navigator.clipboard.writeText(report);
+      diagCopied = true;
+      setTimeout(() => {
+        diagCopied = false;
+      }, 2500);
     } catch (err) {
       errorMsg = String(err);
     }
@@ -329,11 +428,56 @@
 
   onMount(() => {
     void refreshBackendInfo();
-    const unlistenPromise = listen<IpcEventPayload>('hmdm://ipc-message', (event) => {
-      mergeIpcEvents([event.payload]);
-    });
+    const unlisteners = [
+      listen<IpcEventPayload>('hmdm://ipc-message', (event) => {
+        mergeIpcEvents([event.payload]);
+      }),
+      listen<number>('hmdm://downloads-changed', () => {
+        void invoke<DownloadItem[]>('list_downloads')
+          .then((list) => {
+            downloads = list;
+          })
+          .catch(() => {});
+      }),
+      listen<DownloadProgressPayload>('hmdm://download-progress', (event) => {
+        const p = event.payload;
+        let found = false;
+        downloads = downloads.map((item) => {
+          if (item.id !== p.download_id) return item;
+          found = true;
+          return {
+            ...item,
+            status: p.status,
+            downloaded_bytes: p.downloaded_bytes,
+            total_bytes: p.total_bytes ?? item.total_bytes,
+            speed_bytes_per_sec: p.speed_bytes_per_sec,
+            eta_seconds: p.eta_seconds,
+            segments: p.segments.length > 0 ? p.segments : item.segments,
+            error_code: p.error_code,
+            error_message: p.error_message,
+          };
+        });
+        if (!found) {
+          void invoke<DownloadItem[]>('list_downloads')
+            .then((list) => {
+              downloads = list;
+            })
+            .catch(() => {});
+        }
+      }),
+      listen<DownloadCompletedPayload>('hmdm://download-completed', (event) => {
+        completedBanner = event.payload;
+        void invoke<DownloadItem[]>('list_downloads')
+          .then((list) => {
+            downloads = list;
+          })
+          .catch(() => {});
+      }),
+    ];
     return () => {
-      void unlistenPromise.then((fn) => fn());
+      for (const p of unlisteners) {
+        void p.then((fn) => fn());
+      }
     };
   });
 </script>
@@ -491,8 +635,9 @@
 
       <button
         type="button"
-        disabled={!selectedDownload}
+        disabled={!selectedDownload || selectedDownload.status === 'completed' || selectedDownload.status === 'downloading'}
         class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-45"
+        onclick={handleResumeSelected}
       >
         <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <polygon
@@ -508,8 +653,9 @@
 
       <button
         type="button"
-        disabled={!selectedDownload}
+        disabled={!selectedDownload || selectedDownload.status !== 'downloading'}
         class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-45"
+        onclick={handlePauseSelected}
       >
         <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <rect
@@ -594,6 +740,33 @@
       class="mx-4 mt-3 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] px-3 py-2 text-xs text-[var(--hmdm-danger)]"
     >
       {errorMsg}
+    </div>
+  {/if}
+
+  {#if completedBanner}
+    <div
+      class="mx-4 mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-3 py-2 text-xs"
+    >
+      <div class="flex items-center gap-2 font-semibold text-[var(--hmdm-seg-done)]">
+        <span>{t.completedBannerPrefix}</span>
+        <span><bdi dir="ltr">{completedBanner.filename}</bdi></span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-seg-done)] px-2.5 py-1 text-xs font-semibold text-white hover:opacity-90"
+          onclick={() => completedBanner && handleOpenFile(completedBanner.download_id)}
+        >
+          {t.openVideoBtn}
+        </button>
+        <button
+          type="button"
+          class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-xs text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]"
+          onclick={() => (completedBanner = null)}
+        >
+          {t.dismissBtn}
+        </button>
+      </div>
     </div>
   {/if}
 
@@ -725,13 +898,48 @@
                 <td class="px-3 py-2">
                   <div class="flex flex-col gap-1">
                     <SegmentProgressBar segments={mapSegments(item)} percent={pct} />
-                    <span class="text-[11px] font-medium text-[var(--hmdm-text-muted)]">
-                      {formatStatusLabel(item.status)} (<bdi dir="ltr">{pct.toFixed(0)}%</bdi>)
-                    </span>
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <span class="text-[11px] font-medium text-[var(--hmdm-text-muted)]">
+                        {formatStatusLabel(item.status)} (<bdi dir="ltr">{pct.toFixed(0)}%</bdi>)
+                      </span>
+                      {#if item.status === 'completed'}
+                        <div class="flex items-center gap-1">
+                          <button
+                            type="button"
+                            class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-seg-done)] px-2 py-0.5 text-[10px] font-semibold text-white hover:opacity-90"
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void handleOpenFile(item.id);
+                            }}
+                          >
+                            {t.openVideoBtn}
+                          </button>
+                          <button
+                            type="button"
+                            class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[10px] font-semibold text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]"
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void handleOpenFolder(item.id);
+                            }}
+                          >
+                            {t.openFolderBtn}
+                          </button>
+                        </div>
+                      {/if}
+                    </div>
+                    {#if (item.status === 'failed' || item.status === 'needs_refresh') && (item.error_message || item.error_code)}
+                      <span class="truncate text-[10px] text-[var(--hmdm-danger)]">
+                        {item.error_message || item.error_code}
+                      </span>
+                    {/if}
                   </div>
                 </td>
-                <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">—</td>
-                <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">—</td>
+                <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">
+                  <bdi dir="ltr">{formatSpeed(item.speed_bytes_per_sec)}</bdi>
+                </td>
+                <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">
+                  <bdi dir="ltr">{formatEta(item.eta_seconds)}</bdi>
+                </td>
               </tr>
             {/each}
           </tbody>
@@ -798,15 +1006,24 @@
     {#if showDiagnostics}
       <div class="grid gap-4 border-t border-[var(--hmdm-border)] p-4 md:grid-cols-2">
         <div>
-          <div class="mb-2 flex items-center justify-between">
+          <div class="mb-2 flex items-center justify-between gap-2">
             <h2 class="text-xs font-bold">{t.ipcHeading}</h2>
-            <button
-              type="button"
-              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)]"
-              onclick={refreshBackendInfo}
-            >
-              {t.refreshBtn}
-            </button>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-accent-soft)] px-2 py-0.5 text-[11px] font-semibold text-[var(--hmdm-accent)] hover:bg-[var(--hmdm-surface-hover)]"
+                onclick={handleCopyDiagnostics}
+              >
+                {diagCopied ? t.copyDiagDone : t.copyDiagBtn}
+              </button>
+              <button
+                type="button"
+                class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)]"
+                onclick={refreshBackendInfo}
+              >
+                {t.refreshBtn}
+              </button>
+            </div>
           </div>
           {#if appInfo}
             <p class="mb-2 text-[11px] text-[var(--hmdm-text-muted)]">
