@@ -115,6 +115,11 @@ CREATE INDEX IF NOT EXISTS idx_segments_download ON segments(download_id, segmen
 CREATE INDEX IF NOT EXISTS idx_streams_download ON streams(download_id, stream_type);
 "#;
 
+const SCHEMA_V2_SQL: &str = r#"
+ALTER TABLE downloads ADD COLUMN format_preset TEXT NOT NULL DEFAULT 'mp4_720p';
+INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('default_format_preset', '"mp4_720p"', 0);
+"#;
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("SQLite error: {0}")]
@@ -293,6 +298,7 @@ pub struct NewDownload {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub supports_range: bool,
+    pub format_preset: Option<String>,
     pub headers_json: Option<String>,
 }
 
@@ -316,6 +322,7 @@ pub struct DownloadRecord {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub supports_range: bool,
+    pub format_preset: String,
     pub attempts: i64,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
@@ -385,7 +392,7 @@ pub struct ToolVersionRecord {
 }
 
 pub fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(SCHEMA_V1_SQL)])
+    Migrations::new(vec![M::up(SCHEMA_V1_SQL), M::up(SCHEMA_V2_SQL)])
 }
 
 fn now_unix_secs() -> i64 {
@@ -417,11 +424,12 @@ fn map_download_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord>
         etag: row.get(15)?,
         last_modified: row.get(16)?,
         supports_range: row.get::<_, i64>(17)? != 0,
-        attempts: row.get(18)?,
-        error_code: row.get(19)?,
-        error_message: row.get(20)?,
-        created_at: row.get(21)?,
-        completed_at: row.get(22)?,
+        format_preset: row.get(18)?,
+        attempts: row.get(19)?,
+        error_code: row.get(20)?,
+        error_message: row.get(21)?,
+        created_at: row.get(22)?,
+        completed_at: row.get(23)?,
     })
 }
 
@@ -503,6 +511,11 @@ impl Database {
             Some(raw) if !raw.is_empty() => Some(protect_secret(raw.as_bytes())?),
             _ => None,
         };
+        let format_preset = item
+            .format_preset
+            .as_deref()
+            .map(|p| crate::formats::FormatPreset::from_id(p).as_str())
+            .unwrap_or("mp4_720p");
         let now = now_unix_secs();
 
         self.conn.execute(
@@ -510,12 +523,12 @@ impl Database {
                 url, final_url, page_url, source_kind, title, filename, save_path,
                 category_id, queue_id, priority, status, total_bytes,
                 expected_size_estimated, downloaded_bytes, etag, last_modified,
-                supports_range, headers_dpapi_blob, attempts, created_at
+                supports_range, format_preset, headers_dpapi_blob, attempts, created_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, 0, ?14, ?15,
-                ?16, ?17, 0, ?18
+                ?16, ?17, ?18, 0, ?19
             )",
             params![
                 item.url,
@@ -534,6 +547,7 @@ impl Database {
                 item.etag,
                 item.last_modified,
                 i64::from(item.supports_range),
+                format_preset,
                 encrypted_headers,
                 now,
             ],
@@ -546,7 +560,7 @@ impl Database {
             "SELECT id, url, final_url, page_url, source_kind, title, filename, save_path,
                     category_id, queue_id, priority, status, total_bytes,
                     expected_size_estimated, downloaded_bytes, etag, last_modified,
-                    supports_range, attempts, error_code, error_message, created_at, completed_at
+                    supports_range, format_preset, attempts, error_code, error_message, created_at, completed_at
              FROM downloads
              WHERE id = ?1",
         )?;
@@ -558,7 +572,7 @@ impl Database {
             "SELECT id, url, final_url, page_url, source_kind, title, filename, save_path,
                     category_id, queue_id, priority, status, total_bytes,
                     expected_size_estimated, downloaded_bytes, etag, last_modified,
-                    supports_range, attempts, error_code, error_message, created_at, completed_at
+                    supports_range, format_preset, attempts, error_code, error_message, created_at, completed_at
              FROM downloads
              ORDER BY created_at DESC, id DESC",
         )?;

@@ -90,7 +90,7 @@
     }
 
     body {
-      width: 344px;
+      width: 320px;
       margin: 0;
       background: var(--hmdm-surface);
       color: var(--hmdm-text);
@@ -146,12 +146,56 @@
       text-overflow: ellipsis;
     }
 
-    .controls-stack {
+    .gear-btn {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius-sm);
+      background: var(--hmdm-surface);
+      color: var(--hmdm-text-muted);
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+
+    .gear-btn:hover,
+    .gear-btn[aria-expanded="true"] {
+      background: var(--hmdm-surface-hover);
+      color: var(--hmdm-text);
+      border-color: var(--hmdm-accent);
+    }
+
+    .settings-panel {
+      margin: 10px 12px 0;
+      padding: 10px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-frame);
       display: flex;
       flex-direction: column;
-      align-items: flex-end;
-      gap: 4px;
-      flex-shrink: 0;
+      gap: 8px;
+    }
+
+    .settings-panel[hidden] {
+      display: none;
+    }
+
+    .settings-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .settings-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--hmdm-text-muted);
+      white-space: nowrap;
     }
 
     .seg-group {
@@ -167,8 +211,8 @@
       border: 0;
       background: transparent;
       color: var(--hmdm-text-muted);
-      padding: 2px 7px;
-      font-size: 10px;
+      padding: 3px 8px;
+      font-size: 11px;
       font-weight: 600;
       cursor: pointer;
       font-family: inherit;
@@ -356,18 +400,49 @@
         <span id="brandSub" class="brand-sub">Desktop Integration</span>
       </div>
     </div>
-    <div class="controls-stack">
+    <button
+      id="settingsToggle"
+      class="gear-btn"
+      type="button"
+      title="Settings"
+      aria-label="Settings"
+      aria-expanded="false"
+      aria-controls="settingsPanel"
+    >
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path
+          d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"
+          stroke="currentColor"
+          stroke-width="1.8"
+        />
+        <path
+          d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      </svg>
+    </button>
+  </header>
+
+  <section id="settingsPanel" class="settings-panel" hidden>
+    <div class="settings-row">
+      <span id="labelLanguage" class="settings-label">Language</span>
       <div class="seg-group" role="group" aria-label="Language">
         <button id="langEn" class="seg-btn active" type="button" dir="ltr">EN</button>
         <button id="langAr" class="seg-btn" type="button" dir="rtl">العربية</button>
       </div>
+    </div>
+    <div class="settings-row">
+      <span id="labelTheme" class="settings-label">Theme</span>
       <div class="seg-group" role="group" aria-label="Theme">
         <button id="themeAuto" class="seg-btn active" type="button">Auto</button>
         <button id="themeDaylight" class="seg-btn" type="button">Daylight</button>
         <button id="themeGraphite" class="seg-btn" type="button">Graphite</button>
       </div>
     </div>
-  </header>
+  </section>
 
   <main class="content">
     <div class="status-card">

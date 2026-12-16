@@ -2,6 +2,7 @@ export type Lang = 'en' | 'ar';
 
 export interface UiDictionary {
   subtitle: string;
+  quickSettingsTitle: string;
   themeAuto: string;
   themeDaylight: string;
   themeGraphite: string;
@@ -39,13 +40,14 @@ export interface UiDictionary {
   statusFailed: string;
   addUrlTitle: string;
   addUrlPlaceholder: string;
+  addUrlFormatLabel: string;
   addUrlSubmit: string;
   cancelBtn: string;
   optionsTitle: string;
   optOneClickTitle: string;
   optOneClickDesc: string;
-  optCompatTitle: string;
-  optCompatDesc: string;
+  optDefaultFormatLabel: string;
+  optDefaultFormatDesc: string;
   optThemeLabel: string;
   optLangLabel: string;
   optSummaryLabel: string;
@@ -68,6 +70,7 @@ export interface UiDictionary {
 export const DICTIONARY: Record<Lang, UiDictionary> = {
   en: {
     subtitle: 'Hany Mansi Download Manager',
+    quickSettingsTitle: 'Language & Theme',
     themeAuto: 'Auto',
     themeDaylight: 'Daylight',
     themeGraphite: 'Graphite',
@@ -105,17 +108,18 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     statusFailed: 'Failed',
     addUrlTitle: 'Add Download URL',
     addUrlPlaceholder: 'https://example.com/video.mp4',
+    addUrlFormatLabel: 'Format',
     addUrlSubmit: 'Add Download',
     cancelBtn: 'Cancel',
     optionsTitle: 'Download Options',
     optOneClickTitle: '1-Click Instant Download (No Popups)',
     optOneClickDesc:
       'Starts browser captures immediately with zero confirmation dialogs and notifies on completion.',
-    optCompatTitle: 'Universal H.264 720p MP4 Preset',
-    optCompatDesc:
-      'Automatically picks H.264 video and AAC audio so downloads play on every TV, phone, and laptop.',
-    optThemeLabel: 'Appearance Theme',
-    optLangLabel: 'Interface Language',
+    optDefaultFormatLabel: 'Default Download Format & Quality',
+    optDefaultFormatDesc:
+      'Used automatically for 1-click browser downloads and preselected when adding URLs.',
+    optThemeLabel: 'Theme',
+    optLangLabel: 'Language',
     optSummaryLabel: 'Active Behavior',
     optSummaryEnabled: 'Instant 1-click capture enabled (no popup prompts)',
     optSummaryDisabled: 'Standard confirmation dialogs enabled',
@@ -134,6 +138,7 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
   },
   ar: {
     subtitle: 'هاني منسي داونلود مانجر',
+    quickSettingsTitle: 'اللغة والثيم',
     themeAuto: 'تلقائي',
     themeDaylight: 'نهاري',
     themeGraphite: 'داكن',
@@ -171,17 +176,18 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     statusFailed: 'فشل',
     addUrlTitle: 'إضافة رابط تحميل',
     addUrlPlaceholder: 'https://example.com/video.mp4',
+    addUrlFormatLabel: 'الصيغة',
     addUrlSubmit: 'إضافة للتحميل',
     cancelBtn: 'إلغاء',
     optionsTitle: 'إعدادات التحميل',
     optOneClickTitle: 'التحميل الفوري بضغطة واحدة (بدون نوافذ)',
     optOneClickDesc:
       'يبدأ التحميل فورًا عند الضغط في المتصفح دون نوافذ منبثقة مزعجة مع إشعار عند الاكتمال.',
-    optCompatTitle: 'الجودة المتوافقة مع كل الأجهزة',
-    optCompatDesc:
-      'يختار صيغة متوافقة تلقائيًا لضمان تشغيل الفيديو بالصوت والصورة على التلفزيون والهاتف والحاسوب.',
-    optThemeLabel: 'سمة الألوان',
-    optLangLabel: 'لغة الواجهة',
+    optDefaultFormatLabel: 'الصيغة والجودة الافتراضية',
+    optDefaultFormatDesc:
+      'تُستخدم تلقائيًا عند التحميل السريع بضغطة واحدة ويمكن تغييرها عند إضافة رابط.',
+    optThemeLabel: 'الثيم',
+    optLangLabel: 'اللغة',
     optSummaryLabel: 'الوضع الحالي',
     optSummaryEnabled: 'التحميل الفوري بضغطة واحدة مفعّل بدون نوافذ',
     optSummaryDisabled: 'نوافذ التأكيد الكلاسيكية مفعّلة',

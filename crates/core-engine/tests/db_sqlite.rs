@@ -30,6 +30,10 @@ fn file_backed_db_enables_wal_and_foreign_keys_and_seeds_defaults() {
     assert_eq!(settings.get("lang"), Some(&json!("en")));
     assert_eq!(settings.get("one_click_download"), Some(&json!(true)));
     assert_eq!(settings.get("compat_h264_720p"), Some(&json!(true)));
+    assert_eq!(
+        settings.get("default_format_preset"),
+        Some(&json!("mp4_720p"))
+    );
 
     let categories = db.list_categories().expect("list_categories");
     let names: Vec<_> = categories.iter().map(|c| c.name.as_str()).collect();
@@ -81,6 +85,7 @@ fn downloads_segments_streams_crud_and_cascade_delete() {
             etag: Some("\"etag-1\"".to_string()),
             last_modified: None,
             supports_range: true,
+            format_preset: Some("mp4_1080p".to_string()),
             headers_json: Some(headers_json.to_string()),
         })
         .expect("insert_download");
@@ -141,6 +146,7 @@ fn downloads_segments_streams_crud_and_cascade_delete() {
     assert_eq!(list.len(), 1);
     let item = &list[0];
     assert_eq!(item.download.id, download_id);
+    assert_eq!(item.download.format_preset, "mp4_1080p");
     assert_eq!(
         item.download.title.as_deref(),
         Some("فيلم وثائقي - الحلقة ١")

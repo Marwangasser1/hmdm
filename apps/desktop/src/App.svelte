@@ -4,6 +4,12 @@
   import { listen } from '@tauri-apps/api/event';
   import { DICTIONARY, type Lang } from './lib/i18n';
   import {
+    FORMAT_GROUPS,
+    getFormatShortLabel,
+    isFormatPresetId,
+    type FormatPresetId,
+  } from './lib/formats';
+  import {
     applyThemePreference,
     isThemePreference,
     loadInitialTheme,
@@ -53,6 +59,7 @@
     filename: string;
     url: string;
     category_id: string | null;
+    format_preset: string;
     status: 'queued' | 'downloading' | 'paused' | 'completed' | 'failed' | 'needs_refresh';
     total_bytes: number | null;
     downloaded_bytes: number;
@@ -70,6 +77,7 @@
     | 'finished';
 
   const LANG_STORAGE_KEY = 'hmdm.lang';
+  const THEME_MODES: ThemePreference[] = ['auto', 'daylight', 'graphite'];
 
   function loadInitialLang(): Lang {
     try {
@@ -84,10 +92,12 @@
   let lang = $state<Lang>(loadInitialLang());
   let theme = $state<ThemePreference>(loadInitialTheme());
   let oneClickDownload = $state(true);
-  let compatH264 = $state(true);
+  let defaultFormatPreset = $state<FormatPresetId>('mp4_720p');
+  let selectedAddFormat = $state<FormatPresetId>('mp4_720p');
 
   let selectedCategory = $state<CategoryFilter>('all');
   let selectedDownloadId = $state<number | null>(null);
+  let showQuickSettings = $state(false);
   let showAddUrl = $state(false);
   let newUrlInput = $state('');
   let showOptions = $state(false);
@@ -99,8 +109,6 @@
   let ipcMessages = $state<IpcEventPayload[]>([]);
   let downloads = $state<DownloadItem[]>([]);
   let errorMsg = $state<string | null>(null);
-
-  const THEME_MODES: ThemePreference[] = ['auto', 'daylight', 'graphite'];
 
   let t = $derived(DICTIONARY[lang]);
   let primaryCategories = $derived<[CategoryFilter, string][]>([
@@ -219,22 +227,32 @@
     void persistSetting('one_click_download', checked);
   }
 
-  function toggleCompatH264(checked: boolean) {
-    compatH264 = checked;
-    void persistSetting('compat_h264_720p', checked);
+  function selectDefaultFormat(next: string) {
+    if (!isFormatPresetId(next)) return;
+    defaultFormatPreset = next;
+    selectedAddFormat = next;
+    void persistSetting('default_format_preset', next);
+  }
+
+  function toggleAddUrlBar() {
+    showAddUrl = !showAddUrl;
+    if (showAddUrl) {
+      selectedAddFormat = defaultFormatPreset;
+    }
   }
 
   async function refreshBackendInfo() {
     errorMsg = null;
     try {
-      const [info, toolsManifest, statuses, recentEvents, settings, dbDownloads] = await Promise.all([
-        invoke<AppInfo>('get_app_info'),
-        invoke<ToolsManifest>('get_tools_manifest'),
-        invoke<Record<string, ToolStatus>>('get_tools_status'),
-        invoke<IpcEventPayload[]>('get_recent_ipc_events'),
-        invoke<Record<string, unknown>>('get_settings'),
-        invoke<DownloadItem[]>('list_downloads'),
-      ]);
+      const [info, toolsManifest, statuses, recentEvents, settings, dbDownloads] =
+        await Promise.all([
+          invoke<AppInfo>('get_app_info'),
+          invoke<ToolsManifest>('get_tools_manifest'),
+          invoke<Record<string, ToolStatus>>('get_tools_status'),
+          invoke<IpcEventPayload[]>('get_recent_ipc_events'),
+          invoke<Record<string, unknown>>('get_settings'),
+          invoke<DownloadItem[]>('list_downloads'),
+        ]);
       appInfo = info;
       manifest = toolsManifest;
       toolStatuses = statuses;
@@ -250,8 +268,9 @@
       if (typeof settings.one_click_download === 'boolean') {
         oneClickDownload = settings.one_click_download;
       }
-      if (typeof settings.compat_h264_720p === 'boolean') {
-        compatH264 = settings.compat_h264_720p;
+      if (isFormatPresetId(settings.default_format_preset)) {
+        defaultFormatPreset = settings.default_format_preset;
+        selectedAddFormat = settings.default_format_preset;
       }
     } catch (err) {
       errorMsg = String(err);
@@ -264,7 +283,10 @@
     if (!trimmed) return;
     errorMsg = null;
     try {
-      const added = await invoke<DownloadItem>('add_download_url', { rawUrl: trimmed });
+      const added = await invoke<DownloadItem>('add_download_url', {
+        rawUrl: trimmed,
+        formatPreset: selectedAddFormat,
+      });
       downloads = [added, ...downloads];
       selectedDownloadId = added.id;
       newUrlInput = '';
@@ -300,8 +322,8 @@
 
 <main class="flex min-h-screen flex-col bg-[var(--hmdm-frame)] text-[var(--hmdm-text)]">
   <!-- Header -->
-  <header class="border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-4 py-2.5">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+  <header class="relative border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-4 py-2.5">
+    <div class="flex items-center justify-between gap-3">
       <div class="flex items-center gap-2.5">
         <div
           class="flex h-8 w-8 items-center justify-center rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] text-sm font-bold text-[var(--hmdm-accent-text)]"
@@ -325,51 +347,94 @@
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2">
-        <!-- Theme Selector -->
-        <div
-          class="inline-flex overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)]"
-          role="group"
-          aria-label="Theme"
+      <!-- Single Compact Gear Button for Quick Language & Theme -->
+      <div class="relative">
+        <button
+          type="button"
+          title={t.quickSettingsTitle}
+          aria-label={t.quickSettingsTitle}
+          aria-expanded={showQuickSettings}
+          class="flex h-8 w-8 items-center justify-center rounded-[var(--hmdm-radius-sm)] border transition {showQuickSettings
+            ? 'border-[var(--hmdm-accent)] bg-[var(--hmdm-surface-hover)] text-[var(--hmdm-text)]'
+            : 'border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
+          onclick={() => (showQuickSettings = !showQuickSettings)}
         >
-          {#each THEME_MODES as mode}
-            <button
-              type="button"
-              class="px-2.5 py-1 text-[11px] font-semibold transition {theme === mode
-                ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
-                : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
-              onclick={() => selectTheme(mode)}
-            >
-              {mode === 'auto' ? t.themeAuto : mode === 'daylight' ? t.themeDaylight : t.themeGraphite}
-            </button>
-          {/each}
-        </div>
+          <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path
+              d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"
+              stroke="currentColor"
+              stroke-width="1.8"
+            />
+            <path
+              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
+              stroke="currentColor"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </button>
 
-        <!-- Language Selector -->
-        <div
-          class="inline-flex overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)]"
-          role="group"
-          aria-label="Language"
-        >
-          <button
-            type="button"
-            class="px-2.5 py-1 text-[11px] font-semibold transition {lang === 'en'
-              ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
-              : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
-            onclick={() => selectLang('en')}
+        {#if showQuickSettings}
+          <div
+            class="absolute end-0 top-10 z-40 w-64 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-3 shadow-md"
           >
-            <bdi dir="ltr">EN</bdi>
-          </button>
-          <button
-            type="button"
-            class="px-2.5 py-1 text-[11px] font-semibold transition {lang === 'ar'
-              ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
-              : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
-            onclick={() => selectLang('ar')}
-          >
-            العربية
-          </button>
-        </div>
+            <div class="mb-2.5 flex items-center justify-between gap-2">
+              <span class="text-[11px] font-semibold text-[var(--hmdm-text-muted)]">
+                {t.optLangLabel}
+              </span>
+              <div
+                class="inline-flex overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)]"
+                role="group"
+              >
+                <button
+                  type="button"
+                  class="px-2.5 py-1 text-[11px] font-semibold transition {lang === 'en'
+                    ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+                    : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
+                  onclick={() => selectLang('en')}
+                >
+                  <bdi dir="ltr">EN</bdi>
+                </button>
+                <button
+                  type="button"
+                  class="px-2.5 py-1 text-[11px] font-semibold transition {lang === 'ar'
+                    ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+                    : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
+                  onclick={() => selectLang('ar')}
+                >
+                  العربية
+                </button>
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-semibold text-[var(--hmdm-text-muted)]">
+                {t.optThemeLabel}
+              </span>
+              <div
+                class="inline-flex overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)]"
+                role="group"
+              >
+                {#each THEME_MODES as mode}
+                  <button
+                    type="button"
+                    class="px-2 py-1 text-[11px] font-semibold transition {theme === mode
+                      ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+                      : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]'}"
+                    onclick={() => selectTheme(mode)}
+                  >
+                    {mode === 'auto'
+                      ? t.themeAuto
+                      : mode === 'daylight'
+                        ? t.themeDaylight
+                        : t.themeGraphite}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          </div>
+        {/if}
       </div>
     </div>
   </header>
@@ -380,71 +445,112 @@
     aria-label="Toolbar"
   >
     <div class="flex flex-wrap items-center gap-1.5">
-      <!-- Add URL -->
       <button
         type="button"
         class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
-        onclick={() => (showAddUrl = !showAddUrl)}
+        onclick={toggleAddUrlBar}
       >
         <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle cx="12" cy="12" r="9" fill="var(--hmdm-accent-soft)" stroke="var(--hmdm-accent)" stroke-width="1.6" />
-          <path d="M12 8v8M8 12h8" stroke="var(--hmdm-accent)" stroke-width="1.8" stroke-linecap="round" />
+          <circle
+            cx="12"
+            cy="12"
+            r="9"
+            fill="var(--hmdm-accent-soft)"
+            stroke="var(--hmdm-accent)"
+            stroke-width="1.6"
+          />
+          <path
+            d="M12 8v8M8 12h8"
+            stroke="var(--hmdm-accent)"
+            stroke-width="1.8"
+            stroke-linecap="round"
+          />
         </svg>
         <span>{t.tbAddUrl}</span>
       </button>
 
-      <!-- Resume -->
       <button
         type="button"
         disabled={!selectedDownload}
-        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-45 disabled:pointer-events-none"
+        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-45"
       >
         <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <polygon points="7,5 19,12 7,19" fill="var(--hmdm-seg-done-soft)" stroke="var(--hmdm-seg-done)" stroke-width="1.6" stroke-linejoin="round" />
+          <polygon
+            points="7,5 19,12 7,19"
+            fill="var(--hmdm-seg-done-soft)"
+            stroke="var(--hmdm-seg-done)"
+            stroke-width="1.6"
+            stroke-linejoin="round"
+          />
         </svg>
         <span>{t.tbResume}</span>
       </button>
 
-      <!-- Stop -->
       <button
         type="button"
         disabled={!selectedDownload}
-        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-45 disabled:pointer-events-none"
+        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-45"
       >
         <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="6" y="6" width="12" height="12" rx="2" fill="var(--hmdm-surface-subtle)" stroke="var(--hmdm-warning)" stroke-width="1.6" />
+          <rect
+            x="6"
+            y="6"
+            width="12"
+            height="12"
+            rx="2"
+            fill="var(--hmdm-surface-subtle)"
+            stroke="var(--hmdm-warning)"
+            stroke-width="1.6"
+          />
         </svg>
         <span>{t.tbStop}</span>
       </button>
 
-      <!-- Delete -->
       <button
         type="button"
         disabled={!selectedDownload}
-        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-45 disabled:pointer-events-none"
+        class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-45"
         onclick={handleDeleteSelected}
       >
         <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" fill="var(--hmdm-danger-soft)" stroke="var(--hmdm-danger)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+          <path
+            d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12"
+            fill="var(--hmdm-danger-soft)"
+            stroke="var(--hmdm-danger)"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
         </svg>
         <span>{t.tbDelete}</span>
       </button>
 
-      <!-- Options -->
       <button
         type="button"
         class="flex min-w-[70px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
         onclick={() => (showOptions = !showOptions)}
       >
         <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle cx="12" cy="12" r="3" fill="var(--hmdm-accent-soft)" stroke="var(--hmdm-accent)" stroke-width="1.6" />
-          <path d="M12 4v2.2M12 17.8V20M4 12h2.2M17.8 12H20M6.3 6.3l1.6 1.6M16.1 16.1l1.6 1.6M17.7 6.3l-1.6 1.6M7.9 16.1l-1.6 1.6" stroke="var(--hmdm-text-muted)" stroke-width="1.6" stroke-linecap="round" />
+          <circle
+            cx="12"
+            cy="12"
+            r="3"
+            fill="var(--hmdm-accent-soft)"
+            stroke="var(--hmdm-accent)"
+            stroke-width="1.6"
+          />
+          <path
+            d="M12 4v2.2M12 17.8V20M4 12h2.2M17.8 12H20M6.3 6.3l1.6 1.6M16.1 16.1l1.6 1.6M17.7 6.3l-1.6 1.6M7.9 16.1l-1.6 1.6"
+            stroke="var(--hmdm-text-muted)"
+            stroke-width="1.6"
+            stroke-linecap="round"
+          />
         </svg>
         <span>{t.tbOptions}</span>
       </button>
     </div>
 
-    <!-- 1-Click Instant Mode Status Pill -->
+    <!-- Compact Format + 1-Click Instant Status Pill -->
     <button
       type="button"
       class="inline-flex items-center gap-2 rounded-[var(--hmdm-radius)] border px-3 py-1.5 text-xs font-semibold transition {oneClickDownload
@@ -457,6 +563,9 @@
         style:background-color={oneClickDownload ? 'var(--hmdm-seg-done)' : 'var(--hmdm-text-muted)'}
       ></span>
       <span>{oneClickDownload ? t.instantPillOn : t.instantPillOff}</span>
+      <span class="rounded-[var(--hmdm-radius-sm)] border border-current/25 px-1.5 py-0.5 text-[10px]">
+        <bdi dir="ltr">{getFormatShortLabel(defaultFormatPreset)}</bdi>
+      </span>
     </button>
   </nav>
 
@@ -480,8 +589,24 @@
         dir="ltr"
         bind:value={newUrlInput}
         placeholder={t.addUrlPlaceholder}
-        class="min-w-[240px] flex-1 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+        class="min-w-[220px] flex-1 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
       />
+      <label class="text-xs font-semibold text-[var(--hmdm-text-muted)]" for="addFormatSelect">
+        {t.addUrlFormatLabel}
+      </label>
+      <select
+        id="addFormatSelect"
+        bind:value={selectedAddFormat}
+        class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-2 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+      >
+        {#each FORMAT_GROUPS as group}
+          <optgroup label={lang === 'ar' ? group.arLabel : group.enLabel}>
+            {#each group.options as opt}
+              <option value={opt.id}>{lang === 'ar' ? opt.ar : opt.en}</option>
+            {/each}
+          </optgroup>
+        {/each}
+      </select>
       <button
         type="submit"
         class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-3 py-1.5 text-xs font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)]"
@@ -499,9 +624,13 @@
   {/if}
 
   <!-- Main IDM Split Workspace -->
-  <div class="mx-4 mt-3 flex flex-1 flex-col overflow-hidden rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] md:flex-row">
+  <div
+    class="mx-4 mt-3 flex flex-1 flex-col overflow-hidden rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] md:flex-row"
+  >
     <!-- Categories Sidebar -->
-    <aside class="w-full shrink-0 border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5 md:w-48 md:border-b-0 md:border-e">
+    <aside
+      class="w-full shrink-0 border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5 md:w-48 md:border-b-0 md:border-e"
+    >
       <div class="mb-2 px-2 text-[11px] font-bold uppercase tracking-wide text-[var(--hmdm-text-muted)]">
         {t.categoriesHeading}
       </div>
@@ -560,8 +689,15 @@
                   : 'hover:bg-[var(--hmdm-surface-subtle)]'}"
                 onclick={() => (selectedDownloadId = item.id)}
               >
-                <td class="max-w-[260px] truncate px-3 py-2 font-semibold">
-                  <bdi dir="ltr">{item.filename}</bdi>
+                <td class="max-w-[280px] px-3 py-2 font-semibold">
+                  <div class="flex items-center gap-2">
+                    <span class="truncate"><bdi dir="ltr">{item.filename}</bdi></span>
+                    <span
+                      class="shrink-0 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--hmdm-text-muted)]"
+                    >
+                      <bdi dir="ltr">{getFormatShortLabel(item.format_preset)}</bdi>
+                    </span>
+                  </div>
                 </td>
                 <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">
                   <bdi dir="ltr">{formatBytes(item.total_bytes)}</bdi>
@@ -587,11 +723,25 @@
           <p class="text-sm font-bold text-[var(--hmdm-text)]">{t.emptyTitle}</p>
           <p class="mt-1 max-w-md text-xs text-[var(--hmdm-text-muted)]">{t.emptyDesc}</p>
 
-          <!-- Authentic IDM Segmented Progress Legend -->
-          <div class="mt-5 w-full max-w-md rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3 text-start">
-            <div class="mb-2 text-[11px] font-bold text-[var(--hmdm-text-muted)]">{t.legendHeading}</div>
+          <div
+            class="mt-5 w-full max-w-md rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3 text-start"
+          >
+            <div class="mb-2 text-[11px] font-bold text-[var(--hmdm-text-muted)]">
+              {t.legendHeading}
+            </div>
             <SegmentProgressBar
-              segments={['done', 'done', 'done', 'done', 'active', 'active', 'pending', 'pending', 'pending', 'pending']}
+              segments={[
+                'done',
+                'done',
+                'done',
+                'done',
+                'active',
+                'active',
+                'pending',
+                'pending',
+                'pending',
+                'pending',
+              ]}
               percent={60}
             />
             <div class="mt-2.5 flex flex-wrap items-center gap-4 text-[11px] text-[var(--hmdm-text-muted)]">
@@ -647,13 +797,17 @@
             </p>
           {/if}
           {#if ipcMessages.length === 0}
-            <p class="rounded-[var(--hmdm-radius-sm)] border border-dashed border-[var(--hmdm-border)] p-3 text-center text-[11px] text-[var(--hmdm-text-muted)]">
+            <p
+              class="rounded-[var(--hmdm-radius-sm)] border border-dashed border-[var(--hmdm-border)] p-3 text-center text-[11px] text-[var(--hmdm-text-muted)]"
+            >
               {t.waitingIpc}
             </p>
           {:else}
             <ul class="space-y-1.5">
               {#each ipcMessages as msg}
-                <li class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-2.5 py-1.5 text-[11px]">
+                <li
+                  class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-2.5 py-1.5 text-[11px]"
+                >
                   <div class="font-semibold text-[var(--hmdm-seg-done)]">
                     {t.messageFrom}: <bdi dir="ltr">{msg.source}</bdi>
                   </div>
@@ -674,14 +828,18 @@
             <ul class="space-y-1.5 text-[11px]">
               {#each Object.entries(manifest.tools) as [name, tool]}
                 {@const st = toolStatuses[name]}
-                <li class="flex items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5">
+                <li
+                  class="flex items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5"
+                >
                   <div>
                     <span class="font-bold"><bdi dir="ltr">{name}</bdi></span>
                     <span class="mx-1 text-[var(--hmdm-text-muted)]"><bdi dir="ltr">{tool.version}</bdi></span>
                   </div>
                   <div class="flex items-center gap-2">
                     {#if st?.state === 'installed'}
-                      <span class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-1.5 py-0.5 font-semibold text-[var(--hmdm-seg-done)]">
+                      <span
+                        class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-1.5 py-0.5 font-semibold text-[var(--hmdm-seg-done)]"
+                      >
                         {t.toolInstalled}
                       </span>
                     {:else if st?.state === 'corrupted'}
@@ -692,7 +850,9 @@
                         {t.toolCorrupted}
                       </span>
                     {:else}
-                      <span class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-1.5 py-0.5 text-[var(--hmdm-text-muted)]">
+                      <span
+                        class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-1.5 py-0.5 text-[var(--hmdm-text-muted)]"
+                      >
                         {t.toolMissing}
                       </span>
                     {/if}
@@ -716,7 +876,9 @@
       aria-modal="true"
       aria-labelledby="optionsModalTitle"
     >
-      <div class="w-full max-w-md rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-4 shadow-lg">
+      <div
+        class="w-full max-w-md rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-4 shadow-lg"
+      >
         <div class="mb-3 flex items-center justify-between border-b border-[var(--hmdm-border)] pb-2">
           <h2 id="optionsModalTitle" class="text-sm font-bold">{t.optionsTitle}</h2>
           <button
@@ -729,7 +891,32 @@
         </div>
 
         <div class="space-y-3 text-xs">
-          <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
+          <div
+            class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3"
+          >
+            <label class="block font-bold" for="optDefaultFormatSelect">
+              {t.optDefaultFormatLabel}
+            </label>
+            <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optDefaultFormatDesc}</p>
+            <select
+              id="optDefaultFormatSelect"
+              value={defaultFormatPreset}
+              onchange={(e) => selectDefaultFormat((e.currentTarget as HTMLSelectElement).value)}
+              class="mt-2 w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+            >
+              {#each FORMAT_GROUPS as group}
+                <optgroup label={lang === 'ar' ? group.arLabel : group.enLabel}>
+                  {#each group.options as opt}
+                    <option value={opt.id}>{lang === 'ar' ? opt.ar : opt.en}</option>
+                  {/each}
+                </optgroup>
+              {/each}
+            </select>
+          </div>
+
+          <label
+            class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3"
+          >
             <input
               type="checkbox"
               class="mt-0.5 accent-[var(--hmdm-accent)]"
@@ -742,23 +929,14 @@
             </div>
           </label>
 
-          <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
-            <input
-              type="checkbox"
-              class="mt-0.5 accent-[var(--hmdm-accent)]"
-              checked={compatH264}
-              onchange={(e) => toggleCompatH264((e.currentTarget as HTMLInputElement).checked)}
-            />
-            <div>
-              <div class="font-bold">{t.optCompatTitle}</div>
-              <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optCompatDesc}</div>
-            </div>
-          </label>
-
           <div class="grid grid-cols-2 gap-2.5">
-            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5">
+            <div
+              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5"
+            >
               <div class="mb-1.5 text-[11px] font-bold">{t.optThemeLabel}</div>
-              <div class="inline-flex w-full overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]">
+              <div
+                class="inline-flex w-full overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]"
+              >
                 {#each THEME_MODES as mode}
                   <button
                     type="button"
@@ -767,15 +945,23 @@
                       : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]'}"
                     onclick={() => selectTheme(mode)}
                   >
-                    {mode === 'auto' ? t.themeAuto : mode === 'daylight' ? t.themeDaylight : t.themeGraphite}
+                    {mode === 'auto'
+                      ? t.themeAuto
+                      : mode === 'daylight'
+                        ? t.themeDaylight
+                        : t.themeGraphite}
                   </button>
                 {/each}
               </div>
             </div>
 
-            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5">
+            <div
+              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5"
+            >
               <div class="mb-1.5 text-[11px] font-bold">{t.optLangLabel}</div>
-              <div class="inline-flex w-full overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]">
+              <div
+                class="inline-flex w-full overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]"
+              >
                 <button
                   type="button"
                   class="flex-1 px-2 py-1 text-[11px] font-semibold transition {lang === 'en'
@@ -798,7 +984,9 @@
             </div>
           </div>
 
-          <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-frame)] px-3 py-2 text-[11px]">
+          <div
+            class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-frame)] px-3 py-2 text-[11px]"
+          >
             <span class="font-bold">{t.optSummaryLabel}:</span>
             <span class="text-[var(--hmdm-text-muted)]">
               {oneClickDownload ? t.optSummaryEnabled : t.optSummaryDisabled}

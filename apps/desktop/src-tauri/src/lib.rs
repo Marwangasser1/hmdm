@@ -5,6 +5,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use core_engine::db::{Database, DownloadSourceKind, DownloadWithSegments, NewDownload};
+use core_engine::formats::FormatPreset;
 use core_engine::ipc::{resolve_pipe_name, IpcRequest, IpcResponse};
 use core_engine::pipe::{send_pipe_request, PipeServer};
 use core_engine::sanitize::{build_safe_output_path, sanitize_filename};
@@ -121,9 +122,21 @@ fn infer_category_id(filename: &str) -> Option<String> {
     }
 }
 
+fn resolve_effective_format_preset(db: &Database, explicit: Option<&str>) -> FormatPreset {
+    if let Some(raw) = explicit {
+        return FormatPreset::from_id(raw);
+    }
+    if let Ok(Some(serde_json::Value::String(saved))) = db.get_setting_json("default_format_preset")
+    {
+        return FormatPreset::from_id(&saved);
+    }
+    FormatPreset::Mp4720p
+}
+
 fn add_download_to_db(
     db: &Database,
     raw_url: &str,
+    format_preset: Option<&str>,
     base_dir: &Path,
 ) -> Result<DownloadWithSegments, String> {
     let parsed = validate_download_url(raw_url.trim()).map_err(|e| e.to_string())?;
@@ -137,7 +150,12 @@ fn add_download_to_db(
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or(safe_name);
-    let category_id = infer_category_id(&stored_name);
+    let preset = resolve_effective_format_preset(db, format_preset);
+    let category_id = if preset.is_audio_only() {
+        Some("music".to_string())
+    } else {
+        infer_category_id(&stored_name)
+    };
 
     let id = db
         .insert_download(&NewDownload {
@@ -156,6 +174,7 @@ fn add_download_to_db(
             etag: None,
             last_modified: None,
             supports_range: false,
+            format_preset: Some(preset.as_str().to_string()),
             headers_json: None,
         })
         .map_err(|e| e.to_string())?;
@@ -174,10 +193,11 @@ fn add_download_to_db(
 fn add_download_url(
     state: tauri::State<'_, AppState>,
     raw_url: String,
+    format_preset: Option<String>,
 ) -> Result<DownloadWithSegments, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     let base_dir = default_download_dir();
-    add_download_to_db(&db, &raw_url, &base_dir)
+    add_download_to_db(&db, &raw_url, format_preset.as_deref(), &base_dir)
 }
 
 #[tauri::command]
@@ -433,13 +453,29 @@ mod tests {
         let db = Database::open_in_memory().expect("in-memory DB");
         let base_dir = Path::new(r"C:\Users\Test\Videos\HMDM");
 
-        assert!(add_download_to_db(&db, "--exec=calc.exe", base_dir).is_err());
-        assert!(add_download_to_db(&db, "ftp://example.com/a.zip", base_dir).is_err());
+        assert!(add_download_to_db(&db, "--exec=calc.exe", None, base_dir).is_err());
+        assert!(add_download_to_db(&db, "ftp://example.com/a.zip", None, base_dir).is_err());
 
-        let item = add_download_to_db(&db, "https://cdn.example.com/watch/CON.mp4?t=1", base_dir)
-            .expect("valid URL must persist to SQLite");
+        let item = add_download_to_db(
+            &db,
+            "https://cdn.example.com/watch/CON.mp4?t=1",
+            None,
+            base_dir,
+        )
+        .expect("valid URL must persist to SQLite");
         assert_eq!(item.download.filename, "_CON.mp4");
         assert_eq!(item.download.category_id.as_deref(), Some("video"));
-        assert_eq!(db.list_downloads().expect("list_downloads").len(), 1);
+        assert_eq!(item.download.format_preset, "mp4_720p");
+
+        let audio = add_download_to_db(
+            &db,
+            "https://cdn.example.com/watch/clip.mp4",
+            Some("audio_mp3"),
+            base_dir,
+        )
+        .expect("audio_mp3 preset must persist");
+        assert_eq!(audio.download.format_preset, "audio_mp3");
+        assert_eq!(audio.download.category_id.as_deref(), Some("music"));
+        assert_eq!(db.list_downloads().expect("list_downloads").len(), 2);
     }
 }

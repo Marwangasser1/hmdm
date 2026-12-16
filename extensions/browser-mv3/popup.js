@@ -1,6 +1,9 @@
 const STRINGS = {
   en: {
     brandSub: 'Desktop Integration',
+    settingsTitle: 'Settings',
+    labelLanguage: 'Language',
+    labelTheme: 'Theme',
     connectBtn: 'Connect to HMDM',
     pingBtn: 'Quick Ping',
     connecting: 'Connecting to desktop app...',
@@ -24,6 +27,9 @@ const STRINGS = {
   },
   ar: {
     brandSub: 'التكامل مع التطبيق',
+    settingsTitle: 'الإعدادات',
+    labelLanguage: 'اللغة',
+    labelTheme: 'الثيم',
     connectBtn: 'الاتصال بالبرنامج',
     pingBtn: 'فحص سريع',
     connecting: 'جاري الاتصال بالبرنامج...',
@@ -55,6 +61,10 @@ let currentLang = 'en';
 let currentTheme = 'auto';
 
 const brandSub = document.getElementById('brandSub');
+const settingsToggle = document.getElementById('settingsToggle');
+const settingsPanel = document.getElementById('settingsPanel');
+const labelLanguage = document.getElementById('labelLanguage');
+const labelTheme = document.getElementById('labelTheme');
 const langEnBtn = document.getElementById('langEn');
 const langArBtn = document.getElementById('langAr');
 const themeAutoBtn = document.getElementById('themeAuto');
@@ -74,6 +84,11 @@ let lastResultState = { kind: 'neutral', key: 'ready', extra: '' };
 
 function t() {
   return STRINGS[currentLang] || STRINGS.en;
+}
+
+function setSettingsOpen(open) {
+  settingsPanel.hidden = !open;
+  settingsToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
 }
 
 function renderStatus() {
@@ -117,6 +132,10 @@ function applyLanguage(lang) {
 
   const dict = t();
   brandSub.textContent = dict.brandSub;
+  settingsToggle.title = dict.settingsTitle;
+  settingsToggle.setAttribute('aria-label', dict.settingsTitle);
+  labelLanguage.textContent = dict.labelLanguage;
+  labelTheme.textContent = dict.labelTheme;
   testBtn.textContent = dict.connectBtn;
   pingBtn.textContent = dict.pingBtn;
   detailsSummary.textContent = dict.detailsSummary;
@@ -188,6 +207,16 @@ function sendAction(action, pendingKey, successKey) {
     loadSessionPortStatus();
   });
 }
+
+settingsToggle.addEventListener('click', () => {
+  setSettingsOpen(settingsPanel.hidden);
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !settingsPanel.hidden) {
+    setSettingsOpen(false);
+  }
+});
 
 langEnBtn.addEventListener('click', () => saveLanguage('en'));
 langArBtn.addEventListener('click', () => saveLanguage('ar'));
