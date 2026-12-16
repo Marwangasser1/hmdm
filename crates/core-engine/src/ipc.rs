@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -9,7 +10,32 @@ use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use crate::db::DownloadSourceKind;
+
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcCookie {
+    pub domain: String,
+    #[serde(default)]
+    pub include_subdomains: bool,
+    pub path: String,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub expires_at: u64,
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcSubtitle {
+    pub url: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -19,6 +45,27 @@ pub enum IpcRequest {
     Hello {
         source: String,
         tab_url: Option<String>,
+    },
+    EnqueueDownload {
+        url: String,
+        #[serde(default)]
+        page_url: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        filename: Option<String>,
+        #[serde(default)]
+        source_kind: Option<DownloadSourceKind>,
+        #[serde(default)]
+        format_preset: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
+        cookies: Vec<IpcCookie>,
+        #[serde(default)]
+        subtitles: Vec<IpcSubtitle>,
+        #[serde(default)]
+        one_click: Option<bool>,
     },
 }
 
@@ -30,6 +77,11 @@ pub enum IpcResponse {
         app: String,
         version: String,
         message: String,
+    },
+    DownloadAccepted {
+        download_id: i64,
+        filename: String,
+        source_kind: DownloadSourceKind,
     },
     Error {
         message: String,

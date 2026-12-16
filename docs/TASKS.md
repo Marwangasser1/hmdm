@@ -27,10 +27,10 @@
   - [x] تغليف كل Job بـ `KILL_ON_JOB_CLOSE` + `CREATE_NO_WINDOW` (`job_object.rs`).
   - [x] **`yt-dlp` + `Deno`:** صيغ متعددة (`FormatPreset`: MP4 720p/1080p/Best/480p، MKV/WebM، صوت فقط MP3/M4A/Opus)، تمرير `cookies.txt` مؤقت فقط عند age-gate، سياسة التحديث اليومي وعند الفشل (stable -> nightly)، تحليل `--newline --progress-template` JSON + كشف DRM (Golden fixtures).
   - [x] **`N_m3u8DL-RE` + `FFmpeg`:** تمرير Headers والترجمة `.vtt`/`.srt` وتفضيل الصوت العربي (`--select-audio` / `--select-subtitle`)، واختبارات Golden fixtures لمخرجات CLI.
-- [ ] **1.4 Custom Rust HTTP Engine (v0.1 Static Segments):**
-  - [ ] فحص بـ `GET Range: bytes=0-` (الاحتفاظ بالاتصال كـ Segment 1)، `reqwest` + `rustls-platform-verifier` + `ring`.
-  - [ ] `N` شرائح ثابتة + `FlushFileBuffers` قبل Commit SQLite (كل 2–5s) + إعادة تحميل آخر 64 KB عند Resume + تحقق `ETag`/`Last-Modified` + Backoff على `429/503`.
-  - [ ] فحص المساحة الحرة (`GetDiskFreeSpaceExW`: `1.05x` مباشر، `2x` HLS/`yt-dlp`) + منع `> 4 GB` على FAT32 + `SetThreadExecutionState` لمنع السكون.
+- [x] **1.4 Custom Rust HTTP Engine (v0.1 Static Segments):**
+  - [x] فحص بـ `GET Range: bytes=0-` (الاحتفاظ بالاتصال كـ Segment 1)، `reqwest` + `rustls-platform-verifier` + `ring`.
+  - [x] `N` شرائح ثابتة + `FlushFileBuffers` قبل Commit SQLite (كل 2–5s) + إعادة تحميل آخر 64 KB عند Resume + تحقق `ETag`/`Last-Modified` + Backoff على `429/503`.
+  - [x] فحص المساحة الحرة (`GetDiskFreeSpaceExW`: `1.05x` مباشر، `2x` HLS/`yt-dlp`) + منع `> 4 GB` على FAT32 + `SetThreadExecutionState` لمنع السكون.
 - [ ] **1.5 MV3 Browser Extension (Chrome + Edge):**
   - [ ] `storage.session` ring buffer لـ `tabId`/`frameId` + `webRequest.onBeforeSendHeaders` (`extraHeaders`) + `cookies.getAll(partitionKey)`.
   - [ ] `content.js` (`all_frames: true`): زر Shadow DOM + Popover API (`popover="manual"`) + إعادة الربط في Fullscreen + ربط `<video src="blob:">` + **Toolbar Badge** كبديل دائم.

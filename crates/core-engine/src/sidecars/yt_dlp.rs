@@ -27,6 +27,7 @@ pub struct YtDlpJobSpec {
     pub ffmpeg_path: PathBuf,
     pub cookies_path: Option<PathBuf>,
     pub headers: BTreeMap<String, String>,
+    pub impersonate: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +141,14 @@ pub fn build_yt_dlp_args(spec: &YtDlpJobSpec) -> Result<Vec<String>, SidecarErro
         let (clean_k, clean_v) = validate_http_header(k, v)?;
         flags.push("--add-header".to_string());
         flags.push(format!("{clean_k}:{clean_v}"));
+    }
+
+    if let Some(target) = &spec.impersonate {
+        let clean_target = target.trim();
+        if !clean_target.is_empty() && !clean_target.chars().any(char::is_control) {
+            flags.push("--impersonate".to_string());
+            flags.push(clean_target.to_string());
+        }
     }
 
     let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();

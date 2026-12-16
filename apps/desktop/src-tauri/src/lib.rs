@@ -8,6 +8,7 @@ use core_engine::db::{Database, DownloadSourceKind, DownloadWithSegments, NewDow
 use core_engine::formats::FormatPreset;
 use core_engine::ipc::{resolve_pipe_name, IpcRequest, IpcResponse};
 use core_engine::pipe::{send_pipe_request, PipeServer};
+use core_engine::router::classify_download_route;
 use core_engine::sanitize::{build_safe_output_path, sanitize_filename};
 use core_engine::security::validate_download_url;
 use core_engine::tools::{default_tools_base_dir, inspect_tools_status, ToolStatus, ToolsManifest};
@@ -360,6 +361,108 @@ pub fn run() {
                             app: "HMDM".to_string(),
                             version: env!("CARGO_PKG_VERSION").to_string(),
                             message: format!("Connected to HMDM (source: {source})"),
+                        }
+                    }
+                    IpcRequest::EnqueueDownload {
+                        url,
+                        page_url,
+                        title,
+                        filename,
+                        source_kind,
+                        format_preset,
+                        headers,
+                        ..
+                    } => {
+                        let validated = match validate_download_url(url.trim()) {
+                            Ok(u) => u,
+                            Err(err) => {
+                                return IpcResponse::Error {
+                                    message: err.to_string(),
+                                };
+                            }
+                        };
+                        let (_route, kind) =
+                            classify_download_route(validated.as_str(), source_kind);
+                        let raw_seg = validated
+                            .path_segments()
+                            .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+                            .unwrap_or("download.bin");
+                        let chosen_raw = filename
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| title.as_deref().filter(|s| !s.trim().is_empty()))
+                            .unwrap_or(raw_seg);
+                        let safe_name = sanitize_filename(chosen_raw);
+                        let base_dir = default_download_dir();
+                        let Ok(safe_path) = build_safe_output_path(&base_dir, &safe_name) else {
+                            return IpcResponse::Error {
+                                message: "Output path exceeds safe Windows limits".to_string(),
+                            };
+                        };
+                        let stored_name = safe_path
+                            .file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                            .unwrap_or(safe_name);
+                        let headers_json = if headers.is_empty() {
+                            None
+                        } else {
+                            serde_json::to_string(&headers).ok()
+                        };
+                        let state = app_handle.state::<AppState>();
+                        let inserted = {
+                            let Ok(db_guard) = state.db.lock() else {
+                                return IpcResponse::Error {
+                                    message: "Database lock unavailable".to_string(),
+                                };
+                            };
+                            let preset = resolve_effective_format_preset(
+                                &db_guard,
+                                format_preset.as_deref(),
+                            );
+                            let category_id = if preset.is_audio_only() {
+                                Some("music".to_string())
+                            } else if matches!(
+                                kind,
+                                DownloadSourceKind::Hls
+                                    | DownloadSourceKind::Dash
+                                    | DownloadSourceKind::Platform
+                            ) {
+                                Some("video".to_string())
+                            } else {
+                                infer_category_id(&stored_name)
+                            };
+                            db_guard.insert_download(&NewDownload {
+                                url: validated.as_str().to_string(),
+                                final_url: None,
+                                page_url,
+                                source_kind: kind,
+                                title,
+                                filename: stored_name.clone(),
+                                save_path: safe_path.display().to_string(),
+                                category_id,
+                                queue_id: Some("main".to_string()),
+                                priority: 0,
+                                total_bytes: None,
+                                expected_size_estimated: false,
+                                etag: None,
+                                last_modified: None,
+                                supports_range: false,
+                                format_preset: Some(preset.as_str().to_string()),
+                                headers_json,
+                            })
+                        };
+                        match inserted {
+                            Ok(download_id) => {
+                                let _ = app_handle.emit("hmdm://downloads-changed", download_id);
+                                IpcResponse::DownloadAccepted {
+                                    download_id,
+                                    filename: stored_name,
+                                    source_kind: kind,
+                                }
+                            }
+                            Err(err) => IpcResponse::Error {
+                                message: err.to_string(),
+                            },
                         }
                     }
                 })

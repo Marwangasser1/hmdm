@@ -134,6 +134,7 @@ fn yt_dlp_args_enforce_deno_double_dash_and_temp_cookies_cleanup() {
             ffmpeg_path: PathBuf::from(r"C:\Tools\ffmpeg\bin\ffmpeg.exe"),
             cookies_path: Some(cookie_path.clone()),
             headers,
+            impersonate: None,
         };
 
         let args = build_yt_dlp_args(&spec).expect("build_yt_dlp_args");
@@ -165,6 +166,7 @@ fn yt_dlp_args_enforce_deno_double_dash_and_temp_cookies_cleanup() {
         ffmpeg_path: PathBuf::from(r"C:\Tools\ffmpeg\bin\ffmpeg.exe"),
         cookies_path: None,
         headers: BTreeMap::new(),
+        impersonate: None,
     };
     assert!(matches!(
         build_yt_dlp_args(&bad_url_spec),
@@ -181,6 +183,7 @@ fn yt_dlp_args_enforce_deno_double_dash_and_temp_cookies_cleanup() {
         ffmpeg_path: PathBuf::from(r"C:\Tools\ffmpeg\bin\ffmpeg.exe"),
         cookies_path: None,
         headers: bad_headers,
+        impersonate: None,
     };
     assert!(matches!(
         build_yt_dlp_args(&bad_header_spec),

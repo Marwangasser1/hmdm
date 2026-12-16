@@ -203,6 +203,9 @@ mod tests {
                 version: "0.1.0".to_string(),
                 message: format!("connected from {source}"),
             },
+            IpcRequest::EnqueueDownload { .. } => IpcResponse::Error {
+                message: "unused in unit test".to_string(),
+            },
         })
         .expect("start pipe server");
 

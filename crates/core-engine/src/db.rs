@@ -662,6 +662,84 @@ impl Database {
         Ok(affected > 0)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_download_metadata(
+        &self,
+        id: i64,
+        final_url: Option<&str>,
+        filename: &str,
+        save_path: &str,
+        total_bytes: Option<i64>,
+        expected_size_estimated: bool,
+        etag: Option<&str>,
+        last_modified: Option<&str>,
+        supports_range: bool,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE downloads
+             SET final_url = COALESCE(?2, final_url),
+                 filename = ?3,
+                 save_path = ?4,
+                 total_bytes = COALESCE(?5, total_bytes),
+                 expected_size_estimated = ?6,
+                 etag = COALESCE(?7, etag),
+                 last_modified = COALESCE(?8, last_modified),
+                 supports_range = ?9
+             WHERE id = ?1",
+            params![
+                id,
+                final_url,
+                filename,
+                save_path,
+                total_bytes,
+                i64::from(expected_size_estimated),
+                etag,
+                last_modified,
+                i64::from(supports_range),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_progress_direct(
+        &self,
+        id: i64,
+        downloaded_bytes: i64,
+        total_bytes: Option<i64>,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE downloads
+             SET downloaded_bytes = ?2,
+                 total_bytes = COALESCE(?3, total_bytes)
+             WHERE id = ?1",
+            params![id, downloaded_bytes, total_bytes],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_segments(&self, download_id: i64) -> Result<(), DbError> {
+        self.conn.execute(
+            "DELETE FROM segments WHERE download_id = ?1",
+            params![download_id],
+        )?;
+        self.conn.execute(
+            "UPDATE downloads SET downloaded_bytes = 0 WHERE id = ?1",
+            params![download_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_interrupted_downloads(&self) -> Result<usize, DbError> {
+        let affected = self.conn.execute(
+            "UPDATE downloads SET status = ?1 WHERE status = ?2",
+            params![
+                DownloadStatus::Paused.as_str(),
+                DownloadStatus::Downloading.as_str()
+            ],
+        )?;
+        Ok(affected)
+    }
+
     pub fn upsert_segments(
         &mut self,
         download_id: i64,

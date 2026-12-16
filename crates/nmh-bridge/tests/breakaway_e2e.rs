@@ -37,6 +37,9 @@ fn run_mock_app() {
                 version: "0.1.0".to_string(),
                 message: format!("pid={pid}|source={source}"),
             },
+            IpcRequest::EnqueueDownload { .. } => IpcResponse::Error {
+                message: "unused in e2e mock".to_string(),
+            },
         })
         .expect("mock_app start PipeServer");
 
