@@ -13,6 +13,12 @@ const STRINGS = {
     pingOk: 'Desktop app responded.',
     failed: 'Connection failed.',
     detailsSummary: 'Technical details',
+    mediaHeading: 'Detected Media',
+    mediaEmpty: 'No video streams captured on this tab yet.',
+    mediaDownloadBtn: 'Download',
+    mediaQueuedOk: 'Queued download in HMDM.',
+    mediaPageBtn: 'Download Page Video',
+    drmBlockedMsg: 'This stream is DRM-protected and cannot be downloaded.',
     themeAuto: 'Auto',
     themeDaylight: 'Daylight',
     themeGraphite: 'Graphite',
@@ -46,6 +52,12 @@ const STRINGS = {
     pingOk: 'التطبيق يعمل ويستجيب.',
     failed: 'تعذر الاتصال بالتطبيق.',
     detailsSummary: 'تفاصيل تقنية',
+    mediaHeading: 'الوسائط المكتشفة',
+    mediaEmpty: 'لم يتم التقاط بث فيديو في هذا التبويب بعد.',
+    mediaDownloadBtn: 'تحميل',
+    mediaQueuedOk: 'تم إرسال التحميل إلى HMDM بنجاح.',
+    mediaPageBtn: 'تحميل فيديو الصفحة',
+    drmBlockedMsg: 'هذا البث محمي بتقنية DRM ولا يمكن تحميله.',
     themeAuto: 'تلقائي',
     themeDaylight: 'نهاري',
     themeGraphite: 'داكن',
@@ -93,9 +105,12 @@ const pingBtn = document.getElementById('pingBtn');
 const resultBanner = document.getElementById('resultBanner');
 const detailsSummary = document.getElementById('detailsSummary');
 const output = document.getElementById('output');
+const mediaHeading = document.getElementById('mediaHeading');
+const mediaContainer = document.getElementById('mediaContainer');
 
 let lastState = { status: 'idle', detail: 'com.hmdm.host' };
 let lastResultState = { kind: 'neutral', key: 'ready', extra: '' };
+let lastTabMedia = { media: [], subtitles: [], topDrm: null, pageUrl: null, pageTitle: null };
 
 function t() {
   return STRINGS[currentLang] || STRINGS.en;
@@ -164,12 +179,14 @@ function applyLanguage(lang) {
   testBtn.textContent = dict.connectBtn;
   pingBtn.textContent = dict.pingBtn;
   detailsSummary.textContent = dict.detailsSummary;
+  if (mediaHeading) mediaHeading.textContent = dict.mediaHeading;
   themeAutoBtn.textContent = dict.themeAuto;
   themeDaylightBtn.textContent = dict.themeDaylight;
   themeGraphiteBtn.textContent = dict.themeGraphite;
 
   renderStatus();
   renderResultBanner();
+  renderDetectedMedia();
 }
 
 function saveLanguage(lang) {
@@ -184,6 +201,147 @@ function saveTheme(theme) {
   if (chrome.storage && chrome.storage.local) {
     chrome.storage.local.set({ [THEME_KEY]: currentTheme }).catch(() => {});
   }
+}
+
+function triggerMediaDownload(item) {
+  testBtn.disabled = true;
+  pingBtn.disabled = true;
+  lastResultState = { kind: 'neutral', key: 'connecting', extra: '' };
+  renderResultBanner();
+
+  const targetUrl = item ? item.url : lastTabMedia.pageUrl;
+  chrome.runtime.sendMessage(
+    {
+      action: 'download_media',
+      url: targetUrl,
+      page_url: lastTabMedia.pageUrl,
+      title: lastTabMedia.pageTitle,
+      source_kind: item ? item.kind : null,
+      headers: (item && item.headers) || {},
+      subtitles: (item && item.subtitles) || lastTabMedia.subtitles || [],
+    },
+    (reply) => {
+      testBtn.disabled = false;
+      pingBtn.disabled = false;
+      if (chrome.runtime.lastError) {
+        const msg = chrome.runtime.lastError.message;
+        lastResultState = { kind: 'err', key: 'failed', extra: msg };
+        output.textContent = JSON.stringify({ ok: false, error: msg }, null, 2);
+      } else if (reply && reply.ok && reply.response && reply.response.type !== 'error') {
+        lastResultState = { kind: 'ok', key: 'mediaQueuedOk', extra: '' };
+        output.textContent = JSON.stringify(reply, null, 2);
+      } else {
+        const errText = (reply && (reply.error || reply.response?.message)) || '';
+        lastResultState = { kind: 'err', key: 'failed', extra: errText };
+        output.textContent = JSON.stringify(reply || {}, null, 2);
+      }
+      renderResultBanner();
+      loadSessionPortStatus();
+    }
+  );
+}
+
+function shortMediaLabel(url) {
+  try {
+    const parsed = new URL(url);
+    const seg = parsed.pathname.split('/').filter(Boolean).pop();
+    return seg || parsed.hostname;
+  } catch (_) {
+    return url;
+  }
+}
+
+function renderDetectedMedia() {
+  if (!mediaContainer) return;
+  const dict = t();
+  mediaContainer.innerHTML = '';
+
+  if (lastTabMedia.topDrm && lastTabMedia.media.every((m) => m.isDrm)) {
+    const banner = document.createElement('div');
+    banner.className = 'drm-banner';
+    banner.textContent = dict.drmBlockedMsg;
+    mediaContainer.appendChild(banner);
+    return;
+  }
+
+  const playable = (lastTabMedia.media || []).filter((m) => !m.isDrm).slice(0, 4);
+  if (playable.length === 0) {
+    if (lastTabMedia.pageUrl && lastTabMedia.pageUrl.startsWith('http')) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary';
+      btn.textContent = dict.mediaPageBtn;
+      btn.addEventListener('click', () => triggerMediaDownload(null));
+      mediaContainer.appendChild(btn);
+    } else {
+      const empty = document.createElement('div');
+      empty.className = 'media-empty';
+      empty.textContent = dict.mediaEmpty;
+      mediaContainer.appendChild(empty);
+    }
+    return;
+  }
+
+  for (const item of playable) {
+    const row = document.createElement('div');
+    row.className = 'media-item';
+
+    const meta = document.createElement('div');
+    meta.className = 'media-meta';
+
+    const name = document.createElement('div');
+    name.className = 'media-name';
+    name.dir = 'ltr';
+    name.textContent = shortMediaLabel(item.url);
+
+    const tags = document.createElement('div');
+    tags.className = 'media-tags';
+
+    const kindTag = document.createElement('span');
+    kindTag.className = 'media-tag';
+    kindTag.dir = 'ltr';
+    kindTag.textContent = (item.kind || 'video').toUpperCase();
+    tags.appendChild(kindTag);
+
+    if (item.durationSeconds && item.durationSeconds > 0) {
+      const durTag = document.createElement('span');
+      durTag.className = 'media-tag';
+      durTag.dir = 'ltr';
+      const mins = Math.max(1, Math.round(item.durationSeconds / 60));
+      durTag.textContent = `${mins}m`;
+      tags.appendChild(durTag);
+    }
+
+    meta.appendChild(name);
+    meta.appendChild(tags);
+
+    const dlBtn = document.createElement('button');
+    dlBtn.type = 'button';
+    dlBtn.className = 'media-dl-btn';
+    dlBtn.textContent = dict.mediaDownloadBtn;
+    dlBtn.addEventListener('click', () => triggerMediaDownload(item));
+
+    row.appendChild(meta);
+    row.appendChild(dlBtn);
+    mediaContainer.appendChild(row);
+  }
+}
+
+function loadActiveTabMedia() {
+  if (!chrome.tabs || !chrome.runtime) return;
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    const tab = tabs && tabs[0] ? tabs[0] : null;
+    lastTabMedia.pageUrl = tab && tab.url ? tab.url : null;
+    lastTabMedia.pageTitle = tab && tab.title ? tab.title : null;
+    chrome.runtime.sendMessage({ action: 'get_tab_media' }, (res) => {
+      if (!chrome.runtime.lastError && res && res.ok) {
+        lastTabMedia.media = res.media || [];
+        lastTabMedia.subtitles = res.subtitles || [];
+        lastTabMedia.topDrm = res.topDrm || null;
+      }
+      renderDetectedMedia();
+    });
+  });
 }
 
 function loadSessionPortStatus() {
@@ -271,9 +429,11 @@ if (chrome.storage && chrome.storage.local) {
     applyTheme(savedTheme);
     applyLanguage(savedLang);
     loadSessionPortStatus();
+    loadActiveTabMedia();
   });
 } else {
   applyTheme('auto');
   applyLanguage('en');
   loadSessionPortStatus();
+  loadActiveTabMedia();
 }

@@ -1,10 +1,23 @@
+importScripts('media_rules.js');
+
 const HOST_NAME = 'com.hmdm.host';
 const MAX_RECONNECT_MS = 16000;
+const MAX_MEDIA_PER_TAB = 25;
+const ALLOWED_CAPTURED_HEADERS = new Set([
+  'referer',
+  'origin',
+  'user-agent',
+  'authorization',
+  'cookie',
+]);
 
 let port = null;
 let reconnectMs = 500;
 let reconnectTimer = null;
 const pendingCallbacks = [];
+const requestHeadersCache = new Map();
+const tabMutationQueues = new Map();
+const inspectedManifestUrls = new Set();
 
 function updateSessionStatus(status, detail) {
   chrome.storage.session
@@ -32,10 +45,12 @@ function ensurePort() {
     const nextPort = chrome.runtime.connectNative(HOST_NAME);
     nextPort.onMessage.addListener((msg) => {
       reconnectMs = 500;
-      const detail =
-        msg && msg.app && msg.version
-          ? `${msg.app} v${msg.version}`
-          : (msg && msg.type) || 'ok';
+      let detail = (msg && msg.type) || 'ok';
+      if (msg && msg.app && msg.version) {
+        detail = `${msg.app} v${msg.version}`;
+      } else if (msg && msg.type === 'download_accepted' && msg.filename) {
+        detail = msg.filename;
+      }
       updateSessionStatus('connected', detail);
       const resolve = pendingCallbacks.shift();
       if (resolve) resolve({ ok: true, response: msg });
@@ -82,6 +97,328 @@ function sendToNativeHost(payload) {
   });
 }
 
+function tabStorageKey(tabId) {
+  return `tabMedia:${tabId}`;
+}
+
+function queueTabUpdate(tabId, mutator) {
+  const prev = tabMutationQueues.get(tabId) || Promise.resolve();
+  const next = prev
+    .then(async () => {
+      const key = tabStorageKey(tabId);
+      const stored = await chrome.storage.session.get([key]);
+      const current = stored[key] || { pageUrl: null, media: [], subtitles: [] };
+      const updated = await mutator(current);
+      if (updated === null) {
+        await chrome.storage.session.remove([key]);
+        updateBadgeForTab(tabId, { media: [], subtitles: [] });
+        return null;
+      }
+      await chrome.storage.session.set({ [key]: updated });
+      updateBadgeForTab(tabId, updated);
+      return updated;
+    })
+    .catch(() => null);
+  tabMutationQueues.set(tabId, next);
+  return next;
+}
+
+function updateBadgeForTab(tabId, state) {
+  if (typeof tabId !== 'number' || tabId < 0) return;
+  const media = Array.isArray(state?.media) ? state.media : [];
+  const playable = media.filter((m) => !m.isDrm && !m.isLikelyAd);
+  const fallbackPlayable = media.filter((m) => !m.isDrm);
+  const drmOnly = media.length > 0 && fallbackPlayable.length === 0 && media.some((m) => m.isDrm);
+
+  if (drmOnly) {
+    chrome.action.setBadgeText({ tabId, text: 'DRM' }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ tabId, color: '#dc2626' }).catch(() => {});
+    return;
+  }
+
+  const count = playable.length > 0 ? playable.length : fallbackPlayable.length;
+  if (count > 0) {
+    chrome.action.setBadgeText({ tabId, text: count > 99 ? '99+' : String(count) }).catch(() => {});
+    chrome.action.setBadgeBackgroundColor({ tabId, color: '#1d4ed8' }).catch(() => {});
+  } else {
+    chrome.action.setBadgeText({ tabId, text: '' }).catch(() => {});
+  }
+}
+
+async function readTabState(tabId) {
+  if (typeof tabId !== 'number' || tabId < 0) {
+    return { pageUrl: null, media: [], subtitles: [] };
+  }
+  const key = tabStorageKey(tabId);
+  try {
+    const stored = await chrome.storage.session.get([key]);
+    return stored[key] || { pageUrl: null, media: [], subtitles: [] };
+  } catch (_) {
+    return { pageUrl: null, media: [], subtitles: [] };
+  }
+}
+
+function normalizeHeaders(rawList) {
+  const out = {};
+  for (const h of rawList || []) {
+    if (!h || !h.name || typeof h.value !== 'string') continue;
+    const lower = h.name.toLowerCase();
+    if (!ALLOWED_CAPTURED_HEADERS.has(lower)) continue;
+    const canonical =
+      lower === 'user-agent'
+        ? 'User-Agent'
+        : lower.charAt(0).toUpperCase() + lower.slice(1);
+    out[canonical] = h.value;
+  }
+  return out;
+}
+
+function extractContentType(responseHeaders) {
+  for (const h of responseHeaders || []) {
+    if (h && h.name && h.name.toLowerCase() === 'content-type' && h.value) {
+      return h.value;
+    }
+  }
+  return '';
+}
+
+async function inspectManifestAndAnnotate(tabId, url, kind) {
+  const cacheKey = `${tabId}:${url}`;
+  if (inspectedManifestUrls.has(cacheKey)) return;
+  inspectedManifestUrls.add(cacheKey);
+  if (inspectedManifestUrls.size > 400) {
+    inspectedManifestUrls.clear();
+  }
+
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 4500);
+    const resp = await fetch(url, { method: 'GET', signal: controller.signal });
+    clearTimeout(timeout);
+    if (!resp.ok) return;
+
+    const text = (await resp.text()).slice(0, 262144);
+    const analysis =
+      kind === 'hls'
+        ? globalThis.HmdmMediaRules.analyzeHlsManifest(text, url)
+        : globalThis.HmdmMediaRules.analyzeDashManifest(text);
+
+    await queueTabUpdate(tabId, (state) => {
+      const nextMedia = globalThis.HmdmMediaRules.upsertTabMedia(
+        state.media,
+        {
+          url,
+          kind,
+          durationSeconds: analysis.durationSeconds,
+          isMasterPlaylist: analysis.isMasterPlaylist,
+          isMainFeature: analysis.isMainFeature,
+          isLikelyAd: analysis.isLikelyAd,
+          isDrm: analysis.isDrm,
+          drmSystem: analysis.drmSystem,
+          subtitles: analysis.subtitles || [],
+        },
+        MAX_MEDIA_PER_TAB
+      );
+
+      const nextSubs = Array.isArray(state.subtitles) ? state.subtitles.slice() : [];
+      for (const sub of analysis.subtitles || []) {
+        if (!nextSubs.some((s) => s.url === sub.url)) {
+          nextSubs.push(sub);
+        }
+      }
+      return {
+        pageUrl: state.pageUrl,
+        media: nextMedia,
+        subtitles: nextSubs.slice(0, 20),
+      };
+    });
+  } catch (_) {
+    // Ignore CORS or network inspection errors; keep detected stream URL cleanly.
+  }
+}
+
+function recordDetectedMedia(tabId, url, classification, headers, initiatorUrl, frameId) {
+  if (typeof tabId !== 'number' || tabId < 0 || !classification) return;
+
+  if (classification.kind === 'subtitle') {
+    const langMatch = url.match(/[._-](ar|en|ara|eng)\.(?:vtt|srt|ass)/i);
+    void queueTabUpdate(tabId, (state) => {
+      const subs = Array.isArray(state.subtitles) ? state.subtitles.slice() : [];
+      if (!subs.some((s) => s.url === url)) {
+        subs.push({
+          url,
+          language: langMatch ? langMatch[1].toLowerCase().slice(0, 2) : null,
+          label: null,
+        });
+      }
+      return {
+        pageUrl: state.pageUrl,
+        media: state.media || [],
+        subtitles: subs.slice(0, 20),
+      };
+    });
+    return;
+  }
+
+  void queueTabUpdate(tabId, (state) => {
+    const nextMedia = globalThis.HmdmMediaRules.upsertTabMedia(
+      state.media,
+      {
+        url,
+        kind: classification.kind,
+        headers: headers || {},
+        initiatorUrl: initiatorUrl || null,
+        frameId: typeof frameId === 'number' ? frameId : 0,
+      },
+      MAX_MEDIA_PER_TAB
+    );
+    return {
+      pageUrl: state.pageUrl,
+      media: nextMedia,
+      subtitles: state.subtitles || [],
+    };
+  });
+
+  if (classification.isManifest) {
+    void inspectManifestAndAnnotate(tabId, url, classification.kind);
+  }
+}
+
+chrome.webRequest.onBeforeSendHeaders.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    const headers = normalizeHeaders(details.requestHeaders);
+    requestHeadersCache.set(details.requestId, headers);
+    if (requestHeadersCache.size > 500) {
+      const firstKey = requestHeadersCache.keys().next().value;
+      if (firstKey !== undefined) requestHeadersCache.delete(firstKey);
+    }
+
+    const cls = globalThis.HmdmMediaRules.classifyMediaUrl(details.url, '');
+    if (cls) {
+      recordDetectedMedia(
+        details.tabId,
+        details.url,
+        cls,
+        headers,
+        details.initiator || details.documentUrl || null,
+        details.frameId
+      );
+    }
+  },
+  { urls: ['http://*/*', 'https://*/*'] },
+  ['requestHeaders', 'extraHeaders']
+);
+
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (details.tabId < 0) {
+      requestHeadersCache.delete(details.requestId);
+      return;
+    }
+    const headers = requestHeadersCache.get(details.requestId) || {};
+    requestHeadersCache.delete(details.requestId);
+
+    const contentType = extractContentType(details.responseHeaders);
+    const cls = globalThis.HmdmMediaRules.classifyMediaUrl(details.url, contentType);
+    if (cls) {
+      recordDetectedMedia(
+        details.tabId,
+        details.url,
+        cls,
+        headers,
+        details.initiator || details.documentUrl || null,
+        details.frameId
+      );
+    }
+  },
+  { urls: ['http://*/*', 'https://*/*'] },
+  ['responseHeaders']
+);
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void queueTabUpdate(tabId, () => null);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (!changeInfo.url) return;
+  let nextBase = changeInfo.url;
+  try {
+    const parsed = new URL(changeInfo.url);
+    nextBase = `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  } catch (_) {}
+
+  void queueTabUpdate(tabId, (state) => {
+    if (state.pageUrl === nextBase) return state;
+    return { pageUrl: nextBase, media: [], subtitles: [] };
+  });
+});
+
+async function collectCookiesForUrls(targetUrl, pageUrl) {
+  const candidates = [];
+  if (targetUrl && targetUrl.startsWith('http')) candidates.push(targetUrl);
+  if (pageUrl && pageUrl.startsWith('http') && pageUrl !== targetUrl) {
+    candidates.push(pageUrl);
+  }
+
+  let topLevelSite = null;
+  try {
+    if (pageUrl) topLevelSite = new URL(pageUrl).origin;
+  } catch (_) {}
+
+  const seen = new Set();
+  const out = [];
+  for (const url of candidates) {
+    let cookies = [];
+    try {
+      if (topLevelSite) {
+        cookies = await chrome.cookies.getAll({
+          url,
+          partitionKey: { topLevelSite },
+        });
+      } else {
+        cookies = await chrome.cookies.getAll({ url });
+      }
+    } catch (_) {
+      try {
+        cookies = await chrome.cookies.getAll({ url });
+      } catch (_) {
+        cookies = [];
+      }
+    }
+
+    for (const c of cookies || []) {
+      const dedupeKey = `${c.domain}|${c.path}|${c.name}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      out.push({
+        domain: c.domain || '',
+        include_subdomains: Boolean(c.domain && c.domain.startsWith('.')),
+        path: c.path || '/',
+        secure: Boolean(c.secure),
+        expires_at: c.expirationDate ? Math.floor(c.expirationDate) : 0,
+        name: c.name || '',
+        value: c.value || '',
+      });
+    }
+  }
+  return out;
+}
+
+async function resolveTabMediaResponse(requestedTabId) {
+  const state = await readTabState(requestedTabId);
+  const media = Array.isArray(state.media) ? state.media : [];
+  const subtitles = Array.isArray(state.subtitles) ? state.subtitles : [];
+  const playable = media.filter((m) => !m.isDrm);
+  const drmItem = media.find((m) => m.isDrm) || null;
+  return {
+    ok: true,
+    media,
+    subtitles,
+    topDrm: playable.length === 0 ? drmItem : null,
+  };
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   ensurePort();
 });
@@ -90,7 +427,7 @@ chrome.runtime.onStartup.addListener(() => {
   ensurePort();
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.action === 'send_hello') {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const activeUrl = tabs && tabs[0] && tabs[0].url ? tabs[0].url : null;
@@ -105,6 +442,63 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message?.action === 'ping') {
     void sendToNativeHost({ type: 'ping' }).then(sendResponse);
+    return true;
+  }
+
+  if (message?.action === 'get_tab_media') {
+    const senderTabId = sender?.tab?.id;
+    if (typeof senderTabId === 'number' && senderTabId >= 0) {
+      void resolveTabMediaResponse(senderTabId).then(sendResponse);
+    } else {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const activeId = tabs && tabs[0] ? tabs[0].id : -1;
+        void resolveTabMediaResponse(activeId).then(sendResponse);
+      });
+    }
+    return true;
+  }
+
+  if (message?.action === 'download_media') {
+    const reqUrl = typeof message.url === 'string' ? message.url : '';
+    const senderTab = sender?.tab;
+    const pageUrl = message.page_url || senderTab?.url || null;
+    const title = message.title || senderTab?.title || null;
+
+    void (async () => {
+      let headers = Object.assign({}, message.headers || {});
+      let subtitles = Array.isArray(message.subtitles) ? message.subtitles.slice() : [];
+
+      if (typeof senderTab?.id === 'number' && senderTab.id >= 0) {
+        const tabState = await readTabState(senderTab.id);
+        const match = (tabState.media || []).find((m) => m.url === reqUrl);
+        if (match && match.headers) {
+          headers = Object.assign({}, match.headers, headers);
+        }
+        if (subtitles.length === 0 && Array.isArray(tabState.subtitles)) {
+          subtitles = tabState.subtitles.slice(0, 10);
+        }
+      }
+
+      if (pageUrl && !headers.Referer && !headers.referer) {
+        headers.Referer = pageUrl;
+      }
+
+      const cookies = await collectCookiesForUrls(reqUrl, pageUrl);
+      const reply = await sendToNativeHost({
+        type: 'enqueue_download',
+        url: reqUrl,
+        page_url: pageUrl,
+        title,
+        filename: message.filename || null,
+        source_kind: message.source_kind || null,
+        format_preset: message.format_preset || null,
+        headers,
+        cookies,
+        subtitles,
+        one_click: true,
+      });
+      sendResponse(reply);
+    })();
     return true;
   }
 

@@ -149,6 +149,10 @@ try {
                 node --check $_.FullName
                 if ($LASTEXITCODE -eq 0) { Pass "MV3 JS syntax OK: $($_.Name)" } else { Fail "MV3 JS syntax error: $($_.Name)" }
             }
+            if (Test-Path -LiteralPath 'tests\extension_rules.test.js') {
+                node --test 'tests\extension_rules.test.js'
+                if ($LASTEXITCODE -eq 0) { Pass "MV3 extension_rules unit tests" } else { Fail "MV3 extension_rules unit tests failed" }
+            }
         }
     } else {
         Info "extensions\browser-mv3\manifest.json not created yet - skipping MV3 check"

@@ -1,0 +1,10 @@
+#EXTM3U
+#EXT-X-VERSION:4
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Arabic",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="ar",URI="https://cdn.example.com/movie/subs_ar.vtt"
+#EXT-X-TARGETDURATION:120
+#EXT-X-MEDIA-SEQUENCE:0
+#EXTINF:180.0,
+feature_part1.ts
+#EXTINF:180.0,
+feature_part2.ts
+#EXT-X-ENDLIST

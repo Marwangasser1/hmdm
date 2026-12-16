@@ -406,6 +406,112 @@
       overflow-y: auto;
       overflow-x: auto;
     }
+
+    .media-card {
+      margin-bottom: 10px;
+      padding: 8px 10px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-surface-subtle);
+    }
+
+    .media-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+
+    .media-heading {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--hmdm-text-muted);
+    }
+
+    .media-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .media-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border: 1px solid var(--hmdm-border-subtle);
+      border-radius: var(--hmdm-radius-sm);
+      background: var(--hmdm-surface);
+    }
+
+    .media-meta {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .media-name {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--hmdm-text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .media-tags {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .media-tag {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: var(--hmdm-radius-sm);
+      border: 1px solid var(--hmdm-border);
+      background: var(--hmdm-surface-subtle);
+      color: var(--hmdm-text-muted);
+    }
+
+    .media-dl-btn {
+      flex-shrink: 0;
+      padding: 4px 9px;
+      border-radius: var(--hmdm-radius-sm);
+      border: 1px solid var(--hmdm-accent);
+      background: var(--hmdm-accent);
+      color: var(--hmdm-accent-text);
+      font-size: 11px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+    }
+
+    .media-dl-btn:hover {
+      background: var(--hmdm-accent-hover);
+      border-color: var(--hmdm-accent-hover);
+    }
+
+    .media-empty {
+      font-size: 11px;
+      color: var(--hmdm-text-muted);
+    }
+
+    .drm-banner {
+      padding: 6px 8px;
+      border-radius: var(--hmdm-radius-sm);
+      border: 1px solid var(--hmdm-danger-border);
+      background: var(--hmdm-danger-soft);
+      color: var(--hmdm-danger);
+      font-size: 11px;
+      font-weight: 600;
+    }
   </style>
 </head>
 <body>
@@ -471,6 +577,15 @@
         <div id="statusDetail" class="status-detail" dir="ltr">com.hmdm.host</div>
       </div>
     </div>
+
+    <section class="media-card">
+      <div class="media-header">
+        <span id="mediaHeading" class="media-heading">Detected Media</span>
+      </div>
+      <div id="mediaContainer" class="media-list">
+        <div id="mediaEmpty" class="media-empty">No streams captured on this tab yet.</div>
+      </div>
+    </section>
 
     <div class="actions">
       <button id="testBtn" class="btn btn-primary" type="button">Connect to HMDM</button>

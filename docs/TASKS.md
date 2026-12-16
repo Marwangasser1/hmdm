@@ -31,10 +31,10 @@
   - [x] فحص بـ `GET Range: bytes=0-` (الاحتفاظ بالاتصال كـ Segment 1)، `reqwest` + `rustls-platform-verifier` + `ring`.
   - [x] `N` شرائح ثابتة + `FlushFileBuffers` قبل Commit SQLite (كل 2–5s) + إعادة تحميل آخر 64 KB عند Resume + تحقق `ETag`/`Last-Modified` + Backoff على `429/503`.
   - [x] فحص المساحة الحرة (`GetDiskFreeSpaceExW`: `1.05x` مباشر، `2x` HLS/`yt-dlp`) + منع `> 4 GB` على FAT32 + `SetThreadExecutionState` لمنع السكون.
-- [ ] **1.5 MV3 Browser Extension (Chrome + Edge):**
-  - [ ] `storage.session` ring buffer لـ `tabId`/`frameId` + `webRequest.onBeforeSendHeaders` (`extraHeaders`) + `cookies.getAll(partitionKey)`.
-  - [ ] `content.js` (`all_frames: true`): زر Shadow DOM + Popover API (`popover="manual"`) + إعادة الربط في Fullscreen + ربط `<video src="blob:">` + **Toolbar Badge** كبديل دائم.
-  - [ ] تصفية إعلانات pre-roll (`.m3u8` > 5 دقائق يفوز) + كشف **DRM** برسالة عربية واضحة + كشف الترجمات `.vtt`/`.srt`.
+- [x] **1.5 MV3 Browser Extension (Chrome + Edge):**
+  - [x] `storage.session` ring buffer لـ `tabId`/`frameId` + `webRequest.onBeforeSendHeaders` (`extraHeaders`) + `cookies.getAll(partitionKey)`.
+  - [x] `content.js` (`all_frames: true`): زر Shadow DOM + Popover API (`popover="manual"`) + إعادة الربط في Fullscreen + ربط `<video src="blob:">` + **Toolbar Badge** كبديل دائم.
+  - [x] تصفية إعلانات pre-roll (`.m3u8` > 5 دقائق يفوز) + كشف **DRM** برسالة عربية واضحة + كشف الترجمات `.vtt`/`.srt`.
 - [ ] **1.6 Desktop UI (Svelte 5 + Tailwind) & Installer:**
   - [ ] **Tray + Lifecycle:** `prevent_exit()`, تدمير النافذة المخفية بعد 60s, ضغط الأحداث `4–10 Hz` عبر `Channel`.
   - [ ] **Unified IDM Classic Workspace:** شريط أدوات IDM بأيقونات SVG، شجرة التصنيفات، جدول التحميلات بشريط الأجزاء المقسّم، ثيمات **Warm Daylight / Graphite Dark / Auto**، ومحول لغة `EN (LTR)` / `العربية (RTL)`.
