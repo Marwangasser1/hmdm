@@ -25,7 +25,15 @@ async fn forward_with_auto_wake(pipe_name: &str, req: &IpcRequest) -> IpcRespons
         }
     };
     let app_exe = resolve_app_exe(&current_exe);
-    if let Err(err) = spawn_detached_breakaway(&app_exe, &[]) {
+    let wake_args: &[&str] = match req {
+        IpcRequest::Ping
+        | IpcRequest::EnqueueDownload {
+            one_click: Some(true),
+            ..
+        } => &["--minimized"],
+        _ => &[],
+    };
+    if let Err(err) = spawn_detached_breakaway(&app_exe, wake_args) {
         return IpcResponse::Error {
             message: format!("Failed to launch {}: {err}", app_exe.display()),
         };

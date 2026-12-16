@@ -72,6 +72,9 @@ export interface UiDictionary {
   toolInstalled: string;
   toolCorrupted: string;
   toolMissing: string;
+  toolsPreparingMsg: string;
+  toolsUpdateBtn: string;
+  toolsUpdatingBtn: string;
 }
 
 export const DICTIONARY: Record<Lang, UiDictionary> = {
@@ -149,6 +152,9 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     toolInstalled: 'Verified',
     toolCorrupted: 'Corrupted',
     toolMissing: 'Not Installed',
+    toolsPreparingMsg: 'Preparing download tools in background for one-time setup...',
+    toolsUpdateBtn: 'Check Tool Updates',
+    toolsUpdatingBtn: 'Updating...',
   },
   ar: {
     subtitle: 'هاني منسي داونلود مانجر',
@@ -224,5 +230,8 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     toolInstalled: 'مثبّت وموثّق',
     toolCorrupted: 'تالف',
     toolMissing: 'غير مثبّت',
+    toolsPreparingMsg: 'جاري تجهيز وتثبيت أدوات التحميل في الخلفية لمرة واحدة...',
+    toolsUpdateBtn: 'تحديث الأدوات',
+    toolsUpdatingBtn: 'جاري التحديث...',
   },
 };

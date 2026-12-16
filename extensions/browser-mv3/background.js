@@ -2,6 +2,7 @@ importScripts('media_rules.js');
 
 const HOST_NAME = 'com.hmdm.host';
 const MAX_RECONNECT_MS = 16000;
+const REQUEST_TIMEOUT_MS = 12000;
 const MAX_MEDIA_PER_TAB = 25;
 const ALLOWED_CAPTURED_HEADERS = new Set([
   'referer',
@@ -52,8 +53,11 @@ function ensurePort() {
         detail = msg.filename;
       }
       updateSessionStatus('connected', detail);
-      const resolve = pendingCallbacks.shift();
-      if (resolve) resolve({ ok: true, response: msg });
+      const pending = pendingCallbacks.shift();
+      if (pending) {
+        clearTimeout(pending.timer);
+        pending.resolve({ ok: true, response: msg });
+      }
     });
 
     nextPort.onDisconnect.addListener(() => {
@@ -63,8 +67,11 @@ function ensurePort() {
       port = null;
       updateSessionStatus('disconnected', errMsg);
       while (pendingCallbacks.length > 0) {
-        const resolve = pendingCallbacks.shift();
-        if (resolve) resolve({ ok: false, error: errMsg });
+        const pending = pendingCallbacks.shift();
+        if (pending) {
+          clearTimeout(pending.timer);
+          pending.resolve({ ok: false, error: errMsg });
+        }
       }
       scheduleReconnect();
     });
@@ -85,11 +92,18 @@ function sendToNativeHost(payload) {
       resolve({ ok: false, error: 'Failed to open Native Messaging port' });
       return;
     }
-    pendingCallbacks.push(resolve);
+    const entry = { resolve, timer: null };
+    entry.timer = setTimeout(() => {
+      const idx = pendingCallbacks.indexOf(entry);
+      if (idx !== -1) pendingCallbacks.splice(idx, 1);
+      resolve({ ok: false, error: 'Native host timed out' });
+    }, REQUEST_TIMEOUT_MS);
+    pendingCallbacks.push(entry);
     try {
       activePort.postMessage(payload);
     } catch (err) {
-      const idx = pendingCallbacks.indexOf(resolve);
+      clearTimeout(entry.timer);
+      const idx = pendingCallbacks.indexOf(entry);
       if (idx !== -1) pendingCallbacks.splice(idx, 1);
       port = null;
       resolve({ ok: false, error: String(err) });

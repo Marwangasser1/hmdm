@@ -11,7 +11,7 @@
 - [x] **0.4 Named Pipe & `hmdm-nmh.exe` (TDD):** بناء جسر `stdio <-> \\.\pipe\hmdm-ipc-<SID>` بـ `FILE_FLAG_FIRST_PIPE_INSTANCE` + `PIPE_REJECT_REMOTE_CLIENTS` + `CREATE_BREAKAWAY_FROM_JOB` واختبار `breakaway_e2e` الحقيقي لإيقاظ التطبيق وبقائه حيًا بعد غلق Job Object.
 - [ ] **0.5 CI & Signing Prep:**
   - [x] إعداد GitHub Actions ([ci.yml](../.github/workflows/ci.yml) على `windows-latest` يشغّل `verify.ps1` + بناء `hmdm` و`nmh-bridge`).
-  - [ ] خطوة يدوية خارجية: التقديم على **SignPath Foundation** وإنشاء مسودات الإضافة في Edge Add-ons وChrome Web Store لتثبيت `Extension IDs`.
+  - [ ] خطوة يدوية خارجية: تسجيل حساب المطور المجاني على **Edge Add-ons** (وتم استبعاد Chrome Web Store المدفوع) ورفع حزمة الإضافة الجاهزة `dist/hmdm-edge-extension-v0.1.0.zip` حسب دليل [EDGE-STORE-SUBMISSION.md](./EDGE-STORE-SUBMISSION.md) لتثبيت `Edge Extension ID`، بجانب التقديم على **SignPath**.
 - [x] **Exit Check:** اجتياز اختبار `breakaway_e2e` واختبار الإيقاظ الحي (`hmdm-nmh.exe` يوقظ `hmdm.exe` ويستقبل رد `Ack` ويبقى `hmdm.exe` حيًا بعد انتهاء `hmdm-nmh.exe`)؛ وجاهز للتجربة اليدوية في Chrome/Edge عبر `scripts/register-nmh-dev.ps1`.
 
 ---
@@ -49,7 +49,7 @@
 - [ ] **2.2 Popup Host & Classic Dialogs:** نافذة `Download File Info` (مع حجم `"تقريبي"` لـ HLS)، نافذة `Progress Popup Host` موحدة بشريط الأجزاء الملون (وخيار حد أقصى 3 نوافذ)، ونافذة `Download Complete`.
 - [ ] **2.3 Auto-Categorization & Naming:** مجلدات `Video`, `Compressed`, `Documents`, `Music`, `Programs` + تفادي تكرار الأسماء `(1)`, `(2)`.
 - [ ] **2.4 Browser Download Interception:** `chrome.downloads.onCreated` (تجاهل `< 1–2 MB` و`blob:`/`data:` وPOST-form؛ التراجع للمتصفح عند فشل 5s).
-- [ ] **2.5 Multi-Audio / Subtitle Picker** في الوضع القياسي + إتاحة الإضافة رسميًا على Edge Add-ons وChrome Web Store.
+- [ ] **2.5 Multi-Audio / Subtitle Picker** في الوضع القياسي + اعتماد ونشر الإضافة رسميًا على **Edge Add-ons**.
 
 ---
 

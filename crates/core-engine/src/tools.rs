@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zip::ZipArchive;
+
+use crate::db::Database;
+use crate::sidecars::yt_dlp::{
+    decide_yt_dlp_update, parse_sha256sums_for_asset, UpdateDecision, YtDlpUpdateChannel,
+};
 
 const EMBEDDED_TOOLS_JSON: &str = include_str!("../config/tools.json");
 const TOOL_META_FILE: &str = ".hmdm-tool-meta.json";
@@ -464,6 +469,509 @@ pub async fn download_and_install_tool_with_client(
     }
 
     install_tool_from_archive(base_dir, tool_name, entry, &tmp_archive)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolBootstrapProgress {
+    pub tool_name: String,
+    pub version: String,
+    pub completed: usize,
+    pub total: usize,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YtDlpAutoUpdateConfig {
+    pub stable_api_url: String,
+    pub nightly_api_url: String,
+    pub allow_insecure_loopback: bool,
+}
+
+impl Default for YtDlpAutoUpdateConfig {
+    fn default() -> Self {
+        Self {
+            stable_api_url: "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+                .to_string(),
+            nightly_api_url:
+                "https://api.github.com/repos/yt-dlp/yt-dlp-nightly-builds/releases/latest"
+                    .to_string(),
+            allow_insecure_loopback: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoUpdateOutcome {
+    UpToDate {
+        version: String,
+    },
+    Updated {
+        version: String,
+        channel: YtDlpUpdateChannel,
+        entrypoint: PathBuf,
+    },
+    SkippedCooldown,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleaseAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleaseJson {
+    tag_name: String,
+    #[serde(default)]
+    assets: Vec<GithubReleaseAsset>,
+}
+
+fn entry_for_active_version(
+    manifest_entry: &ToolEntry,
+    version: &str,
+    archive_sha256: &str,
+) -> ToolEntry {
+    ToolEntry {
+        version: version.to_string(),
+        archive_type: manifest_entry.archive_type.clone(),
+        url: manifest_entry.url.clone(),
+        sha256: archive_sha256.to_string(),
+        entrypoint: manifest_entry.entrypoint.clone(),
+        entrypoint_sha256: if version == manifest_entry.version {
+            manifest_entry.entrypoint_sha256.clone()
+        } else {
+            None
+        },
+    }
+}
+
+pub fn resolve_active_tool_entrypoint(
+    base_dir: &Path,
+    db: &Database,
+    manifest: &ToolsManifest,
+    tool_name: &str,
+) -> Result<PathBuf, ToolError> {
+    let manifest_entry = manifest
+        .tools
+        .get(tool_name)
+        .ok_or_else(|| ToolError::MissingMetadata(format!("unknown tool: {tool_name}")))?;
+
+    if let Ok(Some(active)) = db.get_active_tool_version(tool_name) {
+        let active_entry =
+            entry_for_active_version(manifest_entry, &active.version, &active.sha256);
+        match verify_installed_entrypoint(base_dir, tool_name, &active_entry) {
+            Ok(path) => return Ok(path),
+            Err(err) if active.version == manifest_entry.version => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    verify_installed_entrypoint(base_dir, tool_name, manifest_entry)
+}
+
+pub fn inspect_active_tools_status(
+    base_dir: &Path,
+    db: &Database,
+    manifest: &ToolsManifest,
+) -> BTreeMap<String, ToolStatus> {
+    let mut out = BTreeMap::new();
+    for (name, manifest_entry) in &manifest.tools {
+        let active_opt = db.get_active_tool_version(name).ok().flatten();
+        let status = match active_opt {
+            Some(active) => {
+                let active_entry =
+                    entry_for_active_version(manifest_entry, &active.version, &active.sha256);
+                match (
+                    safe_path_component(name),
+                    safe_path_component(&active_entry.version),
+                ) {
+                    (Ok(()), Ok(())) => {
+                        let install_dir = tool_install_dir(base_dir, name, &active_entry.version);
+                        if install_dir.exists() {
+                            match verify_installed_entrypoint(base_dir, name, &active_entry) {
+                                Ok(ep) => ToolStatus::Installed {
+                                    version: active_entry.version,
+                                    entrypoint_path: ep.display().to_string(),
+                                },
+                                Err(err) => ToolStatus::Corrupted {
+                                    version: active_entry.version,
+                                    reason: err.to_string(),
+                                },
+                            }
+                        } else if let Ok(ep) =
+                            verify_installed_entrypoint(base_dir, name, manifest_entry)
+                        {
+                            ToolStatus::Installed {
+                                version: manifest_entry.version.clone(),
+                                entrypoint_path: ep.display().to_string(),
+                            }
+                        } else {
+                            ToolStatus::Missing
+                        }
+                    }
+                    (Err(err), _) | (_, Err(err)) => ToolStatus::Corrupted {
+                        version: active.version,
+                        reason: err.to_string(),
+                    },
+                }
+            }
+            None => inspect_tools_status(
+                base_dir,
+                &ToolsManifest {
+                    schema_version: manifest.schema_version,
+                    tools: BTreeMap::from([(name.clone(), manifest_entry.clone())]),
+                },
+            )
+            .remove(name)
+            .unwrap_or(ToolStatus::Missing),
+        };
+        out.insert(name.clone(), status);
+    }
+    out
+}
+
+pub async fn ensure_all_tools_installed<F>(
+    client: &reqwest::Client,
+    base_dir: &Path,
+    db: &Arc<Mutex<Database>>,
+    manifest: &ToolsManifest,
+    allow_insecure_loopback: bool,
+    mut on_progress: F,
+) -> BTreeMap<String, Result<PathBuf, String>>
+where
+    F: FnMut(ToolBootstrapProgress),
+{
+    let total = manifest.tools.len();
+    let mut results = BTreeMap::new();
+    let mut completed = 0usize;
+
+    for (name, entry) in &manifest.tools {
+        let already_ok = db.lock().ok().and_then(|guard| {
+            resolve_active_tool_entrypoint(base_dir, &guard, manifest, name).ok()
+        });
+
+        if let Some(existing_path) = already_ok {
+            completed += 1;
+            let active_ver = db
+                .lock()
+                .ok()
+                .and_then(|g| g.get_active_tool_version(name).ok().flatten())
+                .map(|r| r.version)
+                .unwrap_or_else(|| entry.version.clone());
+            on_progress(ToolBootstrapProgress {
+                tool_name: name.clone(),
+                version: active_ver,
+                completed,
+                total,
+                state: "installed".to_string(),
+            });
+            results.insert(name.clone(), Ok(existing_path));
+            continue;
+        }
+
+        on_progress(ToolBootstrapProgress {
+            tool_name: name.clone(),
+            version: entry.version.clone(),
+            completed,
+            total,
+            state: "downloading".to_string(),
+        });
+
+        match download_and_install_tool_with_client(
+            client,
+            base_dir,
+            name,
+            entry,
+            allow_insecure_loopback,
+        )
+        .await
+        {
+            Ok(installed_path) => {
+                if let Ok(mut guard) = db.lock() {
+                    let _ = guard.record_tool_version(
+                        name,
+                        &entry.version,
+                        &entry.sha256,
+                        &installed_path.display().to_string(),
+                    );
+                }
+                completed += 1;
+                on_progress(ToolBootstrapProgress {
+                    tool_name: name.clone(),
+                    version: entry.version.clone(),
+                    completed,
+                    total,
+                    state: "installed".to_string(),
+                });
+                results.insert(name.clone(), Ok(installed_path));
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                on_progress(ToolBootstrapProgress {
+                    tool_name: name.clone(),
+                    version: entry.version.clone(),
+                    completed,
+                    total,
+                    state: "failed".to_string(),
+                });
+                results.insert(name.clone(), Err(msg));
+            }
+        }
+    }
+
+    results
+}
+
+async fn try_update_yt_dlp_channel(
+    client: &reqwest::Client,
+    base_dir: &Path,
+    db: &Arc<Mutex<Database>>,
+    manifest: &ToolsManifest,
+    channel: YtDlpUpdateChannel,
+    now_secs: i64,
+    cfg: &YtDlpAutoUpdateConfig,
+) -> Result<AutoUpdateOutcome, ToolError> {
+    let manifest_entry = manifest
+        .tools
+        .get("yt-dlp")
+        .ok_or_else(|| ToolError::MissingMetadata("yt-dlp missing from manifest".to_string()))?;
+
+    let api_url = match channel {
+        YtDlpUpdateChannel::Stable => &cfg.stable_api_url,
+        YtDlpUpdateChannel::Nightly => &cfg.nightly_api_url,
+    };
+    let validated_api = validate_tool_download_url(api_url, cfg.allow_insecure_loopback)?;
+    let api_resp = client
+        .get(validated_api)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| ToolError::Http(format!("yt-dlp release metadata request failed: {e}")))?;
+
+    if !api_resp.status().is_success() {
+        return Err(ToolError::Http(format!(
+            "HTTP {} while fetching yt-dlp release metadata",
+            api_resp.status()
+        )));
+    }
+
+    let api_bytes = api_resp
+        .bytes()
+        .await
+        .map_err(|e| ToolError::Http(format!("yt-dlp release body read failed: {e}")))?;
+    let release: GithubReleaseJson = serde_json::from_slice(&api_bytes)?;
+
+    safe_path_component(&release.tag_name)?;
+    let zip_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == "yt-dlp_win.zip")
+        .ok_or_else(|| ToolError::MissingMetadata("yt-dlp_win.zip asset missing".to_string()))?;
+    let sums_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA2-256SUMS")
+        .ok_or_else(|| ToolError::MissingMetadata("SHA2-256SUMS asset missing".to_string()))?;
+
+    let sums_url = validate_tool_download_url(
+        &sums_asset.browser_download_url,
+        cfg.allow_insecure_loopback,
+    )?;
+    let sums_resp = client
+        .get(sums_url)
+        .send()
+        .await
+        .map_err(|e| ToolError::Http(format!("SHA2-256SUMS request failed: {e}")))?;
+    if !sums_resp.status().is_success() {
+        return Err(ToolError::Http(format!(
+            "HTTP {} while fetching SHA2-256SUMS",
+            sums_resp.status()
+        )));
+    }
+    let sums_text = sums_resp
+        .text()
+        .await
+        .map_err(|e| ToolError::Http(format!("SHA2-256SUMS read failed: {e}")))?;
+    let expected_sha =
+        parse_sha256sums_for_asset(&sums_text, "yt-dlp_win.zip").ok_or_else(|| {
+            ToolError::MissingMetadata("yt-dlp_win.zip missing in SHA2-256SUMS".to_string())
+        })?;
+
+    let already_latest = db.lock().ok().and_then(|guard| {
+        let active = guard.get_active_tool_version("yt-dlp").ok().flatten()?;
+        if active.version == release.tag_name && active.sha256.eq_ignore_ascii_case(&expected_sha) {
+            resolve_active_tool_entrypoint(base_dir, &guard, manifest, "yt-dlp").ok()?;
+            Some(active.version)
+        } else {
+            None
+        }
+    });
+
+    if let Some(ver) = already_latest {
+        if let Ok(guard) = db.lock() {
+            let _ =
+                guard.set_setting_json("yt_dlp_last_update_check", &serde_json::json!(now_secs));
+        }
+        return Ok(AutoUpdateOutcome::UpToDate { version: ver });
+    }
+
+    let next_entry = ToolEntry {
+        version: release.tag_name.clone(),
+        archive_type: "zip".to_string(),
+        url: zip_asset.browser_download_url.clone(),
+        sha256: expected_sha.clone(),
+        entrypoint: manifest_entry.entrypoint.clone(),
+        entrypoint_sha256: None,
+    };
+
+    let installed_path = download_and_install_tool_with_client(
+        client,
+        base_dir,
+        "yt-dlp",
+        &next_entry,
+        cfg.allow_insecure_loopback,
+    )
+    .await?;
+
+    let ch_str = match channel {
+        YtDlpUpdateChannel::Stable => "stable",
+        YtDlpUpdateChannel::Nightly => "nightly",
+    };
+
+    if let Ok(mut guard) = db.lock() {
+        guard
+            .record_tool_version(
+                "yt-dlp",
+                &release.tag_name,
+                &expected_sha,
+                &installed_path.display().to_string(),
+            )
+            .map_err(|e| ToolError::MissingMetadata(format!("SQLite record failed: {e}")))?;
+        let _ = guard.set_setting_json("yt_dlp_last_update_check", &serde_json::json!(now_secs));
+        let _ = guard.set_setting_json("yt_dlp_channel", &serde_json::json!(ch_str));
+    }
+
+    // Best-effort cleanup of stale yt-dlp version directories, keeping the active one.
+    let tool_root = base_dir.join("yt-dlp");
+    if let Ok(entries) = std::fs::read_dir(&tool_root) {
+        for dir_ent in entries.flatten() {
+            let p = dir_ent.path();
+            if p.is_dir()
+                && p.file_name().and_then(|n| n.to_str()) != Some(release.tag_name.as_str())
+            {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+    }
+
+    Ok(AutoUpdateOutcome::Updated {
+        version: release.tag_name,
+        channel,
+        entrypoint: installed_path,
+    })
+}
+
+pub async fn check_and_update_yt_dlp(
+    client: &reqwest::Client,
+    base_dir: &Path,
+    db: &Arc<Mutex<Database>>,
+    manifest: &ToolsManifest,
+    failed_recently: bool,
+    cfg: &YtDlpAutoUpdateConfig,
+) -> Result<AutoUpdateOutcome, ToolError> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+
+    let (last_checked, channel) = db
+        .lock()
+        .ok()
+        .map(|guard| {
+            let last = guard
+                .get_setting_json("yt_dlp_last_update_check")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let ch = match guard
+                .get_setting_json("yt_dlp_channel")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_str().map(ToString::to_string))
+                .as_deref()
+            {
+                Some("nightly") => YtDlpUpdateChannel::Nightly,
+                _ => YtDlpUpdateChannel::Stable,
+            };
+            (last, ch)
+        })
+        .unwrap_or((0, YtDlpUpdateChannel::Stable));
+
+    let decision = decide_yt_dlp_update(last_checked, now_secs, failed_recently, channel);
+    match decision {
+        UpdateDecision::UpToDate => Ok(AutoUpdateOutcome::SkippedCooldown),
+        UpdateDecision::CheckStable => {
+            try_update_yt_dlp_channel(
+                client,
+                base_dir,
+                db,
+                manifest,
+                YtDlpUpdateChannel::Stable,
+                now_secs,
+                cfg,
+            )
+            .await
+        }
+        UpdateDecision::TryStableThenNightly => {
+            match try_update_yt_dlp_channel(
+                client,
+                base_dir,
+                db,
+                manifest,
+                YtDlpUpdateChannel::Stable,
+                now_secs,
+                cfg,
+            )
+            .await
+            {
+                Ok(AutoUpdateOutcome::Updated {
+                    version,
+                    channel,
+                    entrypoint,
+                }) => Ok(AutoUpdateOutcome::Updated {
+                    version,
+                    channel,
+                    entrypoint,
+                }),
+                Ok(AutoUpdateOutcome::UpToDate { .. }) | Err(_) => {
+                    try_update_yt_dlp_channel(
+                        client,
+                        base_dir,
+                        db,
+                        manifest,
+                        YtDlpUpdateChannel::Nightly,
+                        now_secs,
+                        cfg,
+                    )
+                    .await
+                }
+                Ok(AutoUpdateOutcome::SkippedCooldown) => Ok(AutoUpdateOutcome::SkippedCooldown),
+            }
+        }
+        UpdateDecision::FallbackToNightly => {
+            try_update_yt_dlp_channel(
+                client,
+                base_dir,
+                db,
+                manifest,
+                YtDlpUpdateChannel::Nightly,
+                now_secs,
+                cfg,
+            )
+            .await
+        }
+    }
 }
 
 #[cfg(test)]

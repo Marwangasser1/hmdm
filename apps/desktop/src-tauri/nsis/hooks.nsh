@@ -57,8 +57,7 @@ FunctionEnd
   ; Per-user background Autostart (--minimized starts silently in Tray)
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "HMDM" '"$INSTDIR\hmdm.exe" --minimized'
 
-  ; External Extension auto-install keys (activate once Chrome Web Store / Edge Add-ons IDs are issued in Task 0.5):
-  ; WriteRegStr HKCU "Software\Google\Chrome\Extensions\<CWS_EXT_ID>" "update_url" "https://clients2.google.com/service/update2/crx"
+  ; Edge External Extension auto-install key (activate once Edge Add-ons ID is issued in Task 0.5; Chrome Web Store skipped):
   ; WriteRegStr HKCU "Software\Microsoft\Edge\Extensions\<EDGE_EXT_ID>" "update_url" "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
 !macroend
 

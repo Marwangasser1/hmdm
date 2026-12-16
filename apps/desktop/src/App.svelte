@@ -89,6 +89,14 @@
     save_path: string;
   }
 
+  interface ToolsBootstrapState {
+    phase: string;
+    current_tool: string | null;
+    completed: number;
+    total: number;
+    message: string | null;
+  }
+
   type CategoryFilter =
     | 'all'
     | 'video'
@@ -135,6 +143,13 @@
   let errorMsg = $state<string | null>(null);
   let completedBanner = $state<DownloadCompletedPayload | null>(null);
   let diagCopied = $state(false);
+  let toolsBootstrap = $state<ToolsBootstrapState>({
+    phase: 'idle',
+    current_tool: null,
+    completed: 0,
+    total: 4,
+    message: null,
+  });
 
   let t = $derived(DICTIONARY[lang]);
   let primaryCategories = $derived<[CategoryFilter, string][]>([
@@ -289,7 +304,7 @@
   async function refreshBackendInfo() {
     errorMsg = null;
     try {
-      const [info, toolsManifest, statuses, recentEvents, settings, dbDownloads] =
+      const [info, toolsManifest, statuses, recentEvents, settings, dbDownloads, bootstrapState] =
         await Promise.all([
           invoke<AppInfo>('get_app_info'),
           invoke<ToolsManifest>('get_tools_manifest'),
@@ -297,10 +312,12 @@
           invoke<IpcEventPayload[]>('get_recent_ipc_events'),
           invoke<Record<string, unknown>>('get_settings'),
           invoke<DownloadItem[]>('list_downloads'),
+          invoke<ToolsBootstrapState>('get_tools_bootstrap_state'),
         ]);
       appInfo = info;
       manifest = toolsManifest;
       toolStatuses = statuses;
+      toolsBootstrap = bootstrapState;
       mergeIpcEvents(recentEvents);
       downloads = dbDownloads;
 
@@ -396,6 +413,15 @@
     }
   }
 
+  async function handleSyncTools() {
+    errorMsg = null;
+    try {
+      await invoke('trigger_tools_sync');
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
   async function handleDeleteSelected() {
     if (selectedDownloadId === null) return;
     const idToDelete = selectedDownloadId;
@@ -472,6 +498,12 @@
             downloads = list;
           })
           .catch(() => {});
+      }),
+      listen<ToolsBootstrapState>('hmdm://tools-bootstrap', (event) => {
+        toolsBootstrap = event.payload;
+      }),
+      listen<Record<string, ToolStatus>>('hmdm://tools-status', (event) => {
+        toolStatuses = event.payload;
       }),
     ];
     return () => {
@@ -734,6 +766,32 @@
       </span>
     </button>
   </nav>
+
+  {#if toolsBootstrap.phase === 'preparing'}
+    <div
+      class="mx-4 mt-3 flex items-center justify-between gap-2 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-accent-soft)] px-3 py-2 text-xs text-[var(--hmdm-text)]"
+    >
+      <span>
+        {t.toolsPreparingMsg}
+        {#if toolsBootstrap.current_tool}
+          (<bdi dir="ltr">{toolsBootstrap.current_tool}</bdi> {toolsBootstrap.completed}/{toolsBootstrap.total})
+        {/if}
+      </span>
+    </div>
+  {:else if toolsBootstrap.phase === 'error' && toolsBootstrap.message}
+    <div
+      class="mx-4 mt-3 flex items-center justify-between gap-2 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] px-3 py-2 text-xs text-[var(--hmdm-danger)]"
+    >
+      <span class="truncate">{toolsBootstrap.message}</span>
+      <button
+        type="button"
+        class="shrink-0 rounded-[var(--hmdm-radius-sm)] border border-current/30 bg-[var(--hmdm-surface)] px-2 py-0.5 text-[11px] font-semibold"
+        onclick={handleSyncTools}
+      >
+        {t.toolsUpdateBtn}
+      </button>
+    </div>
+  {/if}
 
   {#if errorMsg}
     <div
@@ -1060,7 +1118,17 @@
         </div>
 
         <div>
-          <h2 class="mb-2 text-xs font-bold">{t.toolsHeading}</h2>
+          <div class="mb-2 flex items-center justify-between gap-2">
+            <h2 class="text-xs font-bold">{t.toolsHeading}</h2>
+            <button
+              type="button"
+              disabled={toolsBootstrap.phase === 'preparing'}
+              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-55"
+              onclick={handleSyncTools}
+            >
+              {toolsBootstrap.phase === 'preparing' ? t.toolsUpdatingBtn : t.toolsUpdateBtn}
+            </button>
+          </div>
           {#if manifest}
             <ul class="space-y-1.5 text-[11px]">
               {#each Object.entries(manifest.tools) as [name, tool]}
@@ -1070,7 +1138,9 @@
                 >
                   <div>
                     <span class="font-bold"><bdi dir="ltr">{name}</bdi></span>
-                    <span class="mx-1 text-[var(--hmdm-text-muted)]"><bdi dir="ltr">{tool.version}</bdi></span>
+                    <span class="mx-1 text-[var(--hmdm-text-muted)]">
+                      <bdi dir="ltr">{st?.state === 'installed' ? st.version : tool.version}</bdi>
+                    </span>
                   </div>
                   <div class="flex items-center gap-2">
                     {#if st?.state === 'installed'}

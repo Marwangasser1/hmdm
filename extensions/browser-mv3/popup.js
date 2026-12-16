@@ -12,6 +12,7 @@ const STRINGS = {
     connectedOk: 'Connected to desktop app.',
     pingOk: 'Desktop app responded.',
     failed: 'Connection failed.',
+    reloadHint: 'Extension worker reloaded — click Reload at edge://extensions and retry.',
     detailsSummary: 'Technical details',
     mediaHeading: 'Detected Media',
     mediaEmpty: 'No video streams captured on this tab yet.',
@@ -51,6 +52,7 @@ const STRINGS = {
     connectedOk: 'تم الاتصال بالتطبيق بنجاح.',
     pingOk: 'التطبيق يعمل ويستجيب.',
     failed: 'تعذر الاتصال بالتطبيق.',
+    reloadHint: 'انقطع منفذ الإضافة — اضغط تحديث (Reload) في edge://extensions وحاول مرة أخرى.',
     detailsSummary: 'تفاصيل تقنية',
     mediaHeading: 'الوسائط المكتشفة',
     mediaEmpty: 'لم يتم التقاط بث فيديو في هذا التبويب بعد.',
@@ -203,6 +205,14 @@ function saveTheme(theme) {
   }
 }
 
+function formatBridgeError(rawMsg) {
+  const dict = t();
+  if (rawMsg && String(rawMsg).toLowerCase().includes('message port closed')) {
+    return dict.reloadHint || rawMsg;
+  }
+  return rawMsg || '';
+}
+
 function triggerMediaDownload(item) {
   testBtn.disabled = true;
   pingBtn.disabled = true;
@@ -225,14 +235,14 @@ function triggerMediaDownload(item) {
       pingBtn.disabled = false;
       if (chrome.runtime.lastError) {
         const msg = chrome.runtime.lastError.message;
-        lastResultState = { kind: 'err', key: 'failed', extra: msg };
+        lastResultState = { kind: 'err', key: 'failed', extra: formatBridgeError(msg) };
         output.textContent = JSON.stringify({ ok: false, error: msg }, null, 2);
       } else if (reply && reply.ok && reply.response && reply.response.type !== 'error') {
         lastResultState = { kind: 'ok', key: 'mediaQueuedOk', extra: '' };
         output.textContent = JSON.stringify(reply, null, 2);
       } else {
         const errText = (reply && (reply.error || reply.response?.message)) || '';
-        lastResultState = { kind: 'err', key: 'failed', extra: errText };
+        lastResultState = { kind: 'err', key: 'failed', extra: formatBridgeError(errText) };
         output.textContent = JSON.stringify(reply || {}, null, 2);
       }
       renderResultBanner();
@@ -375,14 +385,14 @@ function sendAction(action, pendingKey, successKey) {
 
     if (chrome.runtime.lastError) {
       const msg = chrome.runtime.lastError.message;
-      lastResultState = { kind: 'err', key: 'failed', extra: msg };
+      lastResultState = { kind: 'err', key: 'failed', extra: formatBridgeError(msg) };
       output.textContent = JSON.stringify({ ok: false, error: msg }, null, 2);
     } else if (reply && reply.ok) {
       lastResultState = { kind: 'ok', key: successKey, extra: '' };
       output.textContent = JSON.stringify(reply, null, 2);
     } else {
       const errText = (reply && reply.error) || '';
-      lastResultState = { kind: 'err', key: 'failed', extra: errText };
+      lastResultState = { kind: 'err', key: 'failed', extra: formatBridgeError(errText) };
       output.textContent = JSON.stringify(reply || {}, null, 2);
     }
 
@@ -430,6 +440,12 @@ if (chrome.storage && chrome.storage.local) {
     applyLanguage(savedLang);
     loadSessionPortStatus();
     loadActiveTabMedia();
+    if (chrome.runtime && chrome.runtime.sendMessage) {
+      chrome.runtime.sendMessage({ action: 'ping' }, () => {
+        void chrome.runtime.lastError;
+        loadSessionPortStatus();
+      });
+    }
   });
 } else {
   applyTheme('auto');

@@ -27,8 +27,9 @@ use core_engine::sidecars::yt_dlp::{
     parse_yt_dlp_line, spawn_yt_dlp, NetscapeCookie, TempCookiesFile, YtDlpEvent, YtDlpJobSpec,
 };
 use core_engine::tools::{
-    default_tools_base_dir, inspect_tools_status, verify_installed_entrypoint, ToolStatus,
-    ToolsManifest,
+    build_platform_http_client, check_and_update_yt_dlp, default_tools_base_dir,
+    ensure_all_tools_installed, inspect_active_tools_status, resolve_active_tool_entrypoint,
+    AutoUpdateOutcome, ToolBootstrapProgress, ToolStatus, ToolsManifest, YtDlpAutoUpdateConfig,
 };
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -77,6 +78,27 @@ pub struct DownloadCompletedPayload {
     pub save_path: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolsBootstrapState {
+    pub phase: String,
+    pub current_tool: Option<String>,
+    pub completed: usize,
+    pub total: usize,
+    pub message: Option<String>,
+}
+
+impl Default for ToolsBootstrapState {
+    fn default() -> Self {
+        Self {
+            phase: "idle".to_string(),
+            current_tool: None,
+            completed: 0,
+            total: 4,
+            message: None,
+        }
+    }
+}
+
 struct AppState {
     info: AppInfo,
     quitting: AtomicBool,
@@ -86,6 +108,8 @@ struct AppState {
     recent_ipc_events: Mutex<VecDeque<IpcEventPayload>>,
     hide_generation: AtomicU64,
     active_jobs: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
+    tools_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    tools_bootstrap: Arc<Mutex<ToolsBootstrapState>>,
 }
 
 #[tauri::command]
@@ -107,11 +131,32 @@ fn get_recent_ipc_events(state: tauri::State<'_, AppState>) -> Vec<IpcEventPaylo
 }
 
 #[tauri::command]
-fn get_tools_status() -> Result<BTreeMap<String, ToolStatus>, String> {
+fn get_tools_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<BTreeMap<String, ToolStatus>, String> {
     let manifest = ToolsManifest::embedded().map_err(|e| e.to_string())?;
     let base_dir = default_tools_base_dir()
         .ok_or_else(|| "LOCALAPPDATA environment variable is unavailable".to_string())?;
-    Ok(inspect_tools_status(&base_dir, &manifest))
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(inspect_active_tools_status(&base_dir, &db, &manifest))
+}
+
+#[tauri::command]
+fn get_tools_bootstrap_state(state: tauri::State<'_, AppState>) -> ToolsBootstrapState {
+    state
+        .tools_bootstrap
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn trigger_tools_sync(app: AppHandle) -> Result<(), String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = sync_managed_tools_locked(&handle, true).await;
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -513,11 +558,11 @@ fn build_diagnostic_report(
 #[tauri::command]
 fn get_diagnostic_report(state: tauri::State<'_, AppState>) -> Result<String, String> {
     let manifest = ToolsManifest::embedded().ok();
+    let db = state.db.lock().map_err(|e| e.to_string())?;
     let statuses = match (default_tools_base_dir(), manifest.as_ref()) {
-        (Some(dir), Some(m)) => inspect_tools_status(&dir, m),
+        (Some(dir), Some(m)) => inspect_active_tools_status(&dir, &db, m),
         _ => BTreeMap::new(),
     };
-    let db = state.db.lock().map_err(|e| e.to_string())?;
     Ok(build_diagnostic_report(
         &db,
         &state.info,
@@ -540,17 +585,189 @@ fn current_ui_lang(db: &Database) -> String {
     }
 }
 
-fn resolve_verified_tool(tool_name: &str) -> Result<PathBuf, String> {
+fn resolve_verified_tool(
+    db_arc: &Arc<Mutex<Database>>,
+    tool_name: &str,
+) -> Result<PathBuf, String> {
     let manifest = ToolsManifest::embedded().map_err(|e| e.to_string())?;
-    let entry = manifest
-        .tools
-        .get(tool_name)
-        .ok_or_else(|| format!("Tool missing from manifest: {tool_name}"))?;
     let base_dir = default_tools_base_dir()
         .ok_or_else(|| "LOCALAPPDATA environment variable is unavailable".to_string())?;
-    verify_installed_entrypoint(&base_dir, tool_name, entry).map_err(|e| {
+    let db = db_arc.lock().map_err(|e| e.to_string())?;
+    resolve_active_tool_entrypoint(&base_dir, &db, &manifest, tool_name).map_err(|e| {
         format!("Managed tool '{tool_name}' is not installed or failed SHA-256 verification: {e}")
     })
+}
+
+fn update_bootstrap_and_emit(app: &AppHandle, next: ToolsBootstrapState) {
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.tools_bootstrap.lock() {
+        *guard = next.clone();
+    }
+    let _ = app.emit("hmdm://tools-bootstrap", next);
+}
+
+fn emit_active_tools_status(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Ok(manifest) = ToolsManifest::embedded() else {
+        return;
+    };
+    let Some(base_dir) = default_tools_base_dir() else {
+        return;
+    };
+    if let Ok(db) = state.db.lock() {
+        let statuses = inspect_active_tools_status(&base_dir, &db, &manifest);
+        let _ = app.emit("hmdm://tools-status", statuses);
+    };
+}
+
+async fn sync_managed_tools_locked(
+    app: &AppHandle,
+    force_yt_dlp_check: bool,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let sync_lock = Arc::clone(&state.tools_sync_lock);
+    let _sync_guard = sync_lock.lock().await;
+
+    let manifest = ToolsManifest::embedded().map_err(|e| e.to_string())?;
+    let base_dir = default_tools_base_dir()
+        .ok_or_else(|| "LOCALAPPDATA environment variable is unavailable".to_string())?;
+    let client = build_platform_http_client().map_err(|e| e.to_string())?;
+    let db_arc = Arc::clone(&state.db);
+    let total = manifest.tools.len();
+
+    let missing_any = {
+        let Ok(db) = db_arc.lock() else {
+            return Err("Database lock unavailable".to_string());
+        };
+        manifest
+            .tools
+            .keys()
+            .any(|k| resolve_active_tool_entrypoint(&base_dir, &db, &manifest, k).is_err())
+    };
+
+    if missing_any || force_yt_dlp_check {
+        update_bootstrap_and_emit(
+            app,
+            ToolsBootstrapState {
+                phase: "preparing".to_string(),
+                current_tool: None,
+                completed: 0,
+                total,
+                message: None,
+            },
+        );
+    }
+
+    let app_for_prog = app.clone();
+    let results = ensure_all_tools_installed(
+        &client,
+        &base_dir,
+        &db_arc,
+        &manifest,
+        false,
+        move |evt: ToolBootstrapProgress| {
+            let phase = if evt.state == "failed" {
+                "error"
+            } else {
+                "preparing"
+            };
+            update_bootstrap_and_emit(
+                &app_for_prog,
+                ToolsBootstrapState {
+                    phase: phase.to_string(),
+                    current_tool: Some(evt.tool_name),
+                    completed: evt.completed,
+                    total: evt.total,
+                    message: None,
+                },
+            );
+            emit_active_tools_status(&app_for_prog);
+        },
+    )
+    .await;
+
+    let mut first_err: Option<String> = None;
+    for (name, res) in results {
+        if let Err(err) = res {
+            first_err = Some(format!("{name}: {err}"));
+            break;
+        }
+    }
+
+    if first_err.is_none() {
+        let cfg = YtDlpAutoUpdateConfig::default();
+        if let Err(err) = check_and_update_yt_dlp(
+            &client,
+            &base_dir,
+            &db_arc,
+            &manifest,
+            force_yt_dlp_check,
+            &cfg,
+        )
+        .await
+        {
+            eprintln!("HMDM yt-dlp background update check skipped/failed: {err}");
+        }
+    }
+
+    emit_active_tools_status(app);
+
+    if let Some(err) = first_err {
+        update_bootstrap_and_emit(
+            app,
+            ToolsBootstrapState {
+                phase: "error".to_string(),
+                current_tool: None,
+                completed: 0,
+                total,
+                message: Some(err.clone()),
+            },
+        );
+        return Err(err);
+    }
+
+    update_bootstrap_and_emit(
+        app,
+        ToolsBootstrapState {
+            phase: "ready".to_string(),
+            current_tool: None,
+            completed: total,
+            total,
+            message: None,
+        },
+    );
+    Ok(())
+}
+
+async fn ensure_tool_ready(
+    app: &AppHandle,
+    db_arc: &Arc<Mutex<Database>>,
+    tool_name: &str,
+) -> Result<PathBuf, String> {
+    if let Ok(path) = resolve_verified_tool(db_arc, tool_name) {
+        return Ok(path);
+    }
+    sync_managed_tools_locked(app, false).await?;
+    resolve_verified_tool(db_arc, tool_name)
+}
+
+async fn try_auto_update_yt_dlp_on_failure(
+    app: &AppHandle,
+    db_arc: &Arc<Mutex<Database>>,
+) -> Option<PathBuf> {
+    let state = app.state::<AppState>();
+    let _sync_guard = state.tools_sync_lock.lock().await;
+    let manifest = ToolsManifest::embedded().ok()?;
+    let base_dir = default_tools_base_dir()?;
+    let client = build_platform_http_client().ok()?;
+    let cfg = YtDlpAutoUpdateConfig::default();
+    match check_and_update_yt_dlp(&client, &base_dir, db_arc, &manifest, true, &cfg).await {
+        Ok(AutoUpdateOutcome::Updated { entrypoint, .. }) => {
+            emit_active_tools_status(app);
+            Some(entrypoint)
+        }
+        _ => None,
+    }
 }
 
 fn emit_status_snapshot(
@@ -734,12 +951,15 @@ async fn execute_yt_dlp_worker(
     impersonate: Option<String>,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), (DownloadStatus, &'static str, String)> {
-    let yt_dlp_exe =
-        resolve_verified_tool("yt-dlp").map_err(|e| (DownloadStatus::Failed, "MISSING_TOOL", e))?;
-    let deno_exe =
-        resolve_verified_tool("deno").map_err(|e| (DownloadStatus::Failed, "MISSING_TOOL", e))?;
-    let ffmpeg_exe =
-        resolve_verified_tool("ffmpeg").map_err(|e| (DownloadStatus::Failed, "MISSING_TOOL", e))?;
+    let mut yt_dlp_exe = ensure_tool_ready(app, db_arc, "yt-dlp")
+        .await
+        .map_err(|e| (DownloadStatus::Failed, "MISSING_TOOL", e))?;
+    let deno_exe = ensure_tool_ready(app, db_arc, "deno")
+        .await
+        .map_err(|e| (DownloadStatus::Failed, "MISSING_TOOL", e))?;
+    let ffmpeg_exe = ensure_tool_ready(app, db_arc, "ffmpeg")
+        .await
+        .map_err(|e| (DownloadStatus::Failed, "MISSING_TOOL", e))?;
 
     let save_path = PathBuf::from(&rec.save_path);
     let save_dir = save_path.parent().unwrap_or_else(|| Path::new("."));
@@ -780,7 +1000,8 @@ async fn execute_yt_dlp_worker(
     }
 
     let mut use_cookies_file = false;
-    for attempt in 0..2 {
+    let mut updated_on_failure = false;
+    for _attempt in 0..3 {
         let _cookie_guard = if use_cookies_file && !netscape.is_empty() {
             Some(
                 TempCookiesFile::create_in(save_dir, &netscape)
@@ -918,7 +1139,7 @@ async fn execute_yt_dlp_worker(
             return Ok(());
         }
 
-        if saw_age_gate && attempt == 0 && !netscape.is_empty() {
+        if saw_age_gate && !use_cookies_file && !netscape.is_empty() {
             use_cookies_file = true;
             continue;
         }
@@ -929,6 +1150,14 @@ async fn execute_yt_dlp_worker(
                 "AGE_GATE_COOKIES_REQUIRED",
                 "Video requires logged-in browser session cookies".to_string(),
             ));
+        }
+
+        if !updated_on_failure {
+            updated_on_failure = true;
+            if let Some(new_exe) = try_auto_update_yt_dlp_on_failure(app, db_arc).await {
+                yt_dlp_exe = new_exe;
+                continue;
+            }
         }
 
         return Err((
@@ -955,10 +1184,12 @@ async fn execute_m3u8_worker(
     rec: &DownloadRecord,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), (DownloadStatus, &'static str, String)> {
-    let m3u8_exe = resolve_verified_tool("n_m3u8dl_re")
+    let m3u8_exe = ensure_tool_ready(app, db_arc, "n_m3u8dl_re")
+        .await
         .map_err(|e| (DownloadStatus::Failed, "MISSING_TOOL", e))?;
-    let ffmpeg_exe =
-        resolve_verified_tool("ffmpeg").map_err(|e| (DownloadStatus::Failed, "MISSING_TOOL", e))?;
+    let ffmpeg_exe = ensure_tool_ready(app, db_arc, "ffmpeg")
+        .await
+        .map_err(|e| (DownloadStatus::Failed, "MISSING_TOOL", e))?;
 
     let save_path = PathBuf::from(&rec.save_path);
     let save_dir = save_path.parent().unwrap_or_else(|| Path::new("."));
@@ -1204,9 +1435,9 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                         Err((DownloadStatus::Paused, "PAUSED", String::new()))
                     }
                     Err(HttpEngineError::BlockedOrExpired { status, reason }) => {
-                        if resolve_verified_tool("yt-dlp").is_ok()
-                            && resolve_verified_tool("deno").is_ok()
-                            && resolve_verified_tool("ffmpeg").is_ok()
+                        if resolve_verified_tool(&db_arc, "yt-dlp").is_ok()
+                            && resolve_verified_tool(&db_arc, "deno").is_ok()
+                            && resolve_verified_tool(&db_arc, "ffmpeg").is_ok()
                         {
                             execute_yt_dlp_worker(
                                 &app_handle,
@@ -1322,8 +1553,104 @@ fn now_millis() -> u128 {
         .unwrap_or(0)
 }
 
+fn run_install_tools_cli() -> i32 {
+    let manifest = match ToolsManifest::embedded() {
+        Ok(m) => m,
+        Err(err) => {
+            eprintln!("HMDM --install-tools manifest error: {err}");
+            return 1;
+        }
+    };
+    let Some(base_dir) = default_tools_base_dir() else {
+        eprintln!("HMDM --install-tools failed: LOCALAPPDATA unavailable");
+        return 1;
+    };
+    let db = match Database::default_db_path() {
+        Some(path) => Database::open(&path).unwrap_or_else(|err| {
+            eprintln!("HMDM SQLite open failed ({}): {err}", path.display());
+            Database::open_in_memory().expect("in-memory SQLite DB")
+        }),
+        None => Database::open_in_memory().expect("in-memory SQLite DB"),
+    };
+    let db_arc = Arc::new(Mutex::new(db));
+    let client = match build_platform_http_client() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("HMDM HTTP client init failed: {err}");
+            return 1;
+        }
+    };
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        eprintln!("HMDM failed to start Tokio runtime");
+        return 1;
+    };
+
+    rt.block_on(async {
+        eprintln!(
+            "HMDM: installing/verifying managed tools into {}",
+            base_dir.display()
+        );
+        let results =
+            ensure_all_tools_installed(&client, &base_dir, &db_arc, &manifest, false, |evt| {
+                eprintln!(
+                    "  [{}/{}] {} {} -> {}",
+                    evt.completed, evt.total, evt.tool_name, evt.version, evt.state
+                );
+            })
+            .await;
+
+        let mut summary = BTreeMap::new();
+        let mut exit_code = 0;
+        for (name, res) in results {
+            match res {
+                Ok(path) => {
+                    summary.insert(
+                        name,
+                        serde_json::json!({ "ok": true, "path": path.display().to_string() }),
+                    );
+                }
+                Err(err) => {
+                    exit_code = 1;
+                    summary.insert(name, serde_json::json!({ "ok": false, "error": err }));
+                }
+            }
+        }
+
+        let update_status = if exit_code == 0 {
+            let cfg = YtDlpAutoUpdateConfig::default();
+            match check_and_update_yt_dlp(&client, &base_dir, &db_arc, &manifest, false, &cfg).await
+            {
+                Ok(AutoUpdateOutcome::Updated { version, .. }) => format!("updated:{version}"),
+                Ok(AutoUpdateOutcome::UpToDate { version }) => format!("up_to_date:{version}"),
+                Ok(AutoUpdateOutcome::SkippedCooldown) => "cooldown".to_string(),
+                Err(err) => format!("warning:{err}"),
+            }
+        } else {
+            "skipped".to_string()
+        };
+
+        let out = serde_json::json!({
+            "tools_dir": base_dir.display().to_string(),
+            "yt_dlp_update": update_status,
+            "tools": summary,
+        });
+        let pretty = serde_json::to_string_pretty(&out).unwrap_or_default();
+        if let Some(parent) = base_dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::write(parent.join("last-install-tools.json"), &pretty);
+        }
+        println!("{pretty}");
+        exit_code
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|arg| arg == "--install-tools") {
+        let code = run_install_tools_cli();
+        std::process::exit(code);
+    }
+
     let start_minimized = std::env::args().any(|arg| arg == "--minimized");
     let pipe_name =
         resolve_pipe_name().unwrap_or_else(|_| r"\\.\pipe\hmdm-ipc-fallback".to_string());
@@ -1353,6 +1680,8 @@ pub fn run() {
         recent_ipc_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_IPC_EVENTS)),
         hide_generation: AtomicU64::new(0),
         active_jobs: Arc::new(Mutex::new(HashMap::new())),
+        tools_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        tools_bootstrap: Arc::new(Mutex::new(ToolsBootstrapState::default())),
     };
 
     let app = tauri::Builder::default()
@@ -1362,6 +1691,8 @@ pub fn run() {
             get_tools_manifest,
             get_recent_ipc_events,
             get_tools_status,
+            get_tools_bootstrap_state,
+            trigger_tools_sync,
             get_settings,
             set_setting,
             list_downloads,
@@ -1379,6 +1710,19 @@ pub fn run() {
                     let _ = win.hide();
                 }
             }
+
+            let bootstrap_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = sync_managed_tools_locked(&bootstrap_handle, false).await;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(86_400)).await;
+                    let state = bootstrap_handle.state::<AppState>();
+                    if state.quitting.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = sync_managed_tools_locked(&bootstrap_handle, false).await;
+                }
+            });
 
             let show_item = MenuItem::with_id(app, "show", "Show HMDM", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit HMDM", true, None::<&str>)?;
