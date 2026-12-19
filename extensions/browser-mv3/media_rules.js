@@ -10,6 +10,33 @@
   var IGNORED_SEGMENT_EXTENSIONS = ['.ts', '.m4s', '.cmfv', '.cmfa', '.init'];
   var DIRECT_VIDEO_EXTENSIONS = ['.mp4', '.mkv', '.webm', '.mov', '.m4v', '.flv', '.avi'];
   var SUBTITLE_EXTENSIONS = ['.vtt', '.srt', '.ass'];
+  var INTERCEPTABLE_DOWNLOAD_EXTENSIONS = [
+    '.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz',
+    '.exe', '.msi', '.msix', '.iso', '.img',
+    '.mp4', '.mkv', '.webm', '.avi', '.mov',
+    '.mp3', '.m4a', '.flac', '.wav',
+    '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.epub',
+    '.apk', '.bin'
+  ];
+  var MIN_INTERCEPT_SIZE_BYTES = 512 * 1024;
+  var ENCRYPTED_WEB_APP_HOSTS = ['web.whatsapp.com', 'web.telegram.org'];
+  var MIME_EXTENSION_MAP = {
+    'video/mp4': '.mp4',
+    'video/webm': '.webm',
+    'video/quicktime': '.mov',
+    'video/x-matroska': '.mkv',
+    'video/x-m4v': '.m4v',
+    'video/x-flv': '.flv',
+    'video/avi': '.avi',
+    'video/x-msvideo': '.avi',
+    'audio/mpeg': '.mp3',
+    'audio/mp3': '.mp3',
+    'audio/mp4': '.m4a',
+    'audio/x-m4a': '.m4a',
+    'audio/ogg': '.opus',
+    'audio/opus': '.opus',
+    'audio/webm': '.webm',
+  };
 
   function safeParseUrl(rawUrl) {
     try {
@@ -272,6 +299,118 @@
     return list;
   }
 
+  function extractExtension(rawPathOrName) {
+    if (!rawPathOrName || typeof rawPathOrName !== 'string') return '';
+    var cleaned = rawPathOrName.split('?')[0].split('#')[0];
+    var slashIdx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+    var base = slashIdx >= 0 ? cleaned.slice(slashIdx + 1) : cleaned;
+    var dotIdx = base.lastIndexOf('.');
+    if (dotIdx <= 0) return '';
+    return base.slice(dotIdx).toLowerCase();
+  }
+
+  function shouldInterceptBrowserDownload(item, config) {
+    if (!item || typeof item !== 'object') return false;
+    if (config && config.interceptDownloads === false) return false;
+
+    var rawUrl = item.finalUrl || item.url || '';
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    if (rawUrl.indexOf('blob:') === 0 || rawUrl.indexOf('data:') === 0) return false;
+
+    var parsed = safeParseUrl(rawUrl);
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      return false;
+    }
+    if (isEncryptedSwMediaUrl(rawUrl)) {
+      return false;
+    }
+
+    var fileSize = typeof item.fileSize === 'number' ? item.fileSize : item.totalBytes;
+    if (typeof fileSize === 'number' && fileSize > 0 && fileSize < MIN_INTERCEPT_SIZE_BYTES) {
+      return false;
+    }
+
+    var extFromName = extractExtension(item.filename || '');
+    var extFromUrl = extractExtension(parsed.pathname || '');
+    var ext = extFromName || extFromUrl;
+    if (!ext) return false;
+
+    return INTERCEPTABLE_DOWNLOAD_EXTENSIONS.indexOf(ext) !== -1;
+  }
+
+  function isHostHidden(hostname, hiddenSites) {
+    if (!hostname || typeof hostname !== 'string' || !Array.isArray(hiddenSites)) {
+      return false;
+    }
+    var target = hostname.trim().toLowerCase().replace(/\.+$/, '');
+    if (!target) return false;
+    for (var i = 0; i < hiddenSites.length; i++) {
+      var entry = typeof hiddenSites[i] === 'string'
+        ? hiddenSites[i].trim().toLowerCase().replace(/\.+$/, '')
+        : '';
+      if (!entry) continue;
+      if (target === entry || target.endsWith('.' + entry)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isEncryptedWebAppHost(hostname) {
+    return isHostHidden(hostname, ENCRYPTED_WEB_APP_HOSTS);
+  }
+
+  function isEncryptedSwMediaUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return false;
+    var parsed = safeParseUrl(rawUrl);
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+      return false;
+    }
+    if (!isEncryptedWebAppHost(parsed.hostname)) {
+      return false;
+    }
+    return Boolean(parsed.pathname && parsed.pathname !== '/');
+  }
+
+  function extensionFromMime(mimeType) {
+    var base = String(mimeType || '').split(';')[0].trim().toLowerCase();
+    return MIME_EXTENSION_MAP[base] || '.mp4';
+  }
+
+  function pad2(n) {
+    return n < 10 ? '0' + String(n) : String(n);
+  }
+
+  function buildLocalVideoFilename(pageTitle, hostname, mimeType, nowDate) {
+    var d = nowDate instanceof Date && !Number.isNaN(nowDate.getTime()) ? nowDate : new Date();
+    var stamp =
+      String(d.getFullYear()) +
+      pad2(d.getMonth() + 1) +
+      pad2(d.getDate()) +
+      '-' +
+      pad2(d.getHours()) +
+      pad2(d.getMinutes()) +
+      pad2(d.getSeconds());
+
+    var cleanTitle = String(pageTitle || '')
+      .replace(/^\(\d+\)\s*/, '')
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80)
+      .trim();
+
+    if (!cleanTitle) {
+      cleanTitle = String(hostname || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'hmdm_video';
+    }
+
+    return cleanTitle + '_' + stamp + extensionFromMime(mimeType);
+  }
+
   return {
     classifyMediaUrl: classifyMediaUrl,
     analyzeHlsManifest: analyzeHlsManifest,
@@ -279,5 +418,11 @@
     parseIso8601DurationSeconds: parseIso8601DurationSeconds,
     upsertTabMedia: upsertTabMedia,
     scoreEntry: scoreEntry,
+    shouldInterceptBrowserDownload: shouldInterceptBrowserDownload,
+    isHostHidden: isHostHidden,
+    isEncryptedWebAppHost: isEncryptedWebAppHost,
+    isEncryptedSwMediaUrl: isEncryptedSwMediaUrl,
+    extensionFromMime: extensionFromMime,
+    buildLocalVideoFilename: buildLocalVideoFilename,
   };
 });

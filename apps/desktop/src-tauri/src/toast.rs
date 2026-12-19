@@ -1,11 +1,13 @@
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Data::Xml::Dom::XmlDocument;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::{
+    ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
 
@@ -77,15 +79,18 @@ pub fn show_completion_toast(
     Ok(())
 }
 
+fn to_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
 pub fn open_file_default_app(path: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("Downloaded file not found: {}", path.display()));
     }
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = to_wide_null(path);
     // SAFETY: `wide` is null-terminated UTF-16 pointing to an existing regular file on disk.
     let res = unsafe {
         ShellExecuteW(
@@ -107,13 +112,137 @@ pub fn open_file_default_app(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Err(format!("Path does not exist: {}", path.display()));
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevealTarget {
+    SelectFile(PathBuf),
+    OpenDirectory(PathBuf),
+}
+
+pub fn resolve_reveal_target(path: &Path) -> Result<RevealTarget, String> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Strip Windows extended-length prefix (\\?\) because Shell APIs prefer classic Win32 paths.
+    let cleaned = match canonical.to_str() {
+        Some(s) if s.starts_with(r"\\?\") => PathBuf::from(&s[4..]),
+        _ => canonical,
+    };
+
+    if cleaned.is_file() {
+        return Ok(RevealTarget::SelectFile(cleaned));
     }
-    Command::new(r"C:\Windows\explorer.exe")
-        .arg(format!("/select,{}", path.display()))
-        .spawn()
-        .map_err(|e| format!("Failed to open Explorer: {e}"))?;
+    if cleaned.is_dir() {
+        return Ok(RevealTarget::OpenDirectory(cleaned));
+    }
+
+    let mut cur = cleaned.parent();
+    while let Some(dir) = cur {
+        if dir.is_dir() {
+            return Ok(RevealTarget::OpenDirectory(dir.to_path_buf()));
+        }
+        cur = dir.parent();
+    }
+
+    Err(format!(
+        "Neither file nor parent folder exists: {}",
+        path.display()
+    ))
+}
+
+pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!("Folder does not exist: {}", dir.display()));
+    }
+    let wide = to_wide_null(dir);
+    // SAFETY: `wide` is a valid null-terminated UTF-16 directory path.
+    let res = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err(format!(
+            "Windows failed to open folder (code {}): {}",
+            res.0 as isize,
+            dir.display()
+        ));
+    }
     Ok(())
+}
+
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    match resolve_reveal_target(path)? {
+        RevealTarget::OpenDirectory(dir) => open_folder_in_explorer(&dir),
+        RevealTarget::SelectFile(file_path) => {
+            let wide = to_wide_null(&file_path);
+            // SAFETY: COM apartment initialized for Shell API; `pidl` is freed with `ILFree`.
+            unsafe {
+                let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                let should_uninit = hr == S_OK || hr == S_FALSE;
+                if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                    return Err(format!("CoInitializeEx failed: {hr:?}"));
+                }
+
+                let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+                if pidl.is_null() {
+                    if should_uninit {
+                        CoUninitialize();
+                    }
+                    if let Some(parent) = file_path.parent().filter(|p| p.is_dir()) {
+                        return open_folder_in_explorer(parent);
+                    }
+                    return Err(format!(
+                        "ILCreateFromPathW returned null for {}",
+                        file_path.display()
+                    ));
+                }
+
+                let res = SHOpenFolderAndSelectItems(pidl, None, 0);
+                ILFree(Some(pidl));
+                if should_uninit {
+                    CoUninitialize();
+                }
+
+                if let Err(err) = res {
+                    if let Some(parent) = file_path.parent().filter(|p| p.is_dir()) {
+                        return open_folder_in_explorer(parent);
+                    }
+                    return Err(format!("SHOpenFolderAndSelectItems failed: {err}"));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_reveal_target_selects_existing_file_and_falls_back_to_parent_when_missing() {
+        let base = std::env::temp_dir().join(format!("hmdm_reveal_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        let arabic_file = base.join("فيلم هاني منسي (720p).mp4");
+        std::fs::write(&arabic_file, b"demo").expect("write file");
+
+        let file_target = resolve_reveal_target(&arabic_file).expect("must resolve existing file");
+        assert!(
+            matches!(file_target, RevealTarget::SelectFile(p) if p.ends_with("فيلم هاني منسي (720p).mp4"))
+        );
+
+        let missing_file = base.join("deleted_video.mp4");
+        let dir_target =
+            resolve_reveal_target(&missing_file).expect("must fall back to existing parent");
+        assert!(
+            matches!(dir_target, RevealTarget::OpenDirectory(p) if p.ends_with(base.file_name().unwrap()))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

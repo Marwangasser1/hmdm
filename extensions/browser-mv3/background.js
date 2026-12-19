@@ -4,6 +4,8 @@ const HOST_NAME = 'com.hmdm.host';
 const MAX_RECONNECT_MS = 16000;
 const REQUEST_TIMEOUT_MS = 12000;
 const MAX_MEDIA_PER_TAB = 25;
+const STORAGE_INTERCEPT_KEY = 'hmdmInterceptDownloads';
+const CONTEXT_MENU_ID = 'hmdm-download-target';
 const ALLOWED_CAPTURED_HEADERS = new Set([
   'referer',
   'origin',
@@ -433,15 +435,153 @@ async function resolveTabMediaResponse(requestedTabId) {
   };
 }
 
+function setupContextMenus() {
+  if (!chrome.contextMenus) return;
+  try {
+    chrome.contextMenus.removeAll(() => {
+      void chrome.runtime.lastError;
+      chrome.contextMenus.create(
+        {
+          id: CONTEXT_MENU_ID,
+          title: 'Download with HMDM',
+          contexts: ['link', 'video', 'audio'],
+        },
+        () => {
+          void chrome.runtime.lastError;
+        }
+      );
+    });
+  } catch (_) {}
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   ensurePort();
+  setupContextMenus();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensurePort();
+  setupContextMenus();
 });
 
+if (chrome.contextMenus && chrome.contextMenus.onClicked) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId !== CONTEXT_MENU_ID) return;
+    const rawCandidate = info.linkUrl || info.srcUrl || '';
+    const pageUrl = info.pageUrl || (tab && tab.url) || null;
+    const targetUrl = rawCandidate || pageUrl || '';
+    const rules = globalThis.HmdmMediaRules;
+    let pageHost = '';
+    try {
+      pageHost = pageUrl ? new URL(pageUrl).hostname : '';
+    } catch (_) {}
+
+    const isBlobTarget = targetUrl.startsWith('blob:');
+    const isSwTarget = Boolean(rules && rules.isEncryptedSwMediaUrl(targetUrl));
+    const isEncryptedHostFallback = Boolean(
+      !rawCandidate && pageHost && rules && rules.isEncryptedWebAppHost(pageHost)
+    );
+
+    if (isBlobTarget || isSwTarget || isEncryptedHostFallback) {
+      if (tab && typeof tab.id === 'number' && tab.id >= 0) {
+        chrome.tabs.sendMessage(
+          tab.id,
+          { action: 'save_in_tab_video', url: rawCandidate || targetUrl },
+          () => {
+            void chrome.runtime.lastError;
+          }
+        );
+      }
+      return;
+    }
+
+    if (!targetUrl || (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://'))) {
+      return;
+    }
+    const title = (tab && tab.title) || null;
+    const headers = pageUrl ? { Referer: pageUrl } : {};
+    void (async () => {
+      const cookies = await collectCookiesForUrls(targetUrl, pageUrl);
+      await sendToNativeHost({
+        type: 'enqueue_download',
+        url: targetUrl,
+        page_url: pageUrl,
+        title,
+        filename: null,
+        source_kind: info.mediaType === 'video' ? null : null,
+        format_preset: null,
+        headers,
+        cookies,
+        subtitles: [],
+        one_click: null,
+      });
+    })();
+  });
+}
+
+if (chrome.downloads && chrome.downloads.onCreated) {
+  chrome.downloads.onCreated.addListener((downloadItem) => {
+    if (!downloadItem || downloadItem.byExtensionId === chrome.runtime.id) return;
+    const targetUrl = downloadItem.finalUrl || downloadItem.url || '';
+    if (!targetUrl) return;
+
+    void (async () => {
+      let interceptDownloads = true;
+      try {
+        const stored = await chrome.storage.local.get([STORAGE_INTERCEPT_KEY]);
+        if (stored && stored[STORAGE_INTERCEPT_KEY] === false) {
+          interceptDownloads = false;
+        }
+      } catch (_) {}
+
+      const rules = globalThis.HmdmMediaRules;
+      if (!rules || !rules.shouldInterceptBrowserDownload(downloadItem, { interceptDownloads })) {
+        return;
+      }
+
+      const pageUrl = downloadItem.referrer || null;
+      const headers = pageUrl ? { Referer: pageUrl } : {};
+      let cleanFileName = null;
+      if (downloadItem.filename && typeof downloadItem.filename === 'string') {
+        const parts = downloadItem.filename.split(/[/\\]/).filter(Boolean);
+        if (parts.length > 0) cleanFileName = parts[parts.length - 1];
+      }
+
+      const cookies = await collectCookiesForUrls(targetUrl, pageUrl);
+      const reply = await sendToNativeHost({
+        type: 'enqueue_download',
+        url: targetUrl,
+        page_url: pageUrl,
+        title: null,
+        filename: cleanFileName,
+        source_kind: 'direct',
+        format_preset: null,
+        headers,
+        cookies,
+        subtitles: [],
+        one_click: null,
+      });
+
+      if (reply && reply.ok && reply.response && reply.response.type === 'download_accepted') {
+        try {
+          chrome.downloads.cancel(downloadItem.id, () => {
+            void chrome.runtime.lastError;
+            chrome.downloads.erase({ id: downloadItem.id }, () => {
+              void chrome.runtime.lastError;
+            });
+          });
+        } catch (_) {}
+      }
+    })();
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.action === 'open_app') {
+    void sendToNativeHost({ type: 'show_main' }).then(sendResponse);
+    return true;
+  }
+
   if (message?.action === 'send_hello') {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const activeUrl = tabs && tabs[0] && tabs[0].url ? tabs[0].url : null;
@@ -509,7 +649,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         headers,
         cookies,
         subtitles,
-        one_click: true,
+        one_click: typeof message.one_click === 'boolean' ? message.one_click : null,
       });
       sendResponse(reply);
     })();

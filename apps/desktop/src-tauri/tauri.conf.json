@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "HMDM",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.hmdm.app",
   "build": {
     "beforeDevCommand": "bun run dev",
@@ -14,8 +14,12 @@
       {
         "label": "main",
         "title": "HMDM — Hany Mansi Download Manager",
-        "width": 940,
-        "height": 640,
+        "width": 1020,
+        "height": 680,
+        "minWidth": 840,
+        "minHeight": 540,
+        "decorations": false,
+        "shadow": true,
         "resizable": true,
         "visible": true
       }

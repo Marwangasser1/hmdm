@@ -1,4 +1,5 @@
 mod toast;
+mod win_dialogs;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,8 @@ use core_engine::db::{
 };
 use core_engine::formats::FormatPreset;
 use core_engine::http_engine::{
-    run_http_download, HttpDownloadRequest, HttpEngineConfig, HttpEngineError, HttpProgressEvent,
+    part_path_for, probe_direct_url, run_http_download, HttpDownloadRequest, HttpEngineConfig,
+    HttpEngineError, HttpProgressEvent,
 };
 use core_engine::ipc::{resolve_pipe_name, IpcCookie, IpcRequest, IpcResponse, IpcSubtitle};
 use core_engine::motw::apply_mark_of_the_web;
@@ -22,25 +24,34 @@ use core_engine::router::{classify_download_route, EngineRoute};
 use core_engine::sanitize::{build_safe_output_path, sanitize_filename};
 use core_engine::secrets::redact_log_line;
 use core_engine::security::validate_download_url;
+use core_engine::sidecars::fast_video::{
+    run_fast_video_download, FastVideoError, FastVideoRequest,
+};
 use core_engine::sidecars::m3u8dl::{parse_m3u8dl_line, spawn_m3u8dl, M3u8Event, M3u8JobSpec};
 use core_engine::sidecars::yt_dlp::{
-    parse_yt_dlp_line, spawn_yt_dlp, NetscapeCookie, TempCookiesFile, YtDlpEvent, YtDlpJobSpec,
+    parse_yt_dlp_line, probe_yt_dlp_formats, spawn_yt_dlp, NetscapeCookie, ProbedVideoFormat,
+    TempCookiesFile, YtDlpEvent, YtDlpJobSpec,
 };
 use core_engine::tools::{
     build_platform_http_client, check_and_update_yt_dlp, default_tools_base_dir,
     ensure_all_tools_installed, inspect_active_tools_status, resolve_active_tool_entrypoint,
     AutoUpdateOutcome, ToolBootstrapProgress, ToolStatus, ToolsManifest, YtDlpAutoUpdateConfig,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{mpsc, watch};
+use win_dialogs::{
+    get_autostart_enabled as read_autostart_enabled, list_drive_spaces, pick_folder_native,
+    set_autostart_enabled as write_autostart_enabled, DriveSpaceInfo,
+};
 
 const MAX_RECENT_IPC_EVENTS: usize = 20;
 const MAIN_WINDOW_DESTROY_DELAY_SECS: u64 = 60;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
+const AUTO_UPDATE_INTERVAL_SECS: u64 = 43_200;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
@@ -67,6 +78,8 @@ pub struct DownloadProgressPayload {
     pub speed_bytes_per_sec: Option<f64>,
     pub eta_seconds: Option<u64>,
     pub segments: Vec<SegmentInput>,
+    pub segment_speeds: Vec<f64>,
+    pub phase: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
 }
@@ -76,6 +89,54 @@ pub struct DownloadCompletedPayload {
     pub download_id: i64,
     pub filename: String,
     pub save_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenDownloadDialogPayload {
+    pub download_id: Option<i64>,
+    pub url: String,
+    pub page_url: Option<String>,
+    pub title: Option<String>,
+    pub filename: Option<String>,
+    pub source_kind: Option<DownloadSourceKind>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UrlProbeResult {
+    pub route: &'static str,
+    pub suggested_filename: String,
+    pub category_id: Option<String>,
+    pub title: Option<String>,
+    pub duration_secs: Option<f64>,
+    pub total_bytes: Option<u64>,
+    pub supports_range: bool,
+    pub content_type: Option<String>,
+    pub is_drm: bool,
+    pub formats: Vec<ProbedVideoFormat>,
+    pub probe_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConfirmDownloadRequest {
+    pub download_id: Option<i64>,
+    pub url: String,
+    pub filename: Option<String>,
+    pub save_dir: Option<String>,
+    pub category_id: Option<String>,
+    pub format_preset: Option<String>,
+    pub format_selector: Option<String>,
+    pub video_stream_url: Option<String>,
+    pub audio_stream_url: Option<String>,
+    #[serde(default)]
+    pub stream_headers: BTreeMap<String, String>,
+    pub start_now: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FastVideoPlan {
+    video_url: String,
+    audio_url: Option<String>,
+    headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,6 +169,8 @@ struct AppState {
     recent_ipc_events: Mutex<VecDeque<IpcEventPayload>>,
     hide_generation: AtomicU64,
     active_jobs: Arc<Mutex<HashMap<i64, watch::Sender<bool>>>>,
+    fast_video_plans: Arc<Mutex<HashMap<i64, FastVideoPlan>>>,
+    pending_dialog: Mutex<Option<OpenDownloadDialogPayload>>,
     tools_sync_lock: Arc<tokio::sync::Mutex<()>>,
     tools_bootstrap: Arc<Mutex<ToolsBootstrapState>>,
 }
@@ -185,8 +248,108 @@ fn list_downloads(state: tauri::State<'_, AppState>) -> Result<Vec<DownloadWithS
 
 fn default_download_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
-        .map(|p| PathBuf::from(p).join("Videos").join("HMDM"))
+        .map(|p| PathBuf::from(p).join("Downloads").join("HMDM"))
         .unwrap_or_else(std::env::temp_dir)
+}
+
+fn category_subfolder_name(category_id: &str) -> Option<&'static str> {
+    match category_id.trim().to_ascii_lowercase().as_str() {
+        "video" => Some("Video"),
+        "compressed" => Some("Compressed"),
+        "documents" => Some("Documents"),
+        "music" => Some("Music"),
+        "programs" => Some("Programs"),
+        _ => None,
+    }
+}
+
+fn resolve_effective_download_dir(db: &Database, category_id: Option<&str>) -> PathBuf {
+    let base = match db.get_setting_json("download_dir") {
+        Ok(Some(serde_json::Value::String(s))) if !s.trim().is_empty() => PathBuf::from(s.trim()),
+        _ => default_download_dir(),
+    };
+    let use_subfolders = matches!(
+        db.get_setting_json("use_category_subfolders"),
+        Ok(Some(serde_json::Value::Bool(true)))
+    );
+    if use_subfolders {
+        if let Some(sub) = category_id.and_then(category_subfolder_name) {
+            return base.join(sub);
+        }
+    }
+    base
+}
+
+fn read_http_settings(db: &Database) -> (usize, Option<u64>) {
+    let max_connections = match db.get_setting_json("max_connections") {
+        Ok(Some(serde_json::Value::Number(n))) => n.as_u64().unwrap_or(16).clamp(1, 32) as usize,
+        _ => 16,
+    };
+    let speed_limit_bps = match db.get_setting_json("speed_limit_bps") {
+        Ok(Some(serde_json::Value::Number(n))) => n.as_u64().filter(|&v| v > 0),
+        _ => None,
+    };
+    (max_connections, speed_limit_bps)
+}
+
+fn is_auto_update_tools_enabled(db: &Database) -> bool {
+    !matches!(
+        db.get_setting_json("auto_update_tools"),
+        Ok(Some(serde_json::Value::Bool(false)))
+    )
+}
+
+#[tauri::command]
+fn pick_download_folder(initial_dir: Option<String>) -> Result<Option<String>, String> {
+    let init = initial_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let picked = pick_folder_native(init.as_deref(), "HMDM — Select Download Folder")?;
+    Ok(picked.map(|p| p.display().to_string()))
+}
+
+#[tauri::command]
+fn get_drive_spaces() -> Vec<DriveSpaceInfo> {
+    list_drive_spaces()
+}
+
+#[tauri::command]
+fn get_default_download_dir(state: tauri::State<'_, AppState>) -> String {
+    state
+        .db
+        .lock()
+        .map(|db| resolve_effective_download_dir(&db, None))
+        .unwrap_or_else(|_| default_download_dir())
+        .display()
+        .to_string()
+}
+
+#[tauri::command]
+fn open_default_download_folder(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let dir = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        resolve_effective_download_dir(&db, None)
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    toast::open_folder_in_explorer(&dir)
+}
+
+#[tauri::command]
+fn get_autostart_enabled() -> bool {
+    read_autostart_enabled()
+}
+
+#[tauri::command]
+fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    write_autostart_enabled(enabled, &exe)
+}
+
+#[tauri::command]
+fn take_pending_dialog(state: tauri::State<'_, AppState>) -> Option<OpenDownloadDialogPayload> {
+    state.pending_dialog.lock().ok().and_then(|mut g| g.take())
 }
 
 fn infer_category_id(filename: &str) -> Option<String> {
@@ -254,6 +417,7 @@ struct EnqueueParams {
     filename: Option<String>,
     source_kind: Option<DownloadSourceKind>,
     format_preset: Option<String>,
+    format_selector: Option<String>,
     headers: BTreeMap<String, String>,
     cookies: Vec<IpcCookie>,
     subtitles: Vec<IpcSubtitle>,
@@ -261,7 +425,7 @@ struct EnqueueParams {
 
 fn enqueue_download_record(
     db: &mut Database,
-    base_dir: &Path,
+    base_dir_override: Option<&Path>,
     params: EnqueueParams,
 ) -> Result<DownloadWithSegments, String> {
     let parsed = validate_download_url(params.url.trim()).map_err(|e| e.to_string())?;
@@ -291,7 +455,22 @@ fn enqueue_download_record(
         };
 
     let safe_name = sanitize_filename(&chosen_raw);
-    let safe_path = build_safe_output_path(base_dir, &safe_name).map_err(|e| e.to_string())?;
+    let preliminary_category = if preset.is_audio_only() {
+        Some("music".to_string())
+    } else if matches!(
+        kind,
+        DownloadSourceKind::Hls | DownloadSourceKind::Dash | DownloadSourceKind::Platform
+    ) {
+        Some("video".to_string())
+    } else {
+        infer_category_id(&safe_name)
+    };
+    let effective_base_dir = base_dir_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_effective_download_dir(db, preliminary_category.as_deref()));
+
+    let safe_path =
+        build_safe_output_path(&effective_base_dir, &safe_name).map_err(|e| e.to_string())?;
     let stored_name = safe_path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -349,6 +528,7 @@ fn enqueue_download_record(
             last_modified: None,
             supports_range: false,
             format_preset: Some(preset.as_str().to_string()),
+            format_selector: params.format_selector,
             headers_json,
         })
         .map_err(|e| e.to_string())?;
@@ -391,7 +571,7 @@ fn add_download_to_db(
 ) -> Result<DownloadWithSegments, String> {
     enqueue_download_record(
         db,
-        base_dir,
+        Some(base_dir),
         EnqueueParams {
             url: raw_url.to_string(),
             page_url: None,
@@ -399,6 +579,7 @@ fn add_download_to_db(
             filename: None,
             source_kind: None,
             format_preset: format_preset.map(ToString::to_string),
+            format_selector: None,
             headers: BTreeMap::new(),
             cookies: Vec::new(),
             subtitles: Vec::new(),
@@ -413,19 +594,405 @@ fn add_download_url(
     format_preset: Option<String>,
 ) -> Result<DownloadWithSegments, String> {
     let mut db = state.db.lock().map_err(|e| e.to_string())?;
-    let base_dir = default_download_dir();
+    let base_dir = resolve_effective_download_dir(&db, None);
     add_download_to_db(&mut db, &raw_url, format_preset.as_deref(), &base_dir)
 }
 
 #[tauri::command]
-fn delete_download_entry(state: tauri::State<'_, AppState>, id: i64) -> Result<bool, String> {
+async fn probe_download_url(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    url: String,
+    download_id: Option<i64>,
+) -> Result<UrlProbeResult, String> {
+    let parsed = validate_download_url(url.trim()).map_err(|e| e.to_string())?;
+    let db_arc = Arc::clone(&state.db);
+    let (route, kind) = classify_download_route(parsed.as_str(), None);
+
+    let (raw_headers, stored_title) = {
+        let guard = db_arc.lock().map_err(|e| e.to_string())?;
+        if let Some(id) = download_id {
+            let hdrs = decrypt_headers_map(&guard, id);
+            let title = guard.get_download(id).ok().flatten().and_then(|r| r.title);
+            (hdrs, title)
+        } else {
+            (BTreeMap::new(), None)
+        }
+    };
+
+    let url_seg = parsed
+        .path_segments()
+        .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+        .unwrap_or("download.bin");
+
+    match route {
+        EngineRoute::RustHttp => match probe_direct_url(parsed.as_str(), &raw_headers, false).await
+        {
+            Ok(p) => {
+                let category_id = infer_category_id(&p.filename);
+                Ok(UrlProbeResult {
+                    route: "rust_http",
+                    suggested_filename: p.filename,
+                    category_id,
+                    title: stored_title,
+                    duration_secs: None,
+                    total_bytes: p.total_bytes,
+                    supports_range: p.supports_range,
+                    content_type: p.content_type,
+                    is_drm: false,
+                    formats: Vec::new(),
+                    probe_error: None,
+                })
+            }
+            Err(err) => {
+                let fallback_name = sanitize_filename(url_seg);
+                let category_id = infer_category_id(&fallback_name);
+                Ok(UrlProbeResult {
+                    route: "rust_http",
+                    suggested_filename: fallback_name,
+                    category_id,
+                    title: stored_title,
+                    duration_secs: None,
+                    total_bytes: None,
+                    supports_range: false,
+                    content_type: None,
+                    is_drm: false,
+                    formats: Vec::new(),
+                    probe_error: Some(err.to_string()),
+                })
+            }
+        },
+        EngineRoute::YtDlp => {
+            let fallback_name = ensure_video_extension(
+                stored_title
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("video"),
+                "mp4",
+            );
+            let yt_exe = match ensure_tool_ready(&app, &db_arc, "yt-dlp").await {
+                Ok(p) => p,
+                Err(err) => {
+                    return Ok(UrlProbeResult {
+                        route: "yt_dlp",
+                        suggested_filename: sanitize_filename(&fallback_name),
+                        category_id: Some("video".to_string()),
+                        title: stored_title,
+                        duration_secs: None,
+                        total_bytes: None,
+                        supports_range: false,
+                        content_type: None,
+                        is_drm: false,
+                        formats: Vec::new(),
+                        probe_error: Some(err),
+                    });
+                }
+            };
+            let deno_exe = match ensure_tool_ready(&app, &db_arc, "deno").await {
+                Ok(p) => p,
+                Err(err) => {
+                    return Ok(UrlProbeResult {
+                        route: "yt_dlp",
+                        suggested_filename: sanitize_filename(&fallback_name),
+                        category_id: Some("video".to_string()),
+                        title: stored_title,
+                        duration_secs: None,
+                        total_bytes: None,
+                        supports_range: false,
+                        content_type: None,
+                        is_drm: false,
+                        formats: Vec::new(),
+                        probe_error: Some(err),
+                    });
+                }
+            };
+
+            let netscape = netscape_cookies_from_ipc(&[], &raw_headers, parsed.as_str());
+            let clean_headers: BTreeMap<String, String> = raw_headers
+                .into_iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
+                .collect();
+            let temp_dir = std::env::temp_dir();
+            let cookie_guard = if !netscape.is_empty() {
+                TempCookiesFile::create_in(&temp_dir, &netscape).ok()
+            } else {
+                None
+            };
+
+            match probe_yt_dlp_formats(
+                parsed.as_str(),
+                &deno_exe,
+                &yt_exe,
+                cookie_guard.as_ref().map(|c| c.path()),
+                &clean_headers,
+                None,
+            )
+            .await
+            {
+                Ok(info) => {
+                    let ext = info
+                        .formats
+                        .first()
+                        .map(|f| f.container.as_str())
+                        .unwrap_or("mp4");
+                    let name = sanitize_filename(&ensure_video_extension(&info.title, ext));
+                    Ok(UrlProbeResult {
+                        route: "yt_dlp",
+                        suggested_filename: name,
+                        category_id: Some("video".to_string()),
+                        title: Some(info.title),
+                        duration_secs: info.duration_secs,
+                        total_bytes: info.formats.first().and_then(|f| f.filesize_bytes),
+                        supports_range: info.formats.iter().any(|f| f.is_fast_direct_eligible),
+                        content_type: None,
+                        is_drm: info.is_drm,
+                        formats: info.formats,
+                        probe_error: None,
+                    })
+                }
+                Err(err) => Ok(UrlProbeResult {
+                    route: "yt_dlp",
+                    suggested_filename: sanitize_filename(&fallback_name),
+                    category_id: Some("video".to_string()),
+                    title: stored_title,
+                    duration_secs: None,
+                    total_bytes: None,
+                    supports_range: false,
+                    content_type: None,
+                    is_drm: false,
+                    formats: Vec::new(),
+                    probe_error: Some(err.to_string()),
+                }),
+            }
+        }
+        EngineRoute::M3u8Dl => {
+            let base = stored_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(match kind {
+                    DownloadSourceKind::Dash => "stream",
+                    _ => "video",
+                });
+            let suggested = sanitize_filename(&ensure_video_extension(base, "mp4"));
+            Ok(UrlProbeResult {
+                route: "m3u8_dl",
+                suggested_filename: suggested,
+                category_id: Some("video".to_string()),
+                title: stored_title,
+                duration_secs: None,
+                total_bytes: None,
+                supports_range: false,
+                content_type: None,
+                is_drm: false,
+                formats: Vec::new(),
+                probe_error: None,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+fn confirm_and_start_download(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    req: ConfirmDownloadRequest,
+) -> Result<DownloadWithSegments, String> {
+    let inserted = {
+        let mut db = state.db.lock().map_err(|e| e.to_string())?;
+        let explicit_dir = req
+            .save_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+
+        if let Some(existing_id) = req.download_id {
+            let existing = db
+                .get_download(existing_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Download entry not found".to_string())?;
+            let preset = resolve_effective_format_preset(&db, req.format_preset.as_deref());
+            let category_id = req
+                .category_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or(existing.category_id);
+            let target_dir = explicit_dir
+                .unwrap_or_else(|| resolve_effective_download_dir(&db, category_id.as_deref()));
+            let raw_name = req
+                .filename
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&existing.filename);
+            let safe_path =
+                build_safe_output_path(&target_dir, raw_name).map_err(|e| e.to_string())?;
+            let final_name = safe_path
+                .file_name()
+                .map(|f| f.to_string_lossy().into_owned())
+                .unwrap_or_else(|| sanitize_filename(raw_name));
+
+            db.update_download_before_start(
+                existing_id,
+                &final_name,
+                &safe_path.display().to_string(),
+                category_id.as_deref(),
+                preset.as_str(),
+                req.format_selector.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+
+            let dl = db
+                .get_download(existing_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "Download entry disappeared".to_string())?;
+            let segs = db.list_segments(existing_id).map_err(|e| e.to_string())?;
+            DownloadWithSegments {
+                download: dl,
+                segments: segs,
+            }
+        } else {
+            let mut item = enqueue_download_record(
+                &mut db,
+                explicit_dir.as_deref(),
+                EnqueueParams {
+                    url: req.url.clone(),
+                    page_url: None,
+                    title: None,
+                    filename: req.filename.clone(),
+                    source_kind: None,
+                    format_preset: req.format_preset.clone(),
+                    format_selector: req.format_selector.clone(),
+                    headers: BTreeMap::new(),
+                    cookies: Vec::new(),
+                    subtitles: Vec::new(),
+                },
+            )?;
+            if let Some(cat) = req
+                .category_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = db.update_download_before_start(
+                    item.download.id,
+                    &item.download.filename,
+                    &item.download.save_path,
+                    Some(cat),
+                    &item.download.format_preset,
+                    item.download.format_selector.as_deref(),
+                );
+                if let Ok(Some(refreshed)) = db.get_download(item.download.id) {
+                    item.download = refreshed;
+                }
+            }
+            item
+        }
+    };
+
+    let dl_id = inserted.download.id;
+    if let Some(v_url) = req
+        .video_stream_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let v_ok = validate_download_url(v_url).is_ok();
+        let a_ok = req
+            .audio_stream_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|u| validate_download_url(u).is_ok());
+        if v_ok && a_ok {
+            if let Ok(mut plans) = state.fast_video_plans.lock() {
+                plans.insert(
+                    dl_id,
+                    FastVideoPlan {
+                        video_url: v_url.to_string(),
+                        audio_url: req
+                            .audio_stream_url
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                        headers: req.stream_headers,
+                    },
+                );
+            }
+        }
+    }
+
+    if let Ok(mut pending) = state.pending_dialog.lock() {
+        if pending.as_ref().and_then(|p| p.download_id) == Some(dl_id) {
+            *pending = None;
+        }
+    }
+
+    let _ = app.emit("hmdm://downloads-changed", dl_id);
+    if req.start_now {
+        spawn_download_job(&app, dl_id, Vec::new());
+    }
+    Ok(inserted)
+}
+
+#[tauri::command]
+fn stop_all_downloads(state: tauri::State<'_, AppState>) -> Result<usize, String> {
+    let mut count = 0usize;
+    if let Ok(jobs) = state.active_jobs.lock() {
+        for tx in jobs.values() {
+            let _ = tx.send(true);
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+fn delete_download_entry(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    delete_file: Option<bool>,
+) -> Result<bool, String> {
     if let Ok(mut jobs) = state.active_jobs.lock() {
         if let Some(cancel_tx) = jobs.remove(&id) {
             let _ = cancel_tx.send(true);
         }
     }
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.delete_download(id).map_err(|e| e.to_string())
+    if let Ok(mut plans) = state.fast_video_plans.lock() {
+        plans.remove(&id);
+    }
+    if let Ok(mut pending) = state.pending_dialog.lock() {
+        if pending.as_ref().and_then(|p| p.download_id) == Some(id) {
+            *pending = None;
+        }
+    }
+
+    let save_path_opt = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let path_opt = db
+            .get_download(id)
+            .ok()
+            .flatten()
+            .map(|r| PathBuf::from(r.save_path));
+        let deleted = db.delete_download(id).map_err(|e| e.to_string())?;
+        if !deleted {
+            return Ok(false);
+        }
+        path_opt
+    };
+
+    if delete_file == Some(true) {
+        if let Some(save_path) = save_path_opt {
+            if save_path.is_file() {
+                let _ = std::fs::remove_file(&save_path);
+            }
+            if let Ok(part) = part_path_for(&save_path) {
+                if part.is_file() {
+                    let _ = std::fs::remove_file(part);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 #[tauri::command]
@@ -456,7 +1023,7 @@ fn pause_download(
             if let Ok(Some(rec)) = db.get_download(id) {
                 if !matches!(rec.status, DownloadStatus::Completed) {
                     let _ = db.update_download_status(id, DownloadStatus::Paused, None, None);
-                    emit_status_snapshot(&app, &db, id, None, None, Vec::new());
+                    emit_status_snapshot(&app, &db, id, ProgressSnapshot::default());
                 }
             }
         }
@@ -694,7 +1261,12 @@ async fn sync_managed_tools_locked(
         }
     }
 
-    if first_err.is_none() {
+    let allow_auto_update = force_yt_dlp_check
+        || db_arc
+            .lock()
+            .map(|d| is_auto_update_tools_enabled(&d))
+            .unwrap_or(true);
+    if first_err.is_none() && allow_auto_update {
         let cfg = YtDlpAutoUpdateConfig::default();
         if let Err(err) = check_and_update_yt_dlp(
             &client,
@@ -755,6 +1327,13 @@ async fn try_auto_update_yt_dlp_on_failure(
     app: &AppHandle,
     db_arc: &Arc<Mutex<Database>>,
 ) -> Option<PathBuf> {
+    if !db_arc
+        .lock()
+        .map(|d| is_auto_update_tools_enabled(&d))
+        .unwrap_or(true)
+    {
+        return None;
+    }
     let state = app.state::<AppState>();
     let _sync_guard = state.tools_sync_lock.lock().await;
     let manifest = ToolsManifest::embedded().ok()?;
@@ -770,14 +1349,16 @@ async fn try_auto_update_yt_dlp_on_failure(
     }
 }
 
-fn emit_status_snapshot(
-    app: &AppHandle,
-    db: &Database,
-    id: i64,
+#[derive(Default)]
+struct ProgressSnapshot<'a> {
     speed: Option<f64>,
     eta: Option<u64>,
     segments: Vec<SegmentInput>,
-) {
+    segment_speeds: Vec<f64>,
+    phase: Option<&'a str>,
+}
+
+fn emit_status_snapshot(app: &AppHandle, db: &Database, id: i64, snap: ProgressSnapshot<'_>) {
     if let Ok(Some(rec)) = db.get_download(id) {
         let _ = app.emit(
             "hmdm://download-progress",
@@ -786,9 +1367,11 @@ fn emit_status_snapshot(
                 status: rec.status,
                 downloaded_bytes: rec.downloaded_bytes,
                 total_bytes: rec.total_bytes,
-                speed_bytes_per_sec: speed,
-                eta_seconds: eta,
-                segments,
+                speed_bytes_per_sec: snap.speed,
+                eta_seconds: snap.eta,
+                segments: snap.segments,
+                segment_speeds: snap.segment_speeds,
+                phase: snap.phase.map(str::to_string),
                 error_code: rec.error_code,
                 error_message: rec.error_message,
             },
@@ -996,7 +1579,7 @@ async fn execute_yt_dlp_worker(
 
     if let Ok(guard) = db_arc.lock() {
         let _ = guard.update_download_status(rec.id, DownloadStatus::Downloading, None, None);
-        emit_status_snapshot(app, &guard, rec.id, None, None, Vec::new());
+        emit_status_snapshot(app, &guard, rec.id, ProgressSnapshot::default());
     }
 
     let mut use_cookies_file = false;
@@ -1015,6 +1598,7 @@ async fn execute_yt_dlp_worker(
             url: rec.url.clone(),
             output_template: template.clone(),
             format_preset: FormatPreset::from_id(&rec.format_preset),
+            format_selector: rec.format_selector.clone(),
             deno_path: deno_exe.clone(),
             ffmpeg_path: ffmpeg_exe.clone(),
             cookies_path: _cookie_guard.as_ref().map(|c| c.path().to_path_buf()),
@@ -1066,20 +1650,15 @@ async fn execute_yt_dlp_worker(
                                         p.downloaded_bytes as i64,
                                         p.total_bytes.map(|t| t as i64),
                                     );
-                                    let seg = SegmentInput {
-                                        segment_index: 0,
-                                        start_byte: 0,
-                                        end_byte: p.total_bytes.map(|t| t.saturating_sub(1) as i64),
-                                        downloaded_bytes: p.downloaded_bytes as i64,
-                                        state: SegmentState::Active,
-                                    };
                                     emit_status_snapshot(
                                         app,
                                         &guard,
                                         rec.id,
-                                        p.speed_bytes_per_sec,
-                                        p.eta_seconds,
-                                        vec![seg],
+                                        ProgressSnapshot {
+                                            speed: p.speed_bytes_per_sec,
+                                            eta: p.eta_seconds,
+                                            ..Default::default()
+                                        },
                                     );
                                 }
                             }
@@ -1090,7 +1669,21 @@ async fn execute_yt_dlp_worker(
                         Some(YtDlpEvent::DrmDetected(msg)) => {
                             saw_drm = Some(msg);
                         }
-                        Some(YtDlpEvent::PostProcessing(_)) | None => {
+                        Some(YtDlpEvent::PostProcessing(_)) => {
+                            if let Ok(guard) = db_arc.lock() {
+                                emit_status_snapshot(
+                                    app,
+                                    &guard,
+                                    rec.id,
+                                    ProgressSnapshot {
+                                        eta: Some(0),
+                                        phase: Some("muxing"),
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                        }
+                        None => {
                             if line.to_ascii_lowercase().contains("error:") {
                                 last_line_err = redact_log_line(&line);
                             }
@@ -1219,7 +1812,7 @@ async fn execute_m3u8_worker(
 
     if let Ok(guard) = db_arc.lock() {
         let _ = guard.update_download_status(rec.id, DownloadStatus::Downloading, None, None);
-        emit_status_snapshot(app, &guard, rec.id, None, None, Vec::new());
+        emit_status_snapshot(app, &guard, rec.id, ProgressSnapshot::default());
     }
 
     let spec = M3u8JobSpec {
@@ -1277,20 +1870,15 @@ async fn execute_m3u8_worker(
                                 };
                                 let tot = p.total_bytes.map(|t| t as i64).or(Some(1000));
                                 let _ = guard.update_download_progress_direct(rec.id, dl, tot);
-                                let seg = SegmentInput {
-                                    segment_index: 0,
-                                    start_byte: 0,
-                                    end_byte: tot.map(|v| v.saturating_sub(1)),
-                                    downloaded_bytes: dl,
-                                    state: SegmentState::Active,
-                                };
                                 emit_status_snapshot(
                                     app,
                                     &guard,
                                     rec.id,
-                                    p.speed_bytes_per_sec,
-                                    p.eta_seconds,
-                                    vec![seg],
+                                    ProgressSnapshot {
+                                        speed: p.speed_bytes_per_sec,
+                                        eta: p.eta_seconds,
+                                        ..Default::default()
+                                    },
                                 );
                             }
                         }
@@ -1298,7 +1886,21 @@ async fn execute_m3u8_worker(
                     Some(M3u8Event::DrmDetected(msg)) => {
                         saw_drm = Some(msg);
                     }
-                    Some(M3u8Event::Muxing(_)) | Some(M3u8Event::Done) | None => {}
+                    Some(M3u8Event::Muxing(_)) => {
+                        if let Ok(guard) = db_arc.lock() {
+                            emit_status_snapshot(
+                                app,
+                                &guard,
+                                rec.id,
+                                ProgressSnapshot {
+                                    eta: Some(0),
+                                    phase: Some("muxing"),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    Some(M3u8Event::Done) | None => {}
                 }
             }
         }
@@ -1350,10 +1952,195 @@ async fn execute_m3u8_worker(
     ))
 }
 
+fn pick_fast_format_for_preset(
+    formats: &[ProbedVideoFormat],
+    preset: FormatPreset,
+) -> Option<ProbedVideoFormat> {
+    if preset.is_audio_only() || matches!(preset, FormatPreset::MkvBest) {
+        return None;
+    }
+    let (max_height, target_ext) = match preset {
+        FormatPreset::Mp4480p => (Some(480u32), "mp4"),
+        FormatPreset::Mp4720p => (Some(720u32), "mp4"),
+        FormatPreset::Mp41080p => (Some(1080u32), "mp4"),
+        FormatPreset::Mp4Best => (None, "mp4"),
+        FormatPreset::WebmBest => (None, "webm"),
+        FormatPreset::MkvBest
+        | FormatPreset::AudioMp3
+        | FormatPreset::AudioM4a
+        | FormatPreset::AudioOpus => return None,
+    };
+
+    formats
+        .iter()
+        .filter(|f| {
+            f.is_fast_direct_eligible
+                && !f.is_audio_only
+                && f.container.eq_ignore_ascii_case(target_ext)
+                && max_height.is_none_or(|cap| f.height.is_some_and(|h| h <= cap))
+                && f.video_stream_url
+                    .as_deref()
+                    .is_some_and(|u| validate_download_url(u).is_ok())
+                && f.audio_stream_url
+                    .as_deref()
+                    .is_none_or(|u| validate_download_url(u).is_ok())
+        })
+        .max_by_key(|f| (f.height.unwrap_or(0), f.filesize_bytes.unwrap_or(0)))
+        .cloned()
+}
+
+async fn execute_fast_video_worker(
+    app: &AppHandle,
+    db_arc: &Arc<Mutex<Database>>,
+    rec: &DownloadRecord,
+    plan: FastVideoPlan,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<(), (DownloadStatus, &'static str, String)> {
+    let ffmpeg_exe = ensure_tool_ready(app, db_arc, "ffmpeg")
+        .await
+        .map_err(|e| (DownloadStatus::Failed, "MISSING_TOOL", e))?;
+
+    let save_path = PathBuf::from(&rec.save_path);
+    let save_dir = save_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(save_dir)
+        .map_err(|e| (DownloadStatus::Failed, "IO_ERROR", e.to_string()))?;
+
+    check_disk_preflight(
+        save_dir,
+        rec.total_bytes.and_then(|v| u64::try_from(v).ok()),
+        DownloadSourceKind::Platform,
+    )
+    .map_err(|e| (DownloadStatus::Failed, "PREFLIGHT_FAILED", e.to_string()))?;
+    let _sleep_guard = SleepInhibitorGuard::acquire()
+        .map_err(|e| (DownloadStatus::Failed, "PREFLIGHT_FAILED", e.to_string()))?;
+
+    let (max_connections, speed_limit_bps, mut headers) = {
+        let guard = db_arc.lock().map_err(|_| {
+            (
+                DownloadStatus::Failed,
+                "DB_ERROR",
+                "db lock poisoned".into(),
+            )
+        })?;
+        let _ = guard.update_download_status(rec.id, DownloadStatus::Downloading, None, None);
+        emit_status_snapshot(app, &guard, rec.id, ProgressSnapshot::default());
+        let (conns, limit) = read_http_settings(&guard);
+        let db_headers = decrypt_headers_map(&guard, rec.id)
+            .into_iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
+            .collect::<BTreeMap<String, String>>();
+        (conns, limit, db_headers)
+    };
+    if let Some(ref page) = rec.page_url {
+        if !headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
+            headers.insert("Referer".to_string(), page.clone());
+        }
+    }
+    for (k, v) in plan.headers {
+        headers.insert(k, v);
+    }
+
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<HttpProgressEvent>();
+    let app_for_prog = app.clone();
+    let db_for_prog = Arc::clone(db_arc);
+    let dl_id = rec.id;
+    let forwarder = tokio::spawn(async move {
+        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+        while let Some(evt) = prog_rx.recv().await {
+            let all_done = !evt.segments.is_empty()
+                && evt
+                    .total_bytes
+                    .is_some_and(|t| t > 0 && evt.downloaded_bytes >= t)
+                && evt
+                    .segments
+                    .iter()
+                    .all(|s| s.state == SegmentState::Completed);
+            if all_done || last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                last_emit = Instant::now();
+                if let Ok(mut guard) = db_for_prog.lock() {
+                    let _ = guard.update_download_progress_direct(
+                        dl_id,
+                        evt.downloaded_bytes as i64,
+                        evt.total_bytes.map(|t| t as i64),
+                    );
+                    let _ = guard.upsert_segments(dl_id, &evt.segments);
+                    emit_status_snapshot(
+                        &app_for_prog,
+                        &guard,
+                        dl_id,
+                        ProgressSnapshot {
+                            speed: Some(evt.speed_bytes_per_sec),
+                            eta: evt.eta_seconds,
+                            segments: evt.segments,
+                            segment_speeds: evt.segment_speeds,
+                            phase: if all_done { Some("muxing") } else { None },
+                        },
+                    );
+                }
+            }
+        }
+    });
+
+    let res = run_fast_video_download(
+        FastVideoRequest {
+            download_id: rec.id,
+            page_url: rec.page_url.clone(),
+            save_path,
+            video_url: plan.video_url,
+            audio_url: plan.audio_url,
+            headers,
+            ffmpeg_path: ffmpeg_exe,
+            max_connections,
+            speed_limit_bps,
+            allow_insecure_loopback: false,
+        },
+        cancel_rx.clone(),
+        Some(prog_tx),
+    )
+    .await;
+    let _ = forwarder.await;
+
+    match res {
+        Ok(outcome) => {
+            if let Ok(guard) = db_arc.lock() {
+                let final_name = outcome
+                    .final_path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| rec.filename.clone());
+                let total_i64 = i64::try_from(outcome.total_bytes).ok();
+                let _ = guard.update_download_metadata(
+                    rec.id,
+                    Some(&rec.url),
+                    &final_name,
+                    &outcome.final_path.display().to_string(),
+                    total_i64,
+                    false,
+                    None,
+                    None,
+                    true,
+                );
+                if let Some(bytes_i64) = total_i64 {
+                    let _ =
+                        guard.update_download_progress_direct(rec.id, bytes_i64, Some(bytes_i64));
+                }
+            }
+            Ok(())
+        }
+        Err(FastVideoError::Paused) => Err((DownloadStatus::Paused, "PAUSED", String::new())),
+        Err(err) => Err((
+            DownloadStatus::Failed,
+            "FAST_VIDEO_FALLBACK",
+            err.to_string(),
+        )),
+    }
+}
+
 fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>) {
     let state = app.state::<AppState>();
     let db_arc = Arc::clone(&state.db);
     let active_jobs_arc = Arc::clone(&state.active_jobs);
+    let fast_video_plans_arc = Arc::clone(&state.fast_video_plans);
 
     let mut cancel_rx = {
         let Ok(mut jobs) = active_jobs_arc.lock() else {
@@ -1399,18 +2186,43 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                                     &app_for_prog,
                                     &guard,
                                     evt.download_id,
-                                    Some(evt.speed_bytes_per_sec),
-                                    evt.eta_seconds,
-                                    evt.segments,
+                                    ProgressSnapshot {
+                                        speed: Some(evt.speed_bytes_per_sec),
+                                        eta: evt.eta_seconds,
+                                        segments: evt.segments,
+                                        segment_speeds: evt.segment_speeds,
+                                        phase: None,
+                                    },
                                 );
                             }
                         }
                     }
                 });
 
-                let mut headers = BTreeMap::new();
+                let (max_connections, speed_limit_bps, mut headers) = db_arc
+                    .lock()
+                    .map(|guard| {
+                        let (conns, limit) = read_http_settings(&guard);
+                        let hdrs = decrypt_headers_map(&guard, rec.id);
+                        (conns, limit, hdrs)
+                    })
+                    .unwrap_or_else(|_| (16, None, BTreeMap::new()));
                 if let Some(ref page) = rec.page_url {
-                    headers.insert("Referer".to_string(), page.clone());
+                    if !headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
+                        headers.insert("Referer".to_string(), page.clone());
+                    }
+                }
+                if !cookies.is_empty() && !headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
+                {
+                    let cookie_pair: String = cookies
+                        .iter()
+                        .filter(|c| !c.name.trim().is_empty())
+                        .map(|c| format!("{}={}", c.name.trim(), c.value.trim()))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    if !cookie_pair.is_empty() {
+                        headers.insert("Cookie".to_string(), cookie_pair);
+                    }
                 }
 
                 let http_res = run_http_download(
@@ -1422,7 +2234,11 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                         save_path: PathBuf::from(&rec.save_path),
                         headers,
                     },
-                    HttpEngineConfig::default(),
+                    HttpEngineConfig {
+                        segment_count: max_connections,
+                        speed_limit_bps,
+                        ..HttpEngineConfig::default()
+                    },
                     cancel_rx.clone(),
                     Some(prog_tx),
                 )
@@ -1460,8 +2276,132 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                 }
             }
             EngineRoute::YtDlp => {
-                execute_yt_dlp_worker(&app_handle, &db_arc, &rec, &cookies, None, &mut cancel_rx)
+                let mut maybe_plan = fast_video_plans_arc
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&download_id).cloned());
+                let preset = FormatPreset::from_id(&rec.format_preset);
+                let mut drm_err: Option<(DownloadStatus, &'static str, String)> = None;
+
+                if maybe_plan.is_none()
+                    && rec.format_selector.is_none()
+                    && !preset.is_audio_only()
+                    && !matches!(preset, FormatPreset::MkvBest)
+                {
+                    if let (Ok(yt_exe), Ok(deno_exe)) = (
+                        ensure_tool_ready(&app_handle, &db_arc, "yt-dlp").await,
+                        ensure_tool_ready(&app_handle, &db_arc, "deno").await,
+                    ) {
+                        let raw_headers = db_arc
+                            .lock()
+                            .map(|g| decrypt_headers_map(&g, rec.id))
+                            .unwrap_or_default();
+                        let netscape = netscape_cookies_from_ipc(&cookies, &raw_headers, &rec.url);
+                        let clean_headers: BTreeMap<String, String> = raw_headers
+                            .into_iter()
+                            .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
+                            .collect();
+                        let temp_dir = std::env::temp_dir();
+                        let cookie_guard = if !netscape.is_empty() {
+                            TempCookiesFile::create_in(&temp_dir, &netscape).ok()
+                        } else {
+                            None
+                        };
+
+                        let probe_res = tokio::select! {
+                            biased;
+                            _ = async {
+                                while !*cancel_rx.borrow_and_update() {
+                                    if cancel_rx.changed().await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                            } => {
+                                drm_err = Some((DownloadStatus::Paused, "PAUSED", String::new()));
+                                None
+                            }
+                            res = probe_yt_dlp_formats(
+                                &rec.url,
+                                &deno_exe,
+                                &yt_exe,
+                                cookie_guard.as_ref().map(|c| c.path()),
+                                &clean_headers,
+                                None,
+                            ) => Some(res),
+                        };
+
+                        if let Some(Ok(info)) = probe_res {
+                            if info.is_drm {
+                                drm_err = Some((
+                                    DownloadStatus::Failed,
+                                    "DRM_PROTECTED",
+                                    "DRM-protected stream cannot be downloaded".to_string(),
+                                ));
+                            } else if let Some(fmt) =
+                                pick_fast_format_for_preset(&info.formats, preset)
+                            {
+                                if let Some(v_url) = fmt.video_stream_url {
+                                    let plan = FastVideoPlan {
+                                        video_url: v_url,
+                                        audio_url: fmt.audio_stream_url,
+                                        headers: fmt.stream_headers,
+                                    };
+                                    if let Ok(mut map) = fast_video_plans_arc.lock() {
+                                        map.insert(download_id, plan.clone());
+                                    }
+                                    maybe_plan = Some(plan);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(err) = drm_err {
+                    Err(err)
+                } else if let Some(plan) = maybe_plan {
+                    match execute_fast_video_worker(&app_handle, &db_arc, &rec, plan, &cancel_rx)
+                        .await
+                    {
+                        Ok(()) => {
+                            if let Ok(mut map) = fast_video_plans_arc.lock() {
+                                map.remove(&download_id);
+                            }
+                            Ok(())
+                        }
+                        Err((DownloadStatus::Paused, c, m)) => Err((DownloadStatus::Paused, c, m)),
+                        Err(_) => {
+                            if let Ok(mut map) = fast_video_plans_arc.lock() {
+                                map.remove(&download_id);
+                            }
+                            if let Ok(guard) = db_arc.lock() {
+                                let _ = guard.clear_segments(download_id);
+                            }
+                            if *cancel_rx.borrow() {
+                                Err((DownloadStatus::Paused, "PAUSED", String::new()))
+                            } else {
+                                execute_yt_dlp_worker(
+                                    &app_handle,
+                                    &db_arc,
+                                    &rec,
+                                    &cookies,
+                                    None,
+                                    &mut cancel_rx,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                } else {
+                    execute_yt_dlp_worker(
+                        &app_handle,
+                        &db_arc,
+                        &rec,
+                        &cookies,
+                        None,
+                        &mut cancel_rx,
+                    )
                     .await
+                }
             }
             EngineRoute::M3u8Dl => {
                 execute_m3u8_worker(&app_handle, &db_arc, &rec, &mut cancel_rx).await
@@ -1471,6 +2411,9 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
         if let Ok(guard) = db_arc.lock() {
             match outcome {
                 Ok(()) => {
+                    if let Ok(mut map) = fast_video_plans_arc.lock() {
+                        map.remove(&download_id);
+                    }
                     let _ = guard.update_download_status(
                         download_id,
                         DownloadStatus::Completed,
@@ -1482,9 +2425,10 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                             &app_handle,
                             &guard,
                             download_id,
-                            None,
-                            Some(0),
-                            Vec::new(),
+                            ProgressSnapshot {
+                                eta: Some(0),
+                                ..Default::default()
+                            },
                         );
                         notify_completion(&app_handle, &guard, &updated);
                     }
@@ -1496,7 +2440,12 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                         None,
                         None,
                     );
-                    emit_status_snapshot(&app_handle, &guard, download_id, None, None, Vec::new());
+                    emit_status_snapshot(
+                        &app_handle,
+                        &guard,
+                        download_id,
+                        ProgressSnapshot::default(),
+                    );
                 }
                 Err((status, code, msg)) => {
                     let clean_msg = redact_log_line(&msg);
@@ -1506,7 +2455,12 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                         Some(code),
                         Some(&clean_msg),
                     );
-                    emit_status_snapshot(&app_handle, &guard, download_id, None, None, Vec::new());
+                    emit_status_snapshot(
+                        &app_handle,
+                        &guard,
+                        download_id,
+                        ProgressSnapshot::default(),
+                    );
                 }
             }
         }
@@ -1680,6 +2634,8 @@ pub fn run() {
         recent_ipc_events: Mutex::new(VecDeque::with_capacity(MAX_RECENT_IPC_EVENTS)),
         hide_generation: AtomicU64::new(0),
         active_jobs: Arc::new(Mutex::new(HashMap::new())),
+        fast_video_plans: Arc::new(Mutex::new(HashMap::new())),
+        pending_dialog: Mutex::new(None),
         tools_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         tools_bootstrap: Arc::new(Mutex::new(ToolsBootstrapState::default())),
     };
@@ -1695,11 +2651,21 @@ pub fn run() {
             trigger_tools_sync,
             get_settings,
             set_setting,
+            get_default_download_dir,
+            open_default_download_folder,
+            pick_download_folder,
+            get_drive_spaces,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            take_pending_dialog,
+            probe_download_url,
+            confirm_and_start_download,
             list_downloads,
             add_download_url,
             delete_download_entry,
             start_or_resume_download,
             pause_download,
+            stop_all_downloads,
             open_download_file,
             open_download_folder,
             get_diagnostic_report
@@ -1715,7 +2681,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let _ = sync_managed_tools_locked(&bootstrap_handle, false).await;
                 loop {
-                    tokio::time::sleep(Duration::from_secs(86_400)).await;
+                    tokio::time::sleep(Duration::from_secs(AUTO_UPDATE_INTERVAL_SECS)).await;
                     let state = bootstrap_handle.state::<AppState>();
                     if state.quitting.load(Ordering::SeqCst) {
                         break;
@@ -1814,7 +2780,6 @@ pub fn run() {
                         one_click,
                     } => {
                         let state = app_handle.state::<AppState>();
-                        let base_dir = default_download_dir();
                         let (record_res, should_autostart) = {
                             let Ok(mut db_guard) = state.db.lock() else {
                                 return IpcResponse::Error {
@@ -1824,7 +2789,7 @@ pub fn run() {
                             let auto = one_click.unwrap_or_else(|| is_one_click_enabled(&db_guard));
                             let res = enqueue_download_record(
                                 &mut db_guard,
-                                &base_dir,
+                                None,
                                 EnqueueParams {
                                     url,
                                     page_url,
@@ -1832,6 +2797,7 @@ pub fn run() {
                                     filename,
                                     source_kind,
                                     format_preset,
+                                    format_selector: None,
                                     headers,
                                     cookies: cookies.clone(),
                                     subtitles,
@@ -1847,9 +2813,22 @@ pub fn run() {
                                 if should_autostart {
                                     spawn_download_job(&app_handle, dl_id, cookies);
                                 } else {
+                                    let dialog_payload = OpenDownloadDialogPayload {
+                                        download_id: Some(dl_id),
+                                        url: inserted.download.url.clone(),
+                                        page_url: inserted.download.page_url.clone(),
+                                        title: inserted.download.title.clone(),
+                                        filename: Some(inserted.download.filename.clone()),
+                                        source_kind: Some(inserted.download.source_kind),
+                                    };
+                                    if let Ok(mut pending) = state.pending_dialog.lock() {
+                                        *pending = Some(dialog_payload.clone());
+                                    }
                                     let h = app_handle.clone();
                                     let _ = app_handle.run_on_main_thread(move || {
                                         show_or_create_main_window(&h);
+                                        let _ =
+                                            h.emit("hmdm://open-download-dialog", &dialog_payload);
                                     });
                                 }
                                 IpcResponse::DownloadAccepted {
@@ -2004,7 +2983,7 @@ mod tests {
 
         let inserted = enqueue_download_record(
             &mut db,
-            base_dir,
+            Some(base_dir),
             EnqueueParams {
                 url: "https://cdn.example.com/vod/master.m3u8?token=secret_tok".to_string(),
                 page_url: Some("https://cinema.example.com/watch".to_string()),
@@ -2012,6 +2991,7 @@ mod tests {
                 filename: None,
                 source_kind: None,
                 format_preset: Some("mp4_1080p".to_string()),
+                format_selector: None,
                 headers,
                 cookies: vec![IpcCookie {
                     domain: ".cinema.example.com".to_string(),
@@ -2058,5 +3038,45 @@ mod tests {
         assert!(!report.contains("leaked_value"));
         assert!(!report.contains("secret_tok"));
         assert!(report.contains("HMDM"));
+    }
+
+    #[test]
+    fn resolve_effective_dir_and_http_settings_respect_config() {
+        let db = Database::open_in_memory().expect("in-memory DB");
+        assert_eq!(
+            resolve_effective_download_dir(&db, Some("video")),
+            default_download_dir()
+        );
+        assert_eq!(read_http_settings(&db), (16, None));
+
+        db.set_setting_json("download_dir", &serde_json::json!(r"D:\Downloads\HMDM"))
+            .unwrap();
+        assert_eq!(
+            resolve_effective_download_dir(&db, Some("video")),
+            PathBuf::from(r"D:\Downloads\HMDM")
+        );
+
+        db.set_setting_json("use_category_subfolders", &serde_json::json!(true))
+            .unwrap();
+        assert_eq!(
+            resolve_effective_download_dir(&db, Some("video")),
+            PathBuf::from(r"D:\Downloads\HMDM").join("Video")
+        );
+        assert_eq!(
+            resolve_effective_download_dir(&db, None),
+            PathBuf::from(r"D:\Downloads\HMDM")
+        );
+
+        db.set_setting_json("max_connections", &serde_json::json!(99))
+            .unwrap();
+        db.set_setting_json("speed_limit_bps", &serde_json::json!(5_242_880))
+            .unwrap();
+        assert_eq!(read_http_settings(&db), (32, Some(5_242_880)));
+
+        db.set_setting_json("max_connections", &serde_json::json!(0))
+            .unwrap();
+        db.set_setting_json("speed_limit_bps", &serde_json::json!(0))
+            .unwrap();
+        assert_eq!(read_http_settings(&db), (1, None));
     }
 }

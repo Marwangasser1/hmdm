@@ -120,6 +120,23 @@ ALTER TABLE downloads ADD COLUMN format_preset TEXT NOT NULL DEFAULT 'mp4_720p';
 INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES ('default_format_preset', '"mp4_720p"', 0);
 "#;
 
+const SCHEMA_V3_SQL: &str = r#"
+ALTER TABLE downloads ADD COLUMN format_selector TEXT;
+INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES
+    ('max_connections', '16', 0),
+    ('max_concurrent_downloads', '3', 0),
+    ('speed_limit_bps', '0', 0),
+    ('use_category_subfolders', 'false', 0),
+    ('auto_update_tools', 'true', 0);
+"#;
+
+const DOWNLOAD_SELECT_COLUMNS: &str =
+    "id, url, final_url, page_url, source_kind, title, filename, save_path,
+    category_id, queue_id, priority, status, total_bytes,
+    expected_size_estimated, downloaded_bytes, etag, last_modified,
+    supports_range, format_preset, attempts, error_code, error_message, created_at, completed_at,
+    format_selector";
+
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error("SQLite error: {0}")]
@@ -299,6 +316,9 @@ pub struct NewDownload {
     pub last_modified: Option<String>,
     pub supports_range: bool,
     pub format_preset: Option<String>,
+    /// Exact yt-dlp `-f` selector chosen in the probe dialog (e.g. `137+140`).
+    #[serde(default)]
+    pub format_selector: Option<String>,
     pub headers_json: Option<String>,
 }
 
@@ -328,6 +348,8 @@ pub struct DownloadRecord {
     pub error_message: Option<String>,
     pub created_at: i64,
     pub completed_at: Option<i64>,
+    #[serde(default)]
+    pub format_selector: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,7 +414,11 @@ pub struct ToolVersionRecord {
 }
 
 pub fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(SCHEMA_V1_SQL), M::up(SCHEMA_V2_SQL)])
+    Migrations::new(vec![
+        M::up(SCHEMA_V1_SQL),
+        M::up(SCHEMA_V2_SQL),
+        M::up(SCHEMA_V3_SQL),
+    ])
 }
 
 fn now_unix_secs() -> i64 {
@@ -430,7 +456,14 @@ fn map_download_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord>
         error_message: row.get(21)?,
         created_at: row.get(22)?,
         completed_at: row.get(23)?,
+        format_selector: row.get(24)?,
     })
+}
+
+fn normalize_format_selector(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(ToString::to_string)
 }
 
 fn map_segment_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SegmentRecord> {
@@ -516,6 +549,7 @@ impl Database {
             .as_deref()
             .map(|p| crate::formats::FormatPreset::from_id(p).as_str())
             .unwrap_or("mp4_720p");
+        let format_selector = normalize_format_selector(item.format_selector.as_deref());
         let now = now_unix_secs();
 
         self.conn.execute(
@@ -523,12 +557,14 @@ impl Database {
                 url, final_url, page_url, source_kind, title, filename, save_path,
                 category_id, queue_id, priority, status, total_bytes,
                 expected_size_estimated, downloaded_bytes, etag, last_modified,
-                supports_range, format_preset, headers_dpapi_blob, attempts, created_at
+                supports_range, format_preset, headers_dpapi_blob, attempts, created_at,
+                format_selector
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, 0, ?14, ?15,
-                ?16, ?17, ?18, 0, ?19
+                ?16, ?17, ?18, 0, ?19,
+                ?20
             )",
             params![
                 item.url,
@@ -550,32 +586,49 @@ impl Database {
                 format_preset,
                 encrypted_headers,
                 now,
+                format_selector,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
-    pub fn get_download(&self, id: i64) -> Result<Option<DownloadRecord>, DbError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, url, final_url, page_url, source_kind, title, filename, save_path,
-                    category_id, queue_id, priority, status, total_bytes,
-                    expected_size_estimated, downloaded_bytes, etag, last_modified,
-                    supports_range, format_preset, attempts, error_code, error_message, created_at, completed_at
-             FROM downloads
+    /// Rewrites user-editable fields chosen in the pre-start dialog (filename, folder,
+    /// category, preset and exact yt-dlp selector) before the engine starts the job.
+    pub fn update_download_before_start(
+        &self,
+        id: i64,
+        filename: &str,
+        save_path: &str,
+        category_id: Option<&str>,
+        format_preset: &str,
+        format_selector: Option<&str>,
+    ) -> Result<(), DbError> {
+        let preset = crate::formats::FormatPreset::from_id(format_preset).as_str();
+        let selector = normalize_format_selector(format_selector);
+        self.conn.execute(
+            "UPDATE downloads
+             SET filename = ?2,
+                 save_path = ?3,
+                 category_id = ?4,
+                 format_preset = ?5,
+                 format_selector = ?6
              WHERE id = ?1",
+            params![id, filename, save_path, category_id, preset, selector],
         )?;
+        Ok(())
+    }
+
+    pub fn get_download(&self, id: i64) -> Result<Option<DownloadRecord>, DbError> {
+        let sql = format!("SELECT {DOWNLOAD_SELECT_COLUMNS} FROM downloads WHERE id = ?1");
+        let mut stmt = self.conn.prepare(&sql)?;
         Ok(stmt.query_row(params![id], map_download_row).optional()?)
     }
 
     pub fn list_downloads(&self) -> Result<Vec<DownloadWithSegments>, DbError> {
-        let mut dl_stmt = self.conn.prepare(
-            "SELECT id, url, final_url, page_url, source_kind, title, filename, save_path,
-                    category_id, queue_id, priority, status, total_bytes,
-                    expected_size_estimated, downloaded_bytes, etag, last_modified,
-                    supports_range, format_preset, attempts, error_code, error_message, created_at, completed_at
-             FROM downloads
-             ORDER BY created_at DESC, id DESC",
-        )?;
+        let sql = format!(
+            "SELECT {DOWNLOAD_SELECT_COLUMNS} FROM downloads ORDER BY created_at DESC, id DESC"
+        );
+        let mut dl_stmt = self.conn.prepare(&sql)?;
         let downloads: Vec<DownloadRecord> = dl_stmt
             .query_map([], map_download_row)?
             .collect::<Result<Vec<_>, _>>()?;

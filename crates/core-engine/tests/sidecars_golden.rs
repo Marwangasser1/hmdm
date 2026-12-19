@@ -4,13 +4,21 @@ use std::time::{Duration, Instant};
 
 use core_engine::formats::FormatPreset;
 use core_engine::job_object::spawn_isolated_tokio;
+use core_engine::sidecars::fast_video::{
+    run_fast_video_download, FastVideoError, FastVideoRequest,
+};
 use core_engine::sidecars::m3u8dl::{build_m3u8dl_args, parse_m3u8dl_line, M3u8Event, M3u8JobSpec};
 use core_engine::sidecars::yt_dlp::{
     build_yt_dlp_args, decide_yt_dlp_update, parse_sha256sums_for_asset, parse_yt_dlp_line,
-    NetscapeCookie, TempCookiesFile, UpdateDecision, YtDlpEvent, YtDlpJobSpec, YtDlpUpdateChannel,
+    parse_yt_dlp_probe_json, NetscapeCookie, TempCookiesFile, UpdateDecision, YtDlpEvent,
+    YtDlpJobSpec, YtDlpUpdateChannel,
 };
 use core_engine::sidecars::SidecarError;
+use sha2::{Digest, Sha256};
 use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::{mpsc, watch};
 use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -130,6 +138,7 @@ fn yt_dlp_args_enforce_deno_double_dash_and_temp_cookies_cleanup() {
             url: "https://www.youtube.com/watch?v=abc123".to_string(),
             output_template: dir.path().join("%(title)s.%(ext)s"),
             format_preset: FormatPreset::Mp4720p,
+            format_selector: None,
             deno_path: PathBuf::from(r"C:\Tools\deno\deno.exe"),
             ffmpeg_path: PathBuf::from(r"C:\Tools\ffmpeg\bin\ffmpeg.exe"),
             cookies_path: Some(cookie_path.clone()),
@@ -138,6 +147,16 @@ fn yt_dlp_args_enforce_deno_double_dash_and_temp_cookies_cleanup() {
         };
 
         let args = build_yt_dlp_args(&spec).expect("build_yt_dlp_args");
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--concurrent-fragments" && w[1] == "16"),
+            "must set --concurrent-fragments 16: {args:?}"
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == "--http-chunk-size" && w[1] == "10M"),
+            "must set --http-chunk-size 10M: {args:?}"
+        );
         assert!(
             args.windows(2)
                 .any(|w| w[0] == "--js-runtimes" && w[1].starts_with("deno:")),
@@ -150,6 +169,16 @@ fn yt_dlp_args_enforce_deno_double_dash_and_temp_cookies_cleanup() {
         let len = args.len();
         assert_eq!(args[len - 2], "--");
         assert_eq!(args[len - 1], "https://www.youtube.com/watch?v=abc123");
+
+        let custom_spec = YtDlpJobSpec {
+            format_selector: Some("299+140/best".to_string()),
+            ..spec
+        };
+        let custom_args = build_yt_dlp_args(&custom_spec).expect("custom selector");
+        assert!(custom_args
+            .windows(2)
+            .any(|w| w[0] == "-f" && w[1] == "299+140/best"));
+        assert!(!custom_args.iter().any(|a| a == "-S"));
     }
 
     assert!(
@@ -162,6 +191,7 @@ fn yt_dlp_args_enforce_deno_double_dash_and_temp_cookies_cleanup() {
         url: "--exec=calc.exe".to_string(),
         output_template: dir.path().join("out.mp4"),
         format_preset: FormatPreset::Mp4720p,
+        format_selector: None,
         deno_path: PathBuf::from(r"C:\Tools\deno\deno.exe"),
         ffmpeg_path: PathBuf::from(r"C:\Tools\ffmpeg\bin\ffmpeg.exe"),
         cookies_path: None,
@@ -179,6 +209,7 @@ fn yt_dlp_args_enforce_deno_double_dash_and_temp_cookies_cleanup() {
         url: "https://example.com/watch?v=1".to_string(),
         output_template: dir.path().join("out.mp4"),
         format_preset: FormatPreset::Mp4720p,
+        format_selector: None,
         deno_path: PathBuf::from(r"C:\Tools\deno\deno.exe"),
         ffmpeg_path: PathBuf::from(r"C:\Tools\ffmpeg\bin\ffmpeg.exe"),
         cookies_path: None,
@@ -268,6 +299,9 @@ fn m3u8dl_args_and_golden_output_parser() {
     let args = build_m3u8dl_args(&spec).expect("build_m3u8dl_args");
     assert!(args
         .windows(2)
+        .any(|w| w[0] == "--thread-count" && w[1] == "16"));
+    assert!(args
+        .windows(2)
         .any(|w| w[0] == "--save-name" && !w[1].contains('\u{202E}')));
     assert!(args.iter().any(|a| a == "--ffmpeg-binary-path"));
     assert!(args.iter().any(|a| a == "--select-audio"));
@@ -298,4 +332,195 @@ fn m3u8dl_args_and_golden_output_parser() {
         .iter()
         .any(|e| matches!(e, M3u8Event::DrmDetected(_))));
     assert!(events.iter().any(|e| matches!(e, M3u8Event::Done)));
+}
+
+#[test]
+fn yt_dlp_probe_json_curates_qualities_fast_eligibility_and_drm() {
+    let raw = include_str!("../../../tests/fixtures/sidecars/yt_dlp_probe.json");
+    let info = parse_yt_dlp_probe_json(raw).expect("probe json must parse");
+    assert!(!info.is_drm);
+    assert_eq!(info.title, "HMDM Speed & Quality Test — حلقة تجربة");
+    assert_eq!(info.duration_secs, Some(612.5));
+
+    let f1080 = info
+        .formats
+        .iter()
+        .find(|f| f.height == Some(1080) && f.container == "mp4")
+        .expect("expected 1080p mp4 option");
+    assert!(f1080.is_fast_direct_eligible);
+    assert_eq!(f1080.yt_dlp_selector, "299+140/299+bestaudio/best");
+    assert_eq!(f1080.filesize_bytes, Some(128_000_000 + 9_800_000));
+    assert!(f1080.video_stream_url.is_some());
+    assert!(f1080.audio_stream_url.is_some());
+
+    let f720 = info
+        .formats
+        .iter()
+        .find(|f| f.height == Some(720) && f.container == "mp4")
+        .expect("expected 720p mp4 option");
+    assert!(f720.is_fast_direct_eligible);
+
+    let m4a = info
+        .formats
+        .iter()
+        .find(|f| f.is_audio_only && f.container == "m4a")
+        .expect("expected M4A audio option");
+    assert!(m4a.is_fast_direct_eligible);
+    assert!(m4a.video_stream_url.is_some());
+
+    let drm_json = r#"{"title":"Protected","has_drm":true,"formats":[{"format_id":"1","ext":"mp4","has_drm":true}]}"#;
+    let drm_info = parse_yt_dlp_probe_json(drm_json).expect("drm json must parse");
+    assert!(drm_info.is_drm);
+    assert!(drm_info.formats.is_empty());
+}
+
+/// Minimal Range-capable HTTP/1.1 server serving `payload` for any path.
+async fn spawn_range_server(
+    payload: Vec<u8>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let payload_arc = std::sync::Arc::new(payload);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let srv_payload = std::sync::Arc::clone(&payload_arc);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let data = std::sync::Arc::clone(&srv_payload);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let total = data.len();
+                let range_line = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split_once(':'))
+                    .map(|(_, v)| v.trim().to_string());
+                let (s, e, is_partial) = if let Some(spec) =
+                    range_line.as_deref().and_then(|r| r.strip_prefix("bytes="))
+                {
+                    let (a, b) = spec.split_once('-').unwrap();
+                    let start: usize = a.parse().unwrap_or(0);
+                    let end: usize = if b.is_empty() {
+                        total - 1
+                    } else {
+                        b.parse::<usize>().unwrap_or(total - 1).min(total - 1)
+                    };
+                    (start, end, true)
+                } else {
+                    (0, total - 1, false)
+                };
+                let slice = &data[s..=e];
+                let hdr = if is_partial {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    )
+                };
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(slice).await;
+            });
+        }
+    });
+    (addr, srv)
+}
+
+#[tokio::test]
+async fn fast_video_single_stream_downloads_multi_segment_and_applies_motw() {
+    let dir = tempdir().expect("tempdir");
+    let payload: Vec<u8> = (0..(1024 * 1024 + 513))
+        .map(|i| ((i * 29 + 7) & 0xff) as u8)
+        .collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let (addr, srv) = spawn_range_server(payload).await;
+
+    let save_path = dir.path().join("fast_stream.mp4");
+    let (_tx, cancel_rx) = watch::channel(false);
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel();
+
+    let outcome = run_fast_video_download(
+        FastVideoRequest {
+            download_id: 77,
+            page_url: Some("https://example.com/watch".to_string()),
+            save_path: save_path.clone(),
+            video_url: format!("http://{addr}/videoplayback.mp4"),
+            audio_url: None,
+            headers: BTreeMap::new(),
+            ffmpeg_path: PathBuf::from(r"C:\nonexistent\ffmpeg.exe"),
+            max_connections: 4,
+            speed_limit_bps: None,
+            allow_insecure_loopback: true,
+        },
+        cancel_rx,
+        Some(prog_tx),
+    )
+    .await
+    .expect("fast_video single stream must succeed");
+
+    srv.abort();
+    let written = std::fs::read(&outcome.final_path).expect("read output");
+    assert_eq!(hex::encode(Sha256::digest(&written)), expected_sha);
+    assert!(prog_rx.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn fast_video_adaptive_pair_without_ffmpeg_fails_cleanly_and_removes_temps() {
+    let dir = tempdir().expect("tempdir");
+    let payload: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+    let (addr, srv) = spawn_range_server(payload).await;
+
+    let save_path = dir.path().join("adaptive.mp4");
+    let (_tx, cancel_rx) = watch::channel(false);
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel();
+
+    let err = run_fast_video_download(
+        FastVideoRequest {
+            download_id: 78,
+            page_url: None,
+            save_path: save_path.clone(),
+            video_url: format!("http://{addr}/video.mp4"),
+            audio_url: Some(format!("http://{addr}/audio.m4a")),
+            headers: BTreeMap::new(),
+            ffmpeg_path: PathBuf::from(r"C:\nonexistent\ffmpeg.exe"),
+            max_connections: 4,
+            speed_limit_bps: None,
+            allow_insecure_loopback: true,
+        },
+        cancel_rx,
+        Some(prog_tx),
+    )
+    .await
+    .expect_err("muxing without ffmpeg must fail");
+    srv.abort();
+
+    assert!(
+        matches!(err, FastVideoError::MuxFailed(_)),
+        "unexpected error: {err:?}"
+    );
+    // Combined progress covers both streams (video + audio totals).
+    let mut max_total = 0u64;
+    while let Ok(evt) = prog_rx.try_recv() {
+        max_total = max_total.max(evt.total_bytes.unwrap_or(0));
+    }
+    assert_eq!(max_total, 2 * 600 * 1024);
+    assert!(!save_path.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read_dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp stream files must be cleaned up: {leftovers:?}"
+    );
 }

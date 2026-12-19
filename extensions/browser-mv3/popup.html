@@ -512,6 +512,48 @@
       font-size: 11px;
       font-weight: 600;
     }
+
+    .toggle-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+      padding: 7px 10px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-surface-subtle);
+      cursor: pointer;
+    }
+
+    .toggle-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--hmdm-text);
+    }
+
+    .toggle-input {
+      accent-color: var(--hmdm-accent);
+      cursor: pointer;
+    }
+
+    .site-restore-btn {
+      width: 100%;
+      margin-bottom: 8px;
+      padding: 6px 10px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-accent-soft);
+      color: var(--hmdm-accent);
+      font-size: 11px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+    }
+
+    .site-restore-btn[hidden] {
+      display: none;
+    }
   </style>
 </head>
 <body>
@@ -587,6 +629,15 @@
       </div>
     </section>
 
+    <label class="toggle-card" for="interceptToggle">
+      <span id="interceptLabel" class="toggle-label">Capture browser downloads</span>
+      <input id="interceptToggle" class="toggle-input" type="checkbox" checked />
+    </label>
+
+    <button id="unhideSiteBtn" class="site-restore-btn" type="button" hidden>
+      Re-enable button on this site
+    </button>
+
     <div class="actions">
       <button id="testBtn" class="btn btn-primary" type="button">Connect to HMDM</button>
       <button id="pingBtn" class="btn btn-secondary" type="button">Quick Ping</button>
@@ -600,6 +651,7 @@
     </details>
   </main>
 
+  <script src="media_rules.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

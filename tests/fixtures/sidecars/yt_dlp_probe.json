@@ -1,0 +1,109 @@
+{
+  "id": "demoVideo123",
+  "title": "HMDM Speed & Quality Test — حلقة تجربة",
+  "duration": 612.5,
+  "thumbnail": "https://i.ytimg.com/vi/demoVideo123/maxresdefault.jpg",
+  "uploader": "Hany Mansi Channel",
+  "webpage_url": "https://www.youtube.com/watch?v=demoVideo123",
+  "formats": [
+    {
+      "format_id": "251",
+      "ext": "webm",
+      "protocol": "https",
+      "url": "https://rr3---sn-demo.googlevideo.com/videoplayback?itag=251",
+      "vcodec": "none",
+      "acodec": "opus",
+      "abr": 132.0,
+      "filesize": 10240000,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 Demo",
+        "Accept": "*/*"
+      }
+    },
+    {
+      "format_id": "140",
+      "ext": "m4a",
+      "protocol": "https",
+      "url": "https://rr3---sn-demo.googlevideo.com/videoplayback?itag=140",
+      "vcodec": "none",
+      "acodec": "mp4a.40.2",
+      "abr": 128.0,
+      "filesize": 9800000,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 Demo"
+      }
+    },
+    {
+      "format_id": "18",
+      "ext": "mp4",
+      "protocol": "https",
+      "url": "https://rr3---sn-demo.googlevideo.com/videoplayback?itag=18",
+      "width": 640,
+      "height": 360,
+      "fps": 30.0,
+      "vcodec": "avc1.42001E",
+      "acodec": "mp4a.40.2",
+      "filesize": 28000000,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 Demo"
+      }
+    },
+    {
+      "format_id": "136",
+      "ext": "mp4",
+      "protocol": "https",
+      "url": "https://rr3---sn-demo.googlevideo.com/videoplayback?itag=136",
+      "width": 1280,
+      "height": 720,
+      "fps": 30.0,
+      "vcodec": "avc1.4d401f",
+      "acodec": "none",
+      "filesize": 52000000,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 Demo"
+      }
+    },
+    {
+      "format_id": "299",
+      "ext": "mp4",
+      "protocol": "https",
+      "url": "https://rr3---sn-demo.googlevideo.com/videoplayback?itag=299",
+      "width": 1920,
+      "height": 1080,
+      "fps": 60.0,
+      "vcodec": "avc1.64002a",
+      "acodec": "none",
+      "filesize": 128000000,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 Demo"
+      }
+    },
+    {
+      "format_id": "248",
+      "ext": "webm",
+      "protocol": "https",
+      "url": "https://rr3---sn-demo.googlevideo.com/videoplayback?itag=248",
+      "width": 1920,
+      "height": 1080,
+      "fps": 30.0,
+      "vcodec": "vp9",
+      "acodec": "none",
+      "filesize_approx": 96000000,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 Demo"
+      }
+    },
+    {
+      "format_id": "hls-720",
+      "ext": "mp4",
+      "protocol": "m3u8_native",
+      "url": "https://manifest.example.com/720.m3u8",
+      "width": 1280,
+      "height": 720,
+      "fps": 30.0,
+      "vcodec": "avc1.4d401f",
+      "acodec": "mp4a.40.2",
+      "filesize_approx": 49000000
+    }
+  ]
+}

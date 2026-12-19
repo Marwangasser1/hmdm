@@ -40,6 +40,8 @@ pub fn build_m3u8dl_args(spec: &M3u8JobSpec) -> Result<Vec<String>, SidecarError
         clean_name,
         "--ffmpeg-binary-path".to_string(),
         spec.ffmpeg_path.display().to_string(),
+        "--thread-count".to_string(),
+        "16".to_string(),
         "--auto-select".to_string(),
         "true".to_string(),
         "--no-ansi-color".to_string(),

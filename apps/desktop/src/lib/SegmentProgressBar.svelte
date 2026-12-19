@@ -1,48 +1,102 @@
 <script lang="ts">
-  export type SegmentVisualState = 'done' | 'active' | 'pending';
+  export type SegmentVisualState = 'done' | 'active' | 'pending' | 'failed';
 
-  interface Props {
-    segments?: SegmentVisualState[];
-    percent?: number;
+  export interface SegmentProgressSlice {
+    segment_index: number;
+    start_byte?: number;
+    end_byte?: number | null;
+    downloaded_bytes?: number;
+    state: 'pending' | 'active' | 'completed' | 'failed';
   }
 
-  let { segments, percent = 0 }: Props = $props();
+  interface Props {
+    segments?: SegmentProgressSlice[];
+    percent?: number;
+    status?: 'queued' | 'downloading' | 'paused' | 'completed' | 'failed' | 'needs_refresh';
+    phase?: string | null;
+  }
 
-  let blocks = $derived.by(() => {
-    if (segments && segments.length > 0) {
-      return segments;
-    }
-    const total = 10;
-    const clamped = Math.max(0, Math.min(100, percent));
-    const filled = Math.round((clamped / 100) * total);
-    const out: SegmentVisualState[] = [];
-    for (let i = 0; i < total; i++) {
-      if (i < filled) {
-        out.push(clamped >= 100 ? 'done' : i === filled - 1 && clamped > 0 ? 'active' : 'done');
-      } else {
-        out.push('pending');
-      }
-    }
-    return out;
+  let { segments, percent = 0, status = 'queued', phase = null }: Props = $props();
+
+  let clampedPercent = $derived(
+    status === 'completed' ? 100 : Math.max(0, Math.min(100, Number.isFinite(percent) ? percent : 0))
+  );
+
+  let multiSegments = $derived.by(() => {
+    if (!segments || segments.length <= 1) return null;
+    const valid = segments.filter((s) => s.end_byte !== null && s.end_byte !== undefined);
+    if (valid.length <= 1) return null;
+
+    return segments.map((s) => {
+      const start = Math.max(0, s.start_byte ?? 0);
+      const end = s.end_byte ?? start;
+      const span = Math.max(1, end - start + 1);
+      const dl = Math.max(0, s.downloaded_bytes ?? 0);
+      const segPct =
+        status === 'completed' || s.state === 'completed'
+          ? 100
+          : Math.max(0, Math.min(100, (dl / span) * 100));
+      const fillColor =
+        status === 'completed' || s.state === 'completed'
+          ? 'var(--hmdm-seg-done)'
+          : s.state === 'failed' || status === 'failed' || status === 'needs_refresh'
+            ? 'var(--hmdm-danger)'
+            : status === 'paused' || phase === 'muxing'
+              ? 'var(--hmdm-warning)'
+              : 'var(--hmdm-seg-active)';
+      return {
+        index: s.segment_index,
+        span,
+        segPct,
+        fillColor,
+      };
+    });
+  });
+
+  let singleFillColor = $derived.by(() => {
+    if (status === 'completed' || clampedPercent >= 100) return 'var(--hmdm-seg-done)';
+    if (status === 'failed' || status === 'needs_refresh') return 'var(--hmdm-danger)';
+    if (status === 'paused' || phase === 'muxing') return 'var(--hmdm-warning)';
+    return 'var(--hmdm-seg-active)';
   });
 </script>
 
-<div
-  class="grid w-full gap-[2px] rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-[2px]"
-  style={`grid-template-columns: repeat(${blocks.length}, minmax(0, 1fr));`}
-  role="progressbar"
-  aria-valuemin={0}
-  aria-valuemax={100}
-  aria-valuenow={Math.round(percent)}
->
-  {#each blocks as state}
-    <span
-      class="h-[7px] rounded-[1px]"
-      style:background-color={state === 'done'
-        ? 'var(--hmdm-seg-done)'
-        : state === 'active'
-          ? 'var(--hmdm-seg-active)'
-          : 'var(--hmdm-seg-track)'}
-    ></span>
-  {/each}
-</div>
+{#if multiSegments}
+  <div
+    class="flex w-full gap-[2px] rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-[2px]"
+    role="progressbar"
+    aria-valuemin={0}
+    aria-valuemax={100}
+    aria-valuenow={Math.round(clampedPercent)}
+  >
+    {#each multiSegments as seg (seg.index)}
+      <div
+        class="h-[8px] min-w-[4px] overflow-hidden rounded-[1px] bg-[var(--hmdm-seg-track)]"
+        style:flex-grow={seg.span}
+        style:flex-basis="0px"
+      >
+        <div
+          class="h-full transition-[width] duration-150"
+          style:width={`${seg.segPct.toFixed(1)}%`}
+          style:background-color={seg.fillColor}
+        ></div>
+      </div>
+    {/each}
+  </div>
+{:else}
+  <div
+    class="h-[12px] w-full overflow-hidden rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-[2px]"
+    role="progressbar"
+    aria-valuemin={0}
+    aria-valuemax={100}
+    aria-valuenow={Math.round(clampedPercent)}
+  >
+    <div class="h-full w-full overflow-hidden rounded-[2px] bg-[var(--hmdm-seg-track)]">
+      <div
+        class="h-full transition-[width] duration-150"
+        style:width={`${clampedPercent.toFixed(1)}%`}
+        style:background-color={singleFillColor}
+      ></div>
+    </div>
+  </div>
+{/if}

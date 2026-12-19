@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use core_engine::db::{Database, DownloadSourceKind, DownloadStatus, NewDownload};
 use core_engine::http_engine::{
-    apply_resume_rewind, parse_content_range_total, run_http_download, validators_match,
-    HttpDownloadRequest, HttpEngineConfig, HttpEngineError, HttpProgressEvent, RESUME_REWIND_BYTES,
+    apply_resume_rewind, parse_content_range_total, probe_direct_url, run_http_download,
+    validators_match, HttpDownloadRequest, HttpEngineConfig, HttpEngineError, HttpProgressEvent,
+    RESUME_REWIND_BYTES,
 };
 use core_engine::ipc::{read_frame, write_frame, IpcCookie, IpcRequest, IpcResponse, IpcSubtitle};
 use core_engine::motw::read_mark_of_the_web;
@@ -53,6 +54,8 @@ struct MockBehavior {
     chunk_size: usize,
     transient_statuses: TransientQueue,
     forced_terminal: TerminalOverride,
+    extra_headers: Arc<Mutex<Vec<(String, String)>>>,
+    slow_first_range: Arc<Mutex<bool>>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
 }
 
@@ -69,6 +72,8 @@ impl MockBehavior {
             chunk_size: 32 * 1024,
             transient_statuses: Arc::new(Mutex::new(Vec::new())),
             forced_terminal: Arc::new(Mutex::new(None)),
+            extra_headers: Arc::new(Mutex::new(Vec::new())),
+            slow_first_range: Arc::new(Mutex::new(false)),
             requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -207,15 +212,25 @@ async fn spawn_mock_http_server(behavior: MockBehavior) -> SocketAddr {
                         if let Some(lm) = last_mod {
                             header_block.push_str(&format!("Last-Modified: {lm}\r\n"));
                         }
+                        for (hk, hv) in b.extra_headers.lock().expect("extra_hdrs").iter() {
+                            header_block.push_str(&format!("{hk}: {hv}\r\n"));
+                        }
                         header_block.push_str("Connection: close\r\n\r\n");
 
                         if socket.write_all(header_block.as_bytes()).await.is_err() {
                             break;
                         }
 
+                        let per_chunk_delay = if *b.slow_first_range.lock().expect("slow_first")
+                            && range_hdr.as_deref() == Some("bytes=0-")
+                        {
+                            Duration::from_millis(40)
+                        } else {
+                            b.chunk_delay
+                        };
                         for chunk in slice.chunks(b.chunk_size.max(1)) {
-                            if !b.chunk_delay.is_zero() {
-                                tokio::time::sleep(b.chunk_delay).await;
+                            if !per_chunk_delay.is_zero() {
+                                tokio::time::sleep(per_chunk_delay).await;
                             }
                             if socket.write_all(chunk).await.is_err() {
                                 break;
@@ -256,6 +271,7 @@ fn insert_test_download(db: &Database, url: &str, save_path: &Path) -> i64 {
         last_modified: None,
         supports_range: false,
         format_preset: Some("mp4_720p".to_string()),
+        format_selector: None,
         headers_json: Some(r#"{"Cookie":"sid=top_secret"}"#.to_string()),
     })
     .expect("insert_download")
@@ -513,7 +529,7 @@ async fn pause_and_resume_rewinds_64kb_and_completes_intact() {
 #[tokio::test]
 async fn etag_change_on_resume_restarts_cleanly_from_zero() {
     let dir = tempdir().expect("tempdir");
-    let payload_a = deterministic_bytes(768 * 1024, 11);
+    let payload_a = deterministic_bytes(1536 * 1024, 11);
     let payload_b = deterministic_bytes(640 * 1024, 77);
     let expected_sha_b = sha256_hex(&payload_b);
 
@@ -796,4 +812,185 @@ fn smart_router_and_enqueue_ipc_round_trip() {
     let mut rcursor = Cursor::new(rbuf);
     let rdecoded: Option<IpcResponse> = read_frame(&mut rcursor).expect("read_frame");
     assert_eq!(rdecoded, Some(resp));
+}
+
+#[tokio::test]
+async fn dynamic_splitting_rescues_slow_segment_and_preserves_sha256() {
+    let dir = tempdir().expect("tempdir");
+    let payload = deterministic_bytes(2 * 1024 * 1024, 55);
+    let expected_sha = sha256_hex(&payload);
+    let mut behavior = MockBehavior::new(payload.clone(), "\"dyn-split-v1\"");
+    behavior.chunk_size = 32 * 1024;
+    *behavior.slow_first_range.lock().unwrap() = true;
+    let addr = spawn_mock_http_server(behavior.clone()).await;
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let save_path = dir.path().join("split_test.mp4");
+    let url = format!("http://{addr}/split_test.mp4");
+    let dl_id = {
+        let db = Database::open(&db_path).expect("open db");
+        insert_test_download(&db, &url, &save_path)
+    };
+    let db = Arc::new(std::sync::Mutex::new(
+        Database::open(&db_path).expect("open db"),
+    ));
+
+    let (_tx, cancel_rx) = watch::channel(false);
+    let cfg = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 2,
+        ..Default::default()
+    };
+
+    let outcome = run_http_download(
+        db.clone(),
+        HttpDownloadRequest {
+            download_id: dl_id,
+            url,
+            referrer_url: None,
+            save_path,
+            headers: BTreeMap::new(),
+        },
+        cfg,
+        cancel_rx,
+        None,
+    )
+    .await
+    .expect("dynamic split download must complete intact");
+
+    let written = std::fs::read(&outcome.final_path).expect("read final");
+    assert_eq!(written.len(), payload.len());
+    assert_eq!(sha256_hex(&written), expected_sha);
+
+    let reqs = behavior.requests.lock().unwrap().clone();
+    assert!(
+        reqs.len() > 2,
+        "expected dynamic in-half splitting to open > 2 GET requests, saw: {reqs:?}"
+    );
+}
+
+#[tokio::test]
+async fn chunked_range_requests_and_probe_direct_url_work() {
+    let dir = tempdir().expect("tempdir");
+    let payload = deterministic_bytes(640 * 1024, 33);
+    let expected_sha = sha256_hex(&payload);
+    let behavior = MockBehavior::new(payload.clone(), "\"chunk-etag\"");
+    *behavior.extra_headers.lock().unwrap() = vec![
+        (
+            "Content-Disposition".to_string(),
+            "attachment; filename*=UTF-8''%D9%81%D9%8A%D9%84%D9%85%20%D8%AA%D8%AC%D8%B1%D9%8A%D8%A8%D9%8A.mp4"
+                .to_string(),
+        ),
+        ("Content-Type".to_string(), "video/mp4".to_string()),
+    ];
+    let addr = spawn_mock_http_server(behavior.clone()).await;
+
+    let url = format!("http://{addr}/watch?id=99");
+    let probed = probe_direct_url(&url, &BTreeMap::new(), true)
+        .await
+        .expect("probe_direct_url must succeed");
+    assert_eq!(probed.filename, "فيلم تجريبي.mp4");
+    assert_eq!(probed.total_bytes, Some(payload.len() as u64));
+    assert!(probed.supports_range);
+    assert_eq!(probed.content_type.as_deref(), Some("video/mp4"));
+
+    behavior.requests.lock().unwrap().clear();
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let save_path = dir.path().join("chunked.mp4");
+    let dl_id = {
+        let db = Database::open(&db_path).expect("open db");
+        insert_test_download(&db, &url, &save_path)
+    };
+    let db = Arc::new(std::sync::Mutex::new(
+        Database::open(&db_path).expect("open db"),
+    ));
+
+    let (_tx, cancel_rx) = watch::channel(false);
+    let cfg = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 1,
+        max_request_chunk_bytes: Some(256 * 1024),
+        speed_limit_bps: Some(1_500_000),
+        ..Default::default()
+    };
+
+    let outcome = run_http_download(
+        db,
+        HttpDownloadRequest {
+            download_id: dl_id,
+            url,
+            referrer_url: None,
+            save_path,
+            headers: BTreeMap::new(),
+        },
+        cfg,
+        cancel_rx,
+        None,
+    )
+    .await
+    .expect("chunked range download must succeed");
+
+    let written = std::fs::read(&outcome.final_path).expect("read final");
+    assert_eq!(sha256_hex(&written), expected_sha);
+
+    let reqs = behavior.requests.lock().unwrap().clone();
+    assert!(
+        reqs.len() >= 3,
+        "expected >= 3 chunked GET requests for 640KB / 256KB chunks, saw: {reqs:?}"
+    );
+}
+
+#[tokio::test]
+async fn speed_limit_bps_throttles_all_connections_together() {
+    let dir = tempdir().expect("tempdir");
+    let payload = deterministic_bytes(768 * 1024, 91);
+    let expected_sha = sha256_hex(&payload);
+    let behavior = MockBehavior::new(payload.clone(), "\"throttle-v1\"");
+    let addr = spawn_mock_http_server(behavior).await;
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let save_path = dir.path().join("throttled.bin");
+    let url = format!("http://{addr}/throttled.bin");
+    let dl_id = {
+        let db = Database::open(&db_path).expect("open db");
+        insert_test_download(&db, &url, &save_path)
+    };
+    let db = Arc::new(std::sync::Mutex::new(
+        Database::open(&db_path).expect("open db"),
+    ));
+
+    let (_tx, cancel_rx) = watch::channel(false);
+    let cfg = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 3,
+        // 768 KB at 384 KB/s (shared by 3 connections) must take well over 1 second.
+        speed_limit_bps: Some(384 * 1024),
+        ..Default::default()
+    };
+
+    let started = std::time::Instant::now();
+    let outcome = run_http_download(
+        db,
+        HttpDownloadRequest {
+            download_id: dl_id,
+            url,
+            referrer_url: None,
+            save_path,
+            headers: BTreeMap::new(),
+        },
+        cfg,
+        cancel_rx,
+        None,
+    )
+    .await
+    .expect("throttled download must complete");
+    let elapsed = started.elapsed();
+
+    let written = std::fs::read(&outcome.final_path).expect("read final");
+    assert_eq!(sha256_hex(&written), expected_sha);
+    assert!(
+        elapsed >= Duration::from_millis(1_300),
+        "shared rate limiter must throttle total throughput, finished in {elapsed:?}"
+    );
 }

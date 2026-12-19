@@ -1,3 +1,4 @@
+pub mod fast_video;
 pub mod m3u8dl;
 pub mod yt_dlp;
 
@@ -27,6 +28,10 @@ pub enum SidecarError {
     Tools(#[from] ToolError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("JSON parse error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Video probe failed: {0}")]
+    ProbeFailed(String),
     #[error("Invalid HTTP header rejected: {0}")]
     InvalidHeader(String),
     #[error("Missing required sidecar binary: {0}")]

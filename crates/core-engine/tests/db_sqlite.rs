@@ -13,6 +13,40 @@ fn migrations_validate_cleanly() {
 }
 
 #[test]
+fn v2_database_upgrades_to_v3_preserving_rows_and_user_settings() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy.sqlite");
+    {
+        // Build a V2-only schema using the canonical migration list.
+        let mut conn = rusqlite::Connection::open(&db_path).expect("open raw");
+        migrations()
+            .to_version(&mut conn, 2)
+            .expect("migrate to v2");
+        conn.execute(
+            "INSERT INTO settings (key, value_json, updated_at) VALUES ('max_connections', '8', 1)",
+            [],
+        )
+        .expect("pre-existing user setting");
+        conn.execute(
+            "INSERT INTO downloads (url, source_kind, filename, save_path, created_at)
+             VALUES ('https://cdn.example.com/old.bin', 'direct', 'old.bin', 'C:\\old.bin', 1)",
+            [],
+        )
+        .expect("legacy row");
+    }
+
+    let db = Database::open(&db_path).expect("upgrade to latest");
+    let settings = db.get_all_settings().expect("settings");
+    // INSERT OR IGNORE must keep the user's existing value.
+    assert_eq!(settings.get("max_connections"), Some(&json!(8)));
+    assert_eq!(settings.get("auto_update_tools"), Some(&json!(true)));
+    let list = db.list_downloads().expect("list");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].download.filename, "old.bin");
+    assert_eq!(list[0].download.format_selector, None);
+}
+
+#[test]
 fn file_backed_db_enables_wal_and_foreign_keys_and_seeds_defaults() {
     let dir = tempdir().expect("tempdir");
     let db_path = dir.path().join("nested").join("hmdm.sqlite");
@@ -34,6 +68,12 @@ fn file_backed_db_enables_wal_and_foreign_keys_and_seeds_defaults() {
         settings.get("default_format_preset"),
         Some(&json!("mp4_720p"))
     );
+    // V3 speed / queue / tooling defaults.
+    assert_eq!(settings.get("max_connections"), Some(&json!(16)));
+    assert_eq!(settings.get("max_concurrent_downloads"), Some(&json!(3)));
+    assert_eq!(settings.get("speed_limit_bps"), Some(&json!(0)));
+    assert_eq!(settings.get("use_category_subfolders"), Some(&json!(false)));
+    assert_eq!(settings.get("auto_update_tools"), Some(&json!(true)));
 
     let categories = db.list_categories().expect("list_categories");
     let names: Vec<_> = categories.iter().map(|c| c.name.as_str()).collect();
@@ -86,6 +126,7 @@ fn downloads_segments_streams_crud_and_cascade_delete() {
             last_modified: None,
             supports_range: true,
             format_preset: Some("mp4_1080p".to_string()),
+            format_selector: Some("137+140".to_string()),
             headers_json: Some(headers_json.to_string()),
         })
         .expect("insert_download");
@@ -147,6 +188,7 @@ fn downloads_segments_streams_crud_and_cascade_delete() {
     let item = &list[0];
     assert_eq!(item.download.id, download_id);
     assert_eq!(item.download.format_preset, "mp4_1080p");
+    assert_eq!(item.download.format_selector.as_deref(), Some("137+140"));
     assert_eq!(
         item.download.title.as_deref(),
         Some("فيلم وثائقي - الحلقة ١")
@@ -223,6 +265,100 @@ fn downloads_segments_streams_crud_and_cascade_delete() {
         .is_empty());
     assert_eq!(db.count_table_rows("segments").expect("count segments"), 0);
     assert_eq!(db.count_table_rows("streams").expect("count streams"), 0);
+}
+
+fn sample_new_download(format_selector: Option<&str>) -> NewDownload {
+    NewDownload {
+        url: "https://www.youtube.com/watch?v=abc123".to_string(),
+        final_url: None,
+        page_url: Some("https://www.youtube.com/watch?v=abc123".to_string()),
+        source_kind: DownloadSourceKind::Platform,
+        title: Some("Sample".to_string()),
+        filename: "sample.mp4".to_string(),
+        save_path: r"C:\Users\Test\Videos\HMDM\sample.mp4".to_string(),
+        category_id: Some("video".to_string()),
+        queue_id: Some("main".to_string()),
+        priority: 0,
+        total_bytes: None,
+        expected_size_estimated: false,
+        etag: None,
+        last_modified: None,
+        supports_range: false,
+        format_preset: Some("mp4_720p".to_string()),
+        format_selector: format_selector.map(ToString::to_string),
+        headers_json: None,
+    }
+}
+
+#[test]
+fn v3_format_selector_defaults_to_none_and_update_before_start_rewrites_fields() {
+    let db = Database::open_in_memory().expect("in-memory DB");
+
+    let plain_id = db
+        .insert_download(&sample_new_download(None))
+        .expect("insert without selector");
+    let plain = db.get_download(plain_id).unwrap().unwrap();
+    assert_eq!(plain.format_selector, None);
+
+    // Empty / whitespace selectors are normalized to NULL.
+    let blank_id = db
+        .insert_download(&sample_new_download(Some("   ")))
+        .expect("insert blank selector");
+    assert_eq!(
+        db.get_download(blank_id).unwrap().unwrap().format_selector,
+        None
+    );
+
+    db.update_download_before_start(
+        plain_id,
+        "فيلم 1080p.mkv",
+        r"C:\Users\Test\Videos\HMDM\Video\فيلم 1080p.mkv",
+        Some("documents"),
+        "mkv_best",
+        Some("299+251"),
+    )
+    .expect("update_download_before_start");
+
+    let updated = db.get_download(plain_id).unwrap().unwrap();
+    assert_eq!(updated.filename, "فيلم 1080p.mkv");
+    assert_eq!(
+        updated.save_path,
+        r"C:\Users\Test\Videos\HMDM\Video\فيلم 1080p.mkv"
+    );
+    assert_eq!(updated.category_id.as_deref(), Some("documents"));
+    assert_eq!(updated.format_preset, "mkv_best");
+    assert_eq!(updated.format_selector.as_deref(), Some("299+251"));
+
+    // Unknown presets are normalized; clearing the selector writes NULL.
+    db.update_download_before_start(plain_id, "x.mp4", r"C:\x.mp4", None, "not-a-preset", None)
+        .expect("second update");
+    let cleared = db.get_download(plain_id).unwrap().unwrap();
+    assert_eq!(cleared.format_preset, "mp4_720p");
+    assert_eq!(cleared.format_selector, None);
+    assert_eq!(cleared.category_id, None);
+
+    // NewDownload JSON without `format_selector` must still deserialize (serde default).
+    let legacy_json = serde_json::json!({
+        "url": "https://cdn.example.com/a.zip",
+        "final_url": null,
+        "page_url": null,
+        "source_kind": "direct",
+        "title": null,
+        "filename": "a.zip",
+        "save_path": "C:\\a.zip",
+        "category_id": null,
+        "queue_id": null,
+        "priority": 0,
+        "total_bytes": null,
+        "expected_size_estimated": false,
+        "etag": null,
+        "last_modified": null,
+        "supports_range": false,
+        "format_preset": null,
+        "headers_json": null
+    });
+    let parsed: NewDownload = serde_json::from_value(legacy_json).expect("legacy NewDownload");
+    assert_eq!(parsed.format_selector, None);
 }
 
 #[test]

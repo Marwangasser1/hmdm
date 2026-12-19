@@ -18,8 +18,11 @@ const STRINGS = {
     mediaEmpty: 'No video streams captured on this tab yet.',
     mediaDownloadBtn: 'Download',
     mediaQueuedOk: 'Queued download in HMDM.',
+    mediaSavedLocal: 'Saved video directly from tab.',
     mediaPageBtn: 'Download Page Video',
     drmBlockedMsg: 'This stream is DRM-protected and cannot be downloaded.',
+    interceptLabel: 'Capture browser file downloads',
+    unhideSiteBtn: 'Re-enable floating button on this site',
     themeAuto: 'Auto',
     themeDaylight: 'Daylight',
     themeGraphite: 'Graphite',
@@ -58,8 +61,11 @@ const STRINGS = {
     mediaEmpty: 'لم يتم التقاط بث فيديو في هذا التبويب بعد.',
     mediaDownloadBtn: 'تحميل',
     mediaQueuedOk: 'تم إرسال التحميل إلى HMDM بنجاح.',
+    mediaSavedLocal: 'تم حفظ الفيديو مباشرة من المتصفح.',
     mediaPageBtn: 'تحميل فيديو الصفحة',
     drmBlockedMsg: 'هذا البث محمي بتقنية DRM ولا يمكن تحميله.',
+    interceptLabel: 'التقاط تحميلات المتصفح تلقائيًا',
+    unhideSiteBtn: 'إظهار الزر العائم في هذا الموقع',
     themeAuto: 'تلقائي',
     themeDaylight: 'نهاري',
     themeGraphite: 'داكن',
@@ -83,10 +89,14 @@ const STRINGS = {
 
 const LANG_KEY = 'hmdmUiLang';
 const THEME_KEY = 'hmdmUiTheme';
+const INTERCEPT_KEY = 'hmdmInterceptDownloads';
+const HIDDEN_SITES_KEY = 'hmdmHiddenSites';
 const VALID_THEMES = ['auto', 'daylight', 'graphite'];
 
 let currentLang = 'en';
 let currentTheme = 'auto';
+let hiddenSites = [];
+let activeTabHostname = '';
 
 const brandSub = document.getElementById('brandSub');
 const gearMenuWrap = document.getElementById('gearMenuWrap');
@@ -109,6 +119,9 @@ const detailsSummary = document.getElementById('detailsSummary');
 const output = document.getElementById('output');
 const mediaHeading = document.getElementById('mediaHeading');
 const mediaContainer = document.getElementById('mediaContainer');
+const interceptLabel = document.getElementById('interceptLabel');
+const interceptToggle = document.getElementById('interceptToggle');
+const unhideSiteBtn = document.getElementById('unhideSiteBtn');
 
 let lastState = { status: 'idle', detail: 'com.hmdm.host' };
 let lastResultState = { kind: 'neutral', key: 'ready', extra: '' };
@@ -182,6 +195,8 @@ function applyLanguage(lang) {
   pingBtn.textContent = dict.pingBtn;
   detailsSummary.textContent = dict.detailsSummary;
   if (mediaHeading) mediaHeading.textContent = dict.mediaHeading;
+  if (interceptLabel) interceptLabel.textContent = dict.interceptLabel;
+  if (unhideSiteBtn) unhideSiteBtn.textContent = dict.unhideSiteBtn;
   themeAutoBtn.textContent = dict.themeAuto;
   themeDaylightBtn.textContent = dict.themeDaylight;
   themeGraphiteBtn.textContent = dict.themeGraphite;
@@ -220,6 +235,44 @@ function triggerMediaDownload(item) {
   renderResultBanner();
 
   const targetUrl = item ? item.url : lastTabMedia.pageUrl;
+  const rules = globalThis.HmdmMediaRules;
+  const isSw = Boolean(targetUrl && rules && typeof rules.isEncryptedSwMediaUrl === 'function' && rules.isEncryptedSwMediaUrl(targetUrl));
+  const isEncryptedHost = Boolean(!item && rules && typeof rules.isEncryptedWebAppHost === 'function' && rules.isEncryptedWebAppHost(activeTabHostname));
+
+  if ((isSw || isEncryptedHost) && chrome.tabs) {
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tab = tabs && tabs[0] ? tabs[0] : null;
+      if (!tab || typeof tab.id !== 'number') {
+        testBtn.disabled = false;
+        pingBtn.disabled = false;
+        lastResultState = { kind: 'err', key: 'failed', extra: '' };
+        renderResultBanner();
+        return;
+      }
+      chrome.tabs.sendMessage(
+        tab.id,
+        { action: 'save_in_tab_video', url: item ? item.url : null },
+        (reply) => {
+          testBtn.disabled = false;
+          pingBtn.disabled = false;
+          if (chrome.runtime.lastError) {
+            const msg = chrome.runtime.lastError.message;
+            lastResultState = { kind: 'err', key: 'failed', extra: msg };
+            output.textContent = JSON.stringify({ ok: false, error: msg }, null, 2);
+          } else if (reply && reply.ok) {
+            lastResultState = { kind: 'ok', key: 'mediaSavedLocal', extra: reply.filename || '' };
+            output.textContent = JSON.stringify(reply, null, 2);
+          } else {
+            lastResultState = { kind: 'err', key: 'failed', extra: (reply && reply.error) || '' };
+            output.textContent = JSON.stringify(reply || {}, null, 2);
+          }
+          renderResultBanner();
+        }
+      );
+    });
+    return;
+  }
+
   chrome.runtime.sendMessage(
     {
       action: 'download_media',
@@ -337,12 +390,31 @@ function renderDetectedMedia() {
   }
 }
 
+function refreshUnhideButton() {
+  if (!unhideSiteBtn) return;
+  const host = activeTabHostname.trim().toLowerCase().replace(/\.+$/, '');
+  const isHidden =
+    Boolean(host) &&
+    Array.isArray(hiddenSites) &&
+    hiddenSites.some((entry) => {
+      const clean = String(entry || '').trim().toLowerCase().replace(/\.+$/, '');
+      return Boolean(clean) && (host === clean || host.endsWith('.' + clean));
+    });
+  unhideSiteBtn.hidden = !isHidden;
+}
+
 function loadActiveTabMedia() {
   if (!chrome.tabs || !chrome.runtime) return;
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const tab = tabs && tabs[0] ? tabs[0] : null;
     lastTabMedia.pageUrl = tab && tab.url ? tab.url : null;
     lastTabMedia.pageTitle = tab && tab.title ? tab.title : null;
+    try {
+      activeTabHostname = lastTabMedia.pageUrl ? new URL(lastTabMedia.pageUrl).hostname : '';
+    } catch (_) {
+      activeTabHostname = '';
+    }
+    refreshUnhideButton();
     chrome.runtime.sendMessage({ action: 'get_tab_media' }, (res) => {
       if (!chrome.runtime.lastError && res && res.ok) {
         lastTabMedia.media = res.media || [];
@@ -432,10 +504,37 @@ pingBtn.addEventListener('click', () => {
   sendAction('ping', 'pinging', 'pingOk');
 });
 
+if (interceptToggle) {
+  interceptToggle.addEventListener('change', () => {
+    if (chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ [INTERCEPT_KEY]: Boolean(interceptToggle.checked) }).catch(() => {});
+    }
+  });
+}
+
+if (unhideSiteBtn) {
+  unhideSiteBtn.addEventListener('click', () => {
+    const host = activeTabHostname.trim().toLowerCase().replace(/\.+$/, '');
+    if (!host) return;
+    hiddenSites = (hiddenSites || []).filter((entry) => {
+      const clean = String(entry || '').trim().toLowerCase().replace(/\.+$/, '');
+      return clean !== host && !host.endsWith('.' + clean);
+    });
+    if (chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ [HIDDEN_SITES_KEY]: hiddenSites }).catch(() => {});
+    }
+    refreshUnhideButton();
+  });
+}
+
 if (chrome.storage && chrome.storage.local) {
-  chrome.storage.local.get([LANG_KEY, THEME_KEY], (res) => {
+  chrome.storage.local.get([LANG_KEY, THEME_KEY, INTERCEPT_KEY, HIDDEN_SITES_KEY], (res) => {
     const savedLang = res && res[LANG_KEY] ? res[LANG_KEY] : 'en';
     const savedTheme = res && res[THEME_KEY] ? res[THEME_KEY] : 'auto';
+    if (interceptToggle) {
+      interceptToggle.checked = res?.[INTERCEPT_KEY] !== false;
+    }
+    hiddenSites = Array.isArray(res?.[HIDDEN_SITES_KEY]) ? res[HIDDEN_SITES_KEY] : [];
     applyTheme(savedTheme);
     applyLanguage(savedLang);
     loadSessionPortStatus();

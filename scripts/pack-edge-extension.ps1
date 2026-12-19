@@ -4,7 +4,10 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $extDir = Join-Path $repoRoot 'extensions\browser-mv3'
 $distDir = Join-Path $repoRoot 'dist'
-$zipPath = Join-Path $distDir 'hmdm-edge-extension-v0.1.0.zip'
+$manifestPath = Join-Path $extDir 'manifest.json'
+$m = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$extVersion = if ($m.version) { $m.version } else { '0.2.0' }
+$zipPath = Join-Path $distDir "hmdm-edge-extension-v$extVersion.zip"
 $logo300Path = Join-Path $distDir 'edge-store-logo-300x300.png'
 $icon128Path = Join-Path $extDir 'icons\128x128.png'
 
@@ -19,9 +22,7 @@ try {
     Write-Host "[PASS] ADR-004 check: zero YouTube references in extensions/browser-mv3" -ForegroundColor Green
 
     # 2. Validate manifest.json & JS syntax + Node tests
-    $manifestPath = Join-Path $extDir 'manifest.json'
-    $m = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($m.manifest_version -ne 3 -or -not $m.name) {
+    if ($m.manifest_version -ne 3 -or -not $m.name -or -not $m.version) {
         throw "Invalid MV3 manifest.json"
     }
     $node = Get-Command node -ErrorAction Stop
