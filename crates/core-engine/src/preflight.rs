@@ -1,18 +1,24 @@
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use thiserror::Error;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{
+    ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, HANDLE, WIN32_ERROR,
+};
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetVolumeInformationW, GetVolumePathNameW,
 };
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+use windows::Win32::System::IO::DeviceIoControl;
 
 use crate::db::DownloadSourceKind;
 
 pub const FAT32_MAX_FILE_BYTES: u64 = 4_294_967_295;
+pub const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
 
 #[derive(Debug, Error)]
 pub enum PreflightError {
@@ -32,9 +38,48 @@ pub enum PreflightError {
 
 pub fn required_space_bytes(expected_bytes: u64, kind: DownloadSourceKind) -> u64 {
     match kind {
-        DownloadSourceKind::Direct => expected_bytes.saturating_mul(105).div_ceil(100),
+        DownloadSourceKind::Direct | DownloadSourceKind::Torrent => {
+            expected_bytes.saturating_mul(105).div_ceil(100)
+        }
         DownloadSourceKind::Hls | DownloadSourceKind::Dash | DownloadSourceKind::Platform => {
             expected_bytes.saturating_mul(2)
+        }
+    }
+}
+
+/// Marks `file` as an NTFS sparse file (`FSCTL_SET_SPARSE`) so positional writes to high offsets
+/// do not stall while Windows zero-fills gigabytes of intermediate disk space.
+///
+/// Returns `Ok(true)` when the volume accepted the sparse flag, `Ok(false)` gracefully on
+/// filesystems that do not support sparse files (e.g., FAT32 / exFAT returning
+/// `ERROR_INVALID_FUNCTION` or `ERROR_NOT_SUPPORTED`), or `Err` for other OS failures.
+pub fn enable_ntfs_sparse(file: &std::fs::File) -> std::io::Result<bool> {
+    let handle = HANDLE(file.as_raw_handle());
+    let mut bytes_returned = 0u32;
+    // SAFETY: `handle` is a live Win32 file handle borrowed from `file`, and `bytes_returned`
+    // is a valid mutable u32. `FSCTL_SET_SPARSE` requires no input/output buffers.
+    let res = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_SPARSE,
+            None,
+            0,
+            None,
+            0,
+            Some(&mut bytes_returned),
+            None,
+        )
+    };
+    match res {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            if matches!(
+                WIN32_ERROR::from_error(&err),
+                Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+            ) {
+                return Ok(false);
+            }
+            Err(std::io::Error::from_raw_os_error(err.code().0))
         }
     }
 }

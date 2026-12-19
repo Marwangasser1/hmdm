@@ -15,9 +15,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
-    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FILEMUSTEXIST,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
 
 const DRIVE_FIXED: u32 = 3;
@@ -120,6 +121,102 @@ pub fn pick_folder_native(
     })
     .join()
     .map_err(|_| "Folder picker thread panicked".to_string())?
+}
+
+pub fn pick_torrent_file_native(
+    initial_dir: Option<&Path>,
+    title: &str,
+) -> Result<Option<PathBuf>, String> {
+    let init_owned = initial_dir.map(Path::to_path_buf);
+    let title_owned = title.to_string();
+
+    // Run COM STA file picker on a dedicated thread so it never clashes with Tauri/Tokio apartments.
+    std::thread::spawn(move || -> Result<Option<PathBuf>, String> {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if hr.is_err() {
+                return Err(format!("CoInitializeEx failed: {hr:?}"));
+            }
+
+            let res = (|| -> Result<Option<PathBuf>, String> {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|e| format!("CoCreateInstance(FileOpenDialog) failed: {e}"))?;
+
+                let current_opts = dialog
+                    .GetOptions()
+                    .map_err(|e| format!("GetOptions failed: {e}"))?;
+                dialog
+                    .SetOptions(current_opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)
+                    .map_err(|e| format!("SetOptions failed: {e}"))?;
+
+                let torrent_name = to_wide_null("BitTorrent Files (*.torrent)");
+                let torrent_spec = to_wide_null("*.torrent");
+                let all_name = to_wide_null("All Files (*.*)");
+                let all_spec = to_wide_null("*.*");
+                let filters = [
+                    COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(torrent_name.as_ptr()),
+                        pszSpec: PCWSTR(torrent_spec.as_ptr()),
+                    },
+                    COMDLG_FILTERSPEC {
+                        pszName: PCWSTR(all_name.as_ptr()),
+                        pszSpec: PCWSTR(all_spec.as_ptr()),
+                    },
+                ];
+                let _ = dialog.SetFileTypes(&filters);
+                let _ = dialog.SetFileTypeIndex(1);
+
+                if !title_owned.trim().is_empty() {
+                    let wide_title = to_wide_null(&title_owned);
+                    let _ = dialog.SetTitle(PCWSTR(wide_title.as_ptr()));
+                }
+
+                if let Some(ref start_dir) = init_owned {
+                    let existing = if start_dir.is_dir() {
+                        Some(start_dir.as_path())
+                    } else {
+                        start_dir.parent().filter(|p| p.is_dir())
+                    };
+                    if let Some(valid_dir) = existing {
+                        let wide_dir = path_to_wide_null(valid_dir);
+                        if let Ok(folder_item) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+                            PCWSTR(wide_dir.as_ptr()),
+                            None,
+                        ) {
+                            let _ = dialog.SetFolder(&folder_item);
+                        }
+                    }
+                }
+
+                if let Err(err) = dialog.Show(None) {
+                    if err.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+                        return Ok(None);
+                    }
+                    return Err(format!("Torrent file dialog failed: {err}"));
+                }
+
+                let item = dialog
+                    .GetResult()
+                    .map_err(|e| format!("GetResult failed: {e}"))?;
+                let display_ptr: PWSTR = item
+                    .GetDisplayName(SIGDN_FILESYSPATH)
+                    .map_err(|e| format!("GetDisplayName failed: {e}"))?;
+
+                let path_res = display_ptr
+                    .to_string()
+                    .map(PathBuf::from)
+                    .map_err(|e| format!("UTF-16 conversion failed: {e}"));
+                CoTaskMemFree(Some(display_ptr.0.cast()));
+                path_res.map(Some)
+            })();
+
+            CoUninitialize();
+            res
+        }
+    })
+    .join()
+    .map_err(|_| "Torrent file picker thread panicked".to_string())?
 }
 
 pub fn list_drive_spaces() -> Vec<DriveSpaceInfo> {

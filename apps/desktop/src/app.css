@@ -1,4 +1,8 @@
 @import "tailwindcss";
+@import "@fontsource/ibm-plex-sans-arabic/400.css";
+@import "@fontsource/ibm-plex-sans-arabic/500.css";
+@import "@fontsource/ibm-plex-sans-arabic/600.css";
+@import "@fontsource/ibm-plex-sans-arabic/700.css";
 
 :root,
 :root[data-theme="daylight"],
@@ -27,63 +31,126 @@
   --hmdm-danger-soft: #fef2f2;
   --hmdm-danger-border: #fecaca;
   --hmdm-warning: #d97706;
+  --hmdm-warning-soft: #fffbeb;
+  --hmdm-warning-border: #fde68a;
+  --hmdm-purple: #7c3aed;
+  --hmdm-purple-soft: #f5f3ff;
+  --hmdm-cyan: #0891b2;
+  --hmdm-cyan-soft: #ecfeff;
 }
 
 :root[data-theme="graphite"] {
   color-scheme: dark;
-  --hmdm-frame: #1e1e1e;
-  --hmdm-surface: #252526;
-  --hmdm-surface-subtle: #2d2d30;
-  --hmdm-surface-hover: #36363b;
-  --hmdm-border: #3e3e42;
-  --hmdm-border-subtle: #323236;
-  --hmdm-text: #e6e6e6;
-  --hmdm-text-muted: #a0a0a6;
-  --hmdm-accent: #3b9eff;
-  --hmdm-accent-hover: #2589eb;
-  --hmdm-accent-soft: #223247;
+  --hmdm-frame: #11141b;
+  --hmdm-surface: #171b24;
+  --hmdm-surface-subtle: #1f2533;
+  --hmdm-surface-hover: #283042;
+  --hmdm-border: #2c3548;
+  --hmdm-border-subtle: #222938;
+  --hmdm-text: #edf1f7;
+  --hmdm-text-muted: #94a0b8;
+  --hmdm-accent: #3b82f6;
+  --hmdm-accent-hover: #2563eb;
+  --hmdm-accent-soft: #1b2c4a;
   --hmdm-accent-text: #ffffff;
-  --hmdm-seg-done: #3fb950;
-  --hmdm-seg-done-soft: #172b1d;
-  --hmdm-seg-done-border: #284e34;
-  --hmdm-seg-active: #3b9eff;
-  --hmdm-seg-track: #37373d;
+  --hmdm-seg-done: #22c55e;
+  --hmdm-seg-done-soft: #122a1e;
+  --hmdm-seg-done-border: #1e4d34;
+  --hmdm-seg-active: #38bdf8;
+  --hmdm-seg-track: #252d3d;
   --hmdm-danger: #f87171;
-  --hmdm-danger-soft: #311a1a;
-  --hmdm-danger-border: #5c2a2a;
+  --hmdm-danger-soft: #31171c;
+  --hmdm-danger-border: #5c262e;
   --hmdm-warning: #f59e0b;
+  --hmdm-warning-soft: #2e2211;
+  --hmdm-warning-border: #593e15;
+  --hmdm-purple: #a855f7;
+  --hmdm-purple-soft: #271a3c;
+  --hmdm-cyan: #06b6d4;
+  --hmdm-cyan-soft: #112d38;
 }
 
 @media (prefers-color-scheme: dark) {
   :root[data-theme="auto"] {
     color-scheme: dark;
-    --hmdm-frame: #1e1e1e;
-    --hmdm-surface: #252526;
-    --hmdm-surface-subtle: #2d2d30;
-    --hmdm-surface-hover: #36363b;
-    --hmdm-border: #3e3e42;
-    --hmdm-border-subtle: #323236;
-    --hmdm-text: #e6e6e6;
-    --hmdm-text-muted: #a0a0a6;
-    --hmdm-accent: #3b9eff;
-    --hmdm-accent-hover: #2589eb;
-    --hmdm-accent-soft: #223247;
+    --hmdm-frame: #11141b;
+    --hmdm-surface: #171b24;
+    --hmdm-surface-subtle: #1f2533;
+    --hmdm-surface-hover: #283042;
+    --hmdm-border: #2c3548;
+    --hmdm-border-subtle: #222938;
+    --hmdm-text: #edf1f7;
+    --hmdm-text-muted: #94a0b8;
+    --hmdm-accent: #3b82f6;
+    --hmdm-accent-hover: #2563eb;
+    --hmdm-accent-soft: #1b2c4a;
     --hmdm-accent-text: #ffffff;
-    --hmdm-seg-done: #3fb950;
-    --hmdm-seg-done-soft: #172b1d;
-    --hmdm-seg-done-border: #284e34;
-    --hmdm-seg-active: #3b9eff;
-    --hmdm-seg-track: #37373d;
+    --hmdm-seg-done: #22c55e;
+    --hmdm-seg-done-soft: #122a1e;
+    --hmdm-seg-done-border: #1e4d34;
+    --hmdm-seg-active: #38bdf8;
+    --hmdm-seg-track: #252d3d;
     --hmdm-danger: #f87171;
-    --hmdm-danger-soft: #311a1a;
-    --hmdm-danger-border: #5c2a2a;
+    --hmdm-danger-soft: #31171c;
+    --hmdm-danger-border: #5c262e;
     --hmdm-warning: #f59e0b;
+    --hmdm-warning-soft: #2e2211;
+    --hmdm-warning-border: #593e15;
+    --hmdm-purple: #a855f7;
+    --hmdm-purple-soft: #271a3c;
+    --hmdm-cyan: #06b6d4;
+    --hmdm-cyan-soft: #112d38;
   }
+}
+
+:root,
+:root[data-density="comfortable"] {
+  --hmdm-row-h: 46px;
+  --hmdm-cell-py: 8px;
+}
+
+:root[data-density="compact"] {
+  --hmdm-row-h: 34px;
+  --hmdm-cell-py: 4px;
 }
 
 body {
   margin: 0;
   background-color: var(--hmdm-frame);
   color: var(--hmdm-text);
-  font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+  font-family: "IBM Plex Sans Arabic", "Segoe UI", Tahoma, sans-serif;
+  font-feature-settings: "tnum" 1;
+}
+
+@keyframes hmdm-seg-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.62;
+  }
+}
+
+.hmdm-seg-pulse {
+  animation: hmdm-seg-pulse 1.6s ease-in-out infinite;
+}
+
+/* Subtle native-like scrollbars */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--hmdm-border);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--hmdm-text-muted);
 }

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,7 +11,7 @@ use tokio::process::Child;
 
 use crate::formats::FormatPreset;
 use crate::job_object::{spawn_isolated_tokio, JobObjectGuard};
-use crate::security::{build_sidecar_args, validate_download_url};
+use crate::security::{build_sidecar_args, is_account_lock_site, validate_download_url};
 use crate::sidecars::{strip_ansi_codes, validate_http_header, SidecarError, SidecarProgress};
 
 pub const YT_DLP_PROGRESS_PREFIX: &str = "HMDM_PROGRESS:";
@@ -100,7 +100,6 @@ impl TempCookiesFile {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = dir.join(format!(".hmdm-cookies-{}-{nanos}.txt", std::process::id()));
 
         let mut content = String::from("# Netscape HTTP Cookie File\n");
         for c in cookies {
@@ -120,7 +119,34 @@ impl TempCookiesFile {
             ));
         }
 
-        let mut file = File::create(&path)?;
+        let mut file = None;
+        let base_pid = std::process::id();
+        let mut last_err = None;
+        for attempt in 0..16u32 {
+            let candidate = dir.join(format!(".hmdm-cookies-{base_pid}-{nanos}-{attempt}.txt"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    file = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let (path, mut file) = file.ok_or_else(|| {
+            SidecarError::Io(last_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "unable to allocate unique temp cookie file",
+                )
+            }))
+        })?;
         file.write_all(content.as_bytes())?;
         file.flush()?;
         Ok(Self { path })
@@ -129,6 +155,44 @@ impl TempCookiesFile {
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Removes any leftover `.hmdm-cookies-*.txt` files left behind by an abrupt crash.
+pub fn sweep_stale_cookie_files(dir: &Path) -> usize {
+    let mut removed = 0usize;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with(".hmdm-cookies-") && name.ends_with(".txt") {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(mut file) = OpenOptions::new().write(true).open(&path) {
+                    let len = usize::try_from(meta.len()).unwrap_or(4096).min(1_048_576);
+                    let zeros = vec![0u8; len];
+                    let _ = file.write_all(&zeros);
+                    let _ = file.flush();
+                }
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn is_safe_lock_site_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "user-agent" | "referer" | "accept-language"
+    )
 }
 
 impl Drop for TempCookiesFile {
@@ -207,13 +271,19 @@ pub fn build_yt_dlp_args(spec: &YtDlpJobSpec) -> Result<Vec<String>, SidecarErro
     flags.push("-o".to_string());
     flags.push(spec.output_template.display().to_string());
 
-    if let Some(cookies) = &spec.cookies_path {
-        flags.push("--cookies".to_string());
-        flags.push(cookies.display().to_string());
+    let strip_cookies = is_account_lock_site(&spec.url);
+    if !strip_cookies {
+        if let Some(cookies) = &spec.cookies_path {
+            flags.push("--cookies".to_string());
+            flags.push(cookies.display().to_string());
+        }
     }
 
     for (k, v) in &spec.headers {
         let (clean_k, clean_v) = validate_http_header(k, v)?;
+        if strip_cookies && !is_safe_lock_site_header(&clean_k) {
+            continue;
+        }
         flags.push("--add-header".to_string());
         flags.push(format!("{clean_k}:{clean_v}"));
     }
@@ -667,6 +737,48 @@ pub fn parse_yt_dlp_probe_json(raw: &str) -> Result<ProbedVideoInfo, SidecarErro
     })
 }
 
+pub fn build_yt_dlp_probe_args(
+    url: &str,
+    deno_path: &Path,
+    cookies_path: Option<&Path>,
+    headers: &BTreeMap<String, String>,
+    impersonate: Option<&str>,
+) -> Result<Vec<String>, SidecarError> {
+    let mut flags = vec![
+        "--no-playlist".to_string(),
+        "--dump-single-json".to_string(),
+        "--no-warnings".to_string(),
+        "--no-colors".to_string(),
+        "--js-runtimes".to_string(),
+        format!("deno:{}", deno_path.display()),
+    ];
+    let strip_cookies = is_account_lock_site(url);
+    if !strip_cookies {
+        if let Some(cookies) = cookies_path {
+            flags.push("--cookies".to_string());
+            flags.push(cookies.display().to_string());
+        }
+    }
+    for (k, v) in headers {
+        let (clean_k, clean_v) = validate_http_header(k, v)?;
+        if strip_cookies && !is_safe_lock_site_header(&clean_k) {
+            continue;
+        }
+        flags.push("--add-header".to_string());
+        flags.push(format!("{clean_k}:{clean_v}"));
+    }
+    if let Some(target) = impersonate {
+        let clean_target = target.trim();
+        if !clean_target.is_empty() && !clean_target.chars().any(char::is_control) {
+            flags.push("--impersonate".to_string());
+            flags.push(clean_target.to_string());
+        }
+    }
+
+    let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
+    Ok(build_sidecar_args(&flag_refs, url)?)
+}
+
 pub async fn probe_yt_dlp_formats(
     url: &str,
     deno_path: &Path,
@@ -684,33 +796,7 @@ pub async fn probe_yt_dlp_formats(
         return Err(SidecarError::MissingBinary(deno_path.display().to_string()));
     }
 
-    let mut flags = vec![
-        "--no-playlist".to_string(),
-        "--dump-single-json".to_string(),
-        "--no-warnings".to_string(),
-        "--no-colors".to_string(),
-        "--js-runtimes".to_string(),
-        format!("deno:{}", deno_path.display()),
-    ];
-    if let Some(cookies) = cookies_path {
-        flags.push("--cookies".to_string());
-        flags.push(cookies.display().to_string());
-    }
-    for (k, v) in headers {
-        let (clean_k, clean_v) = validate_http_header(k, v)?;
-        flags.push("--add-header".to_string());
-        flags.push(format!("{clean_k}:{clean_v}"));
-    }
-    if let Some(target) = impersonate {
-        let clean_target = target.trim();
-        if !clean_target.is_empty() && !clean_target.chars().any(char::is_control) {
-            flags.push("--impersonate".to_string());
-            flags.push(clean_target.to_string());
-        }
-    }
-
-    let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
-    let args = build_sidecar_args(&flag_refs, url)?;
+    let args = build_yt_dlp_probe_args(url, deno_path, cookies_path, headers, impersonate)?;
     let (guard, mut child) = spawn_isolated_tokio(yt_dlp_exe, &args, &[], None)?;
 
     let mut stdout_reader = child.stdout.take();

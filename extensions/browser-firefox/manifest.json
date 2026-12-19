@@ -1,0 +1,56 @@
+{
+  "manifest_version": 3,
+  "name": "HMDM Browser Integration",
+  "version": "0.3.0",
+  "description": "Connects your browser downloads and media streams to HMDM on Windows.",
+  "icons": {
+    "32": "icons/32x32.png",
+    "128": "icons/128x128.png"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "hmdm@hanymansi.dev",
+      "strict_min_version": "121.0"
+    }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "storage",
+    "tabs",
+    "webRequest",
+    "cookies",
+    "downloads",
+    "contextMenus"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": [
+      "media_rules.js",
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "media_rules.js",
+        "content.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_icon": {
+      "32": "icons/32x32.png",
+      "128": "icons/128x128.png"
+    },
+    "default_popup": "popup.html",
+    "default_title": "HMDM Browser Integration"
+  }
+}

@@ -5,6 +5,7 @@ pub enum EngineRoute {
     RustHttp,
     M3u8Dl,
     YtDlp,
+    Torrent,
 }
 
 const PLATFORM_HOSTS: &[&str] = &[
@@ -39,11 +40,21 @@ pub fn classify_download_route(
         Some(DownloadSourceKind::Platform) => {
             return (EngineRoute::YtDlp, DownloadSourceKind::Platform);
         }
+        Some(DownloadSourceKind::Torrent) => {
+            return (EngineRoute::Torrent, DownloadSourceKind::Torrent);
+        }
         Some(DownloadSourceKind::Direct) | None => {}
+    }
+
+    if url.trim().to_ascii_lowercase().starts_with("magnet:?") {
+        return (EngineRoute::Torrent, DownloadSourceKind::Torrent);
     }
 
     if let Ok(parsed) = reqwest::Url::parse(url) {
         let lower_path = parsed.path().to_ascii_lowercase();
+        if lower_path.ends_with(".torrent") {
+            return (EngineRoute::Torrent, DownloadSourceKind::Torrent);
+        }
         if lower_path.ends_with(".m3u8") || lower_path.contains(".m3u8/") {
             return (EngineRoute::M3u8Dl, DownloadSourceKind::Hls);
         }

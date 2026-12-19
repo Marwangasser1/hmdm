@@ -1,41 +1,70 @@
+mod browser_repair;
 mod toast;
 mod win_dialogs;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use core_engine::batch::{
+    detect_numeric_sequence, expand_batch_pattern, parse_url_list, smart_probe_padding,
+    DetectedBatchSequence, SmartProbeResult,
+};
 use core_engine::db::{
-    Database, DownloadRecord, DownloadSourceKind, DownloadStatus, DownloadWithSegments,
-    NewDownload, SegmentInput, SegmentState, StreamInput, StreamType,
+    Database, DownloadDialogUpdate, DownloadRecord, DownloadSourceKind, DownloadStatus,
+    DownloadWithSegments, NewDownload, QueueRecord, SegmentInput, SegmentState,
+    SiteConnectionRecord, StreamInput, StreamType,
 };
+use core_engine::defender::{scan_file_with_defender, AvScanOutcome};
 use core_engine::formats::FormatPreset;
-use core_engine::http_engine::{
-    part_path_for, probe_direct_url, run_http_download, HttpDownloadRequest, HttpEngineConfig,
-    HttpEngineError, HttpProgressEvent,
+use core_engine::grabber::{
+    classify_link_category, crawl_site_links as run_site_crawler, GrabbedLink, GrabberRequest,
 };
-use core_engine::ipc::{resolve_pipe_name, IpcCookie, IpcRequest, IpcResponse, IpcSubtitle};
+use core_engine::http_engine::{
+    part_path_for, probe_direct_url, resolve_unique_final_path, run_http_download,
+    HttpDownloadRequest, HttpEngineConfig, HttpEngineError, HttpProgressEvent,
+};
+use core_engine::ipc::{
+    resolve_pipe_name, IpcCookie, IpcMediaFormat, IpcPageLink, IpcRequest, IpcResponse, IpcSubtitle,
+};
 use core_engine::motw::apply_mark_of_the_web;
 use core_engine::pipe::{send_pipe_request, PipeServer};
+use core_engine::power::{
+    abort_scheduled_shutdown as abort_system_shutdown, execute_system_power_action, PostAction,
+};
 use core_engine::preflight::{check_disk_preflight, SleepInhibitorGuard};
 use core_engine::router::{classify_download_route, EngineRoute};
 use core_engine::sanitize::{build_safe_output_path, sanitize_filename};
+use core_engine::scheduler::{
+    current_local_weekday_bit_and_minutes, is_within_schedule_window, select_next_queued_ids,
+};
 use core_engine::secrets::redact_log_line;
-use core_engine::security::validate_download_url;
+use core_engine::security::{
+    cookie_matches_url, is_account_lock_site, validate_download_or_magnet_url,
+    validate_download_url,
+};
 use core_engine::sidecars::fast_video::{
     run_fast_video_download, FastVideoError, FastVideoRequest,
 };
+use core_engine::sidecars::ffmpeg_tools::{
+    build_compress_args, build_convert_args, probe_media_codecs, run_ffmpeg_tool, CompressPreset,
+    ConvertPreset,
+};
 use core_engine::sidecars::m3u8dl::{parse_m3u8dl_line, spawn_m3u8dl, M3u8Event, M3u8JobSpec};
 use core_engine::sidecars::yt_dlp::{
-    parse_yt_dlp_line, probe_yt_dlp_formats, spawn_yt_dlp, NetscapeCookie, ProbedVideoFormat,
-    TempCookiesFile, YtDlpEvent, YtDlpJobSpec,
+    parse_yt_dlp_line, probe_yt_dlp_formats, spawn_yt_dlp, sweep_stale_cookie_files,
+    NetscapeCookie, ProbedVideoFormat, TempCookiesFile, YtDlpEvent, YtDlpJobSpec,
 };
 use core_engine::tools::{
     build_platform_http_client, check_and_update_yt_dlp, default_tools_base_dir,
     ensure_all_tools_installed, inspect_active_tools_status, resolve_active_tool_entrypoint,
-    AutoUpdateOutcome, ToolBootstrapProgress, ToolStatus, ToolsManifest, YtDlpAutoUpdateConfig,
+    sha256_hex, AutoUpdateOutcome, ToolBootstrapProgress, ToolStatus, ToolsManifest,
+    YtDlpAutoUpdateConfig,
+};
+use core_engine::torrent::{
+    TorrentError, TorrentManager, TorrentProbeInfo, TorrentProgressEvent, TorrentSource,
 };
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
@@ -45,13 +74,17 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{mpsc, watch};
 use win_dialogs::{
     get_autostart_enabled as read_autostart_enabled, list_drive_spaces, pick_folder_native,
-    set_autostart_enabled as write_autostart_enabled, DriveSpaceInfo,
+    pick_torrent_file_native, set_autostart_enabled as write_autostart_enabled, DriveSpaceInfo,
 };
 
 const MAX_RECENT_IPC_EVENTS: usize = 20;
 const MAIN_WINDOW_DESTROY_DELAY_SECS: u64 = 60;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 const AUTO_UPDATE_INTERVAL_SECS: u64 = 43_200;
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_PROBE_CACHE_ENTRIES: usize = 200;
+const SCHEDULER_TICK_SECS: u64 = 15;
+const MAX_TORRENT_HTTP_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
@@ -82,6 +115,10 @@ pub struct DownloadProgressPayload {
     pub phase: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peers_live: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_speed_bps: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +139,35 @@ pub struct OpenDownloadDialogPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct OpenPageLinksPayload {
+    pub page_url: String,
+    pub page_title: Option<String>,
+    pub links: Vec<GrabbedLink>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AvScanUpdatedPayload {
+    pub download_id: i64,
+    pub status: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaToolProgressPayload {
+    pub job_id: String,
+    pub percent: f64,
+    pub status: String,
+    pub output_path: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ShutdownCountdownPayload {
+    pub seconds: u32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct UrlProbeResult {
     pub route: &'static str,
     pub suggested_filename: String,
@@ -114,6 +180,8 @@ pub struct UrlProbeResult {
     pub is_drm: bool,
     pub formats: Vec<ProbedVideoFormat>,
     pub probe_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torrent_info: Option<TorrentProbeInfo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -130,6 +198,16 @@ pub struct ConfirmDownloadRequest {
     #[serde(default)]
     pub stream_headers: BTreeMap<String, String>,
     pub start_now: bool,
+    #[serde(default)]
+    pub queue_id: Option<String>,
+    #[serde(default)]
+    pub max_connections_override: Option<i64>,
+    #[serde(default)]
+    pub post_action: Option<String>,
+    #[serde(default)]
+    pub torrent_selected_files: Option<Vec<usize>>,
+    #[serde(default)]
+    pub torrent_stop_seeding: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -173,6 +251,12 @@ struct AppState {
     pending_dialog: Mutex<Option<OpenDownloadDialogPayload>>,
     tools_sync_lock: Arc<tokio::sync::Mutex<()>>,
     tools_bootstrap: Arc<Mutex<ToolsBootstrapState>>,
+    torrent_manager: Arc<TorrentManager>,
+    probe_cache: Arc<Mutex<HashMap<String, (Instant, IpcResponse)>>>,
+    pending_page_links: Mutex<Option<OpenPageLinksPayload>>,
+    refresh_resume_ids: Arc<Mutex<HashSet<i64>>>,
+    manual_stopped_queues: Arc<Mutex<HashSet<String>>>,
+    next_media_job_id: AtomicU64,
 }
 
 #[tauri::command]
@@ -299,6 +383,314 @@ fn is_auto_update_tools_enabled(db: &Database) -> bool {
     )
 }
 
+fn read_debrid_timeout_secs(db: &Database) -> u64 {
+    let primary = match db.get_setting_json("debrid_slow_timeout_secs") {
+        Ok(Some(serde_json::Value::Number(n))) => n.as_u64(),
+        _ => None,
+    };
+    let legacy = match db.get_setting_json("debrid_timeout_secs") {
+        Ok(Some(serde_json::Value::Number(n))) => n.as_u64(),
+        _ => None,
+    };
+    let chosen = match (primary, legacy) {
+        (Some(120), Some(alt)) if alt != 120 => alt,
+        (Some(p), _) => p,
+        (None, Some(alt)) => alt,
+        (None, None) => 120,
+    };
+    chosen.clamp(15, 600)
+}
+
+fn read_max_concurrent_downloads(db: &Database) -> usize {
+    match db.get_setting_json("max_concurrent_downloads") {
+        Ok(Some(serde_json::Value::Number(n))) => n.as_u64().unwrap_or(3).clamp(1, 20) as usize,
+        _ => 3,
+    }
+}
+
+fn is_av_scan_enabled(db: &Database) -> bool {
+    !matches!(
+        db.get_setting_json("av_scan_enabled"),
+        Ok(Some(serde_json::Value::Bool(false)))
+    )
+}
+
+fn is_torrent_stop_seeding_default(db: &Database) -> bool {
+    !matches!(
+        db.get_setting_json("torrent_stop_seeding_default"),
+        Ok(Some(serde_json::Value::Bool(false)))
+    )
+}
+
+fn normalize_db_category_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "video" | "compressed" | "documents" | "music" | "programs" => Some(trimmed),
+        _ => None,
+    }
+}
+
+fn resolve_existing_queue_id(db: &Database, raw: Option<&str>) -> String {
+    let candidate = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    if candidate == "main" {
+        return "main".to_string();
+    }
+    if let Ok(queues) = db.list_queues() {
+        if queues.iter().any(|q| q.id == candidate) {
+            return candidate.to_string();
+        }
+    }
+    "main".to_string()
+}
+
+fn is_valid_local_torrent_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_control)
+        || !trimmed.to_ascii_lowercase().ends_with(".torrent")
+    {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn decode_percent_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_magnet_display_name(magnet: &str) -> Option<String> {
+    let query = magnet.split_once('?')?.1;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("dn") && !v.trim().is_empty() {
+            let decoded = decode_percent_value(v);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn resolve_torrent_source(raw: &str) -> Result<TorrentSource, String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("magnet:?") {
+        return Ok(TorrentSource::Magnet(trimmed.to_string()));
+    }
+    if let Ok(parsed) = validate_download_url(trimmed) {
+        let client = build_platform_http_client().map_err(|e| e.to_string())?;
+        let resp = client
+            .get(parsed)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to fetch .torrent URL: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Failed to fetch .torrent URL: HTTP {}",
+                resp.status()
+            ));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Failed to read .torrent response body: {e}"))?;
+        if bytes.is_empty() {
+            return Err("Downloaded .torrent file is empty".to_string());
+        }
+        if bytes.len() > MAX_TORRENT_HTTP_BYTES {
+            return Err("Downloaded .torrent file exceeds 10 MB limit".to_string());
+        }
+        return Ok(TorrentSource::FileBytes(bytes.to_vec()));
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_file() {
+        return Ok(TorrentSource::FilePath(path));
+    }
+    Err(format!("Invalid or missing torrent source: {trimmed}"))
+}
+
+fn convert_ipc_page_links(links: Vec<IpcPageLink>) -> Vec<GrabbedLink> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(links.len());
+    for link in links {
+        let Ok(parsed) = validate_download_url(link.url.trim()) else {
+            continue;
+        };
+        let url_str = parsed.as_str().to_string();
+        if !seen.insert(url_str.clone()) {
+            continue;
+        }
+        let fallback_name = parsed
+            .path_segments()
+            .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+            .map(decode_percent_value)
+            .unwrap_or_default();
+        let filename = link
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or(fallback_name);
+        let extension = link
+            .ext
+            .as_deref()
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| {
+                !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .or_else(|| {
+                filename
+                    .rfind('.')
+                    .filter(|&dot| dot > 0 && dot + 1 < filename.len())
+                    .map(|dot| &filename[dot + 1..])
+                    .filter(|e| e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    .map(str::to_ascii_lowercase)
+            })
+            .unwrap_or_default();
+        let category = classify_link_category(&extension).to_string();
+        let link_text = link.text.unwrap_or_default();
+        let source_tag = link
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("a")
+            .to_string();
+        out.push(GrabbedLink {
+            url: url_str,
+            filename,
+            extension,
+            link_text,
+            category,
+            source_tag,
+            size_bytes: None,
+        });
+    }
+    out
+}
+
+fn normalize_smart_probe_wildcard(pattern: &str) -> Result<String, String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err("Pattern URL is empty".to_string());
+    }
+    if trimmed.contains('*') {
+        if trimmed.matches('*').count() != 1 {
+            return Err("Wildcard URL must contain exactly one '*'".to_string());
+        }
+        return Ok(trimmed.to_string());
+    }
+    // Replace a path bracket expression (e.g. `[01-10]`) with `*` while preserving IPv6 hosts.
+    let authority_end = trimmed
+        .find("://")
+        .map(|idx| {
+            let rest = &trimmed[idx + 3..];
+            rest.find('/').map(|s| idx + 3 + s).unwrap_or(trimmed.len())
+        })
+        .unwrap_or(0);
+    if authority_end < trimmed.len() {
+        if let Some(rel_open) = trimmed[authority_end..].find('[') {
+            let open_idx = authority_end + rel_open;
+            if let Some(rel_close) = trimmed[open_idx + 1..].find(']') {
+                let close_idx = open_idx + 1 + rel_close;
+                return Ok(format!(
+                    "{}*{}",
+                    &trimmed[..open_idx],
+                    &trimmed[close_idx + 1..]
+                ));
+            }
+        }
+    }
+    if let Some(seq) = detect_numeric_sequence(trimmed) {
+        return Ok(format!("{}*{}", seq.prefix, seq.suffix));
+    }
+    Err("Could not detect a sequence placeholder. Use '*' or a numbered URL.".to_string())
+}
+
+fn parse_media_tool_spec(
+    mode: &str,
+    preset: &str,
+    input: &Path,
+) -> Result<(Vec<String>, PathBuf), String> {
+    let parent = input.parent().unwrap_or_else(|| Path::new("."));
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("media");
+    let norm_mode = mode.trim().to_ascii_lowercase();
+    let norm_preset = preset.trim().to_ascii_lowercase();
+
+    match norm_mode.as_str() {
+        "convert" => {
+            let conv = match norm_preset.as_str() {
+                "mp4_h264" | "mp4_h264_aac" => ConvertPreset::Mp4H264Aac,
+                "mkv_copy" => ConvertPreset::MkvCopy,
+                "mp3_192k" => ConvertPreset::Mp3_192k,
+                "m4a_aac" => ConvertPreset::M4aAac,
+                other => return Err(format!("Unsupported convert preset: {other}")),
+            };
+            let raw_name = format!("{stem}_converted.{}", conv.output_extension());
+            let safe = build_safe_output_path(parent, &raw_name).map_err(|e| e.to_string())?;
+            let output = resolve_unique_final_path(&safe);
+            let args = build_convert_args(input, &output, conv);
+            Ok((args, output))
+        }
+        "compress" => {
+            let comp = match norm_preset.as_str() {
+                "crf23_light" | "light_crf23" => CompressPreset::LightCrf23,
+                "crf28_balanced" | "balanced_crf28" => CompressPreset::BalancedCrf28,
+                "whatsapp_720p" | "whats_app720p_crf30" | "whatsapp_720p_crf30" => {
+                    CompressPreset::WhatsApp720pCrf30
+                }
+                other => return Err(format!("Unsupported compress preset: {other}")),
+            };
+            let raw_name = format!("{stem}_compressed.mp4");
+            let safe = build_safe_output_path(parent, &raw_name).map_err(|e| e.to_string())?;
+            let output = resolve_unique_final_path(&safe);
+            let args = build_compress_args(input, &output, comp);
+            Ok((args, output))
+        }
+        other => Err(format!("Unsupported media tool mode: {other}")),
+    }
+}
+
 #[tauri::command]
 fn pick_download_folder(initial_dir: Option<String>) -> Result<Option<String>, String> {
     let init = initial_dir
@@ -416,6 +808,7 @@ struct EnqueueParams {
     title: Option<String>,
     filename: Option<String>,
     source_kind: Option<DownloadSourceKind>,
+    queue_id: Option<String>,
     format_preset: Option<String>,
     format_selector: Option<String>,
     headers: BTreeMap<String, String>,
@@ -428,18 +821,56 @@ fn enqueue_download_record(
     base_dir_override: Option<&Path>,
     params: EnqueueParams,
 ) -> Result<DownloadWithSegments, String> {
-    let parsed = validate_download_url(params.url.trim()).map_err(|e| e.to_string())?;
-    let (_route, kind) = classify_download_route(parsed.as_str(), params.source_kind);
+    let trimmed_url = params.url.trim();
+    let (stored_url, kind, parsed_http_url, local_torrent_path) =
+        if let Ok(validated) = validate_download_or_magnet_url(trimmed_url) {
+            let (_route, detected_kind) = classify_download_route(&validated, params.source_kind);
+            let parsed_http = validate_download_url(&validated).ok();
+            (validated, detected_kind, parsed_http, None)
+        } else if let Some(torrent_path) = is_valid_local_torrent_path(trimmed_url) {
+            (
+                torrent_path.display().to_string(),
+                DownloadSourceKind::Torrent,
+                None,
+                Some(torrent_path),
+            )
+        } else {
+            return Err(format!("Invalid or disallowed download URL: {trimmed_url}"));
+        };
+
     let preset = resolve_effective_format_preset(db, params.format_preset.as_deref());
 
-    let raw_seg = parsed
-        .path_segments()
-        .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
-        .unwrap_or("download.bin");
+    let raw_seg = parsed_http_url
+        .as_ref()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+        })
+        .map(decode_percent_value)
+        .unwrap_or_else(|| "download.bin".to_string());
 
     let chosen_raw =
         if let Some(explicit_name) = params.filename.as_deref().filter(|s| !s.trim().is_empty()) {
             explicit_name.to_string()
+        } else if kind == DownloadSourceKind::Torrent {
+            if let Some(t) = params.title.as_deref().filter(|s| !s.trim().is_empty()) {
+                t.to_string()
+            } else if let Some(dn) = extract_magnet_display_name(&stored_url) {
+                dn
+            } else if let Some(ref p) = local_torrent_path {
+                p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("torrent")
+                    .to_string()
+            } else {
+                raw_seg
+                    .strip_suffix(".torrent")
+                    .or_else(|| raw_seg.strip_suffix(".TORRENT"))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("torrent")
+                    .to_string()
+            }
         } else if matches!(
             kind,
             DownloadSourceKind::Hls | DownloadSourceKind::Dash | DownloadSourceKind::Platform
@@ -451,11 +882,13 @@ fn enqueue_download_record(
                 .unwrap_or("video");
             ensure_video_extension(base_label, preset_container_ext(preset))
         } else {
-            raw_seg.to_string()
+            raw_seg
         };
 
     let safe_name = sanitize_filename(&chosen_raw);
-    let preliminary_category = if preset.is_audio_only() {
+    let preliminary_category = if kind == DownloadSourceKind::Torrent {
+        None
+    } else if preset.is_audio_only() {
         Some("music".to_string())
     } else if matches!(
         kind,
@@ -476,7 +909,9 @@ fn enqueue_download_record(
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or(safe_name);
 
-    let category_id = if preset.is_audio_only() {
+    let category_id = if kind == DownloadSourceKind::Torrent {
+        None
+    } else if preset.is_audio_only() {
         Some("music".to_string())
     } else if matches!(
         kind,
@@ -488,9 +923,19 @@ fn enqueue_download_record(
     };
 
     let mut headers_map = params.headers;
-    if !params.cookies.is_empty() && !headers_map.keys().any(|k| k.eq_ignore_ascii_case("cookie")) {
-        let cookie_pair_str: String = params
-            .cookies
+    if is_account_lock_site(&stored_url) {
+        headers_map.retain(|k, _| {
+            matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "user-agent" | "referer" | "accept-language"
+            )
+        });
+    } else if !params.cookies.is_empty()
+        && !headers_map.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
+    {
+        // C1: Keep strictly cookies matching target URL host/path and never lock-site cookies.
+        let filtered_cookies = filter_cookies_for_url(&params.cookies, &stored_url);
+        let cookie_pair_str: String = filtered_cookies
             .iter()
             .filter(|c| !c.name.trim().is_empty())
             .map(|c| format!("{}={}", c.name.trim(), c.value.trim()))
@@ -507,9 +952,12 @@ fn enqueue_download_record(
         serde_json::to_string(&headers_map).ok()
     };
 
+    let effective_queue_id = resolve_existing_queue_id(db, params.queue_id.as_deref());
+    let stop_seeding_default = is_torrent_stop_seeding_default(db);
+
     let id = db
         .insert_download(&NewDownload {
-            url: parsed.as_str().to_string(),
+            url: stored_url,
             final_url: None,
             page_url: params.page_url,
             source_kind: kind,
@@ -517,7 +965,7 @@ fn enqueue_download_record(
             filename: stored_name,
             save_path: safe_path.display().to_string(),
             category_id,
-            queue_id: Some("main".to_string()),
+            queue_id: Some(effective_queue_id),
             priority: 0,
             total_bytes: None,
             expected_size_estimated: matches!(
@@ -526,10 +974,12 @@ fn enqueue_download_record(
             ),
             etag: None,
             last_modified: None,
-            supports_range: false,
+            supports_range: kind == DownloadSourceKind::Torrent,
             format_preset: Some(preset.as_str().to_string()),
             format_selector: params.format_selector,
             headers_json,
+            torrent_stop_seeding: stop_seeding_default,
+            ..Default::default()
         })
         .map_err(|e| e.to_string())?;
 
@@ -578,6 +1028,7 @@ fn add_download_to_db(
             title: None,
             filename: None,
             source_kind: None,
+            queue_id: None,
             format_preset: format_preset.map(ToString::to_string),
             format_selector: None,
             headers: BTreeMap::new(),
@@ -605,9 +1056,21 @@ async fn probe_download_url(
     url: String,
     download_id: Option<i64>,
 ) -> Result<UrlProbeResult, String> {
-    let parsed = validate_download_url(url.trim()).map_err(|e| e.to_string())?;
+    let trimmed = url.trim();
+    let (validated, local_torrent) = if let Ok(v) = validate_download_or_magnet_url(trimmed) {
+        (v, false)
+    } else if let Some(p) = is_valid_local_torrent_path(trimmed) {
+        (p.display().to_string(), true)
+    } else {
+        return Err(format!("Invalid or disallowed download URL: {trimmed}"));
+    };
+
     let db_arc = Arc::clone(&state.db);
-    let (route, kind) = classify_download_route(parsed.as_str(), None);
+    let (route, kind) = if local_torrent {
+        (EngineRoute::Torrent, DownloadSourceKind::Torrent)
+    } else {
+        classify_download_route(&validated, None)
+    };
 
     let (raw_headers, stored_title) = {
         let guard = db_arc.lock().map_err(|e| e.to_string())?;
@@ -620,6 +1083,69 @@ async fn probe_download_url(
         }
     };
 
+    if route == EngineRoute::Torrent {
+        let src = match resolve_torrent_source(&validated).await {
+            Ok(s) => s,
+            Err(err) => {
+                return Ok(UrlProbeResult {
+                    route: "torrent",
+                    suggested_filename: sanitize_filename(
+                        stored_title.as_deref().unwrap_or("torrent"),
+                    ),
+                    category_id: Some("torrent".to_string()),
+                    title: stored_title,
+                    duration_secs: None,
+                    total_bytes: None,
+                    supports_range: true,
+                    content_type: None,
+                    is_drm: false,
+                    formats: Vec::new(),
+                    probe_error: Some(err),
+                    torrent_info: None,
+                });
+            }
+        };
+        let tm = Arc::clone(&state.torrent_manager);
+        return match tm.probe_torrent(src).await {
+            Ok(info) => Ok(UrlProbeResult {
+                route: "torrent",
+                suggested_filename: sanitize_filename(&info.name),
+                category_id: Some("torrent".to_string()),
+                title: Some(info.name.clone()),
+                duration_secs: None,
+                total_bytes: Some(info.total_bytes),
+                supports_range: true,
+                content_type: None,
+                is_drm: false,
+                formats: Vec::new(),
+                probe_error: None,
+                torrent_info: Some(info),
+            }),
+            Err(err) => {
+                let fallback_name = stored_title
+                    .clone()
+                    .or_else(|| extract_magnet_display_name(&validated))
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "torrent".to_string());
+                Ok(UrlProbeResult {
+                    route: "torrent",
+                    suggested_filename: sanitize_filename(&fallback_name),
+                    category_id: Some("torrent".to_string()),
+                    title: stored_title,
+                    duration_secs: None,
+                    total_bytes: None,
+                    supports_range: true,
+                    content_type: None,
+                    is_drm: false,
+                    formats: Vec::new(),
+                    probe_error: Some(err.to_string()),
+                    torrent_info: None,
+                })
+            }
+        };
+    }
+
+    let parsed = validate_download_url(&validated).map_err(|e| e.to_string())?;
     let url_seg = parsed
         .path_segments()
         .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
@@ -642,6 +1168,7 @@ async fn probe_download_url(
                     is_drm: false,
                     formats: Vec::new(),
                     probe_error: None,
+                    torrent_info: None,
                 })
             }
             Err(err) => {
@@ -659,6 +1186,7 @@ async fn probe_download_url(
                     is_drm: false,
                     formats: Vec::new(),
                     probe_error: Some(err.to_string()),
+                    torrent_info: None,
                 })
             }
         },
@@ -685,6 +1213,7 @@ async fn probe_download_url(
                         is_drm: false,
                         formats: Vec::new(),
                         probe_error: Some(err),
+                        torrent_info: None,
                     });
                 }
             };
@@ -703,17 +1232,23 @@ async fn probe_download_url(
                         is_drm: false,
                         formats: Vec::new(),
                         probe_error: Some(err),
+                        torrent_info: None,
                     });
                 }
             };
 
-            let netscape = netscape_cookies_from_ipc(&[], &raw_headers, parsed.as_str());
+            let protect_account = is_account_lock_site(parsed.as_str());
+            let netscape = if protect_account {
+                Vec::new()
+            } else {
+                netscape_cookies_from_ipc(&[], &raw_headers, parsed.as_str())
+            };
             let clean_headers: BTreeMap<String, String> = raw_headers
                 .into_iter()
                 .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
                 .collect();
             let temp_dir = std::env::temp_dir();
-            let cookie_guard = if !netscape.is_empty() {
+            let cookie_guard = if !protect_account && !netscape.is_empty() {
                 TempCookiesFile::create_in(&temp_dir, &netscape).ok()
             } else {
                 None
@@ -748,6 +1283,7 @@ async fn probe_download_url(
                         is_drm: info.is_drm,
                         formats: info.formats,
                         probe_error: None,
+                        torrent_info: None,
                     })
                 }
                 Err(err) => Ok(UrlProbeResult {
@@ -762,6 +1298,7 @@ async fn probe_download_url(
                     is_drm: false,
                     formats: Vec::new(),
                     probe_error: Some(err.to_string()),
+                    torrent_info: None,
                 }),
             }
         }
@@ -786,8 +1323,10 @@ async fn probe_download_url(
                 is_drm: false,
                 formats: Vec::new(),
                 probe_error: None,
+                torrent_info: None,
             })
         }
+        EngineRoute::Torrent => unreachable!("torrent route handled above"),
     }
 }
 
@@ -805,6 +1344,26 @@ fn confirm_and_start_download(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let raw_req_category = req
+            .category_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let selected_files_json = req
+            .torrent_selected_files
+            .as_ref()
+            .and_then(|files| serde_json::to_string(files).ok());
+        let stop_seeding = req
+            .torrent_stop_seeding
+            .unwrap_or_else(|| is_torrent_stop_seeding_default(&db));
+        let post_action_opt = req
+            .post_action
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            .map(|s| PostAction::from_str_opt(Some(s)).as_str());
+        let effective_queue_id = resolve_existing_queue_id(&db, req.queue_id.as_deref());
 
         if let Some(existing_id) = req.download_id {
             let existing = db
@@ -812,13 +1371,11 @@ fn confirm_and_start_download(
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "Download entry not found".to_string())?;
             let preset = resolve_effective_format_preset(&db, req.format_preset.as_deref());
-            let category_id = req
-                .category_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .or(existing.category_id);
+            let effective_raw_cat = raw_req_category.clone().or(existing.category_id.clone());
+            let db_category_id = normalize_db_category_id(effective_raw_cat.as_deref());
             let target_dir = explicit_dir
-                .unwrap_or_else(|| resolve_effective_download_dir(&db, category_id.as_deref()));
+                .clone()
+                .unwrap_or_else(|| resolve_effective_download_dir(&db, db_category_id.as_deref()));
             let raw_name = req
                 .filename
                 .as_deref()
@@ -832,15 +1389,26 @@ fn confirm_and_start_download(
                 .map(|f| f.to_string_lossy().into_owned())
                 .unwrap_or_else(|| sanitize_filename(raw_name));
 
-            db.update_download_before_start(
+            db.update_download_dialog_options(
                 existing_id,
-                &final_name,
-                &safe_path.display().to_string(),
-                category_id.as_deref(),
-                preset.as_str(),
-                req.format_selector.as_deref(),
+                &DownloadDialogUpdate {
+                    filename: &final_name,
+                    save_path: &safe_path.display().to_string(),
+                    category_id: db_category_id.as_deref(),
+                    queue_id: Some(&effective_queue_id),
+                    format_preset: preset.as_str(),
+                    format_selector: req.format_selector.as_deref(),
+                    max_connections_override: req.max_connections_override,
+                    post_action: post_action_opt,
+                    torrent_selected_files_json: selected_files_json.as_deref(),
+                    torrent_stop_seeding: stop_seeding,
+                },
             )
             .map_err(|e| e.to_string())?;
+
+            if let (Some(ref custom_dir), Some(ref cat)) = (&explicit_dir, &effective_raw_cat) {
+                let _ = db.set_category_last_dir(cat, &custom_dir.display().to_string());
+            }
 
             let dl = db
                 .get_download(existing_id)
@@ -861,6 +1429,7 @@ fn confirm_and_start_download(
                     title: None,
                     filename: req.filename.clone(),
                     source_kind: None,
+                    queue_id: Some(effective_queue_id.clone()),
                     format_preset: req.format_preset.clone(),
                     format_selector: req.format_selector.clone(),
                     headers: BTreeMap::new(),
@@ -868,23 +1437,33 @@ fn confirm_and_start_download(
                     subtitles: Vec::new(),
                 },
             )?;
-            if let Some(cat) = req
-                .category_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let _ = db.update_download_before_start(
-                    item.download.id,
-                    &item.download.filename,
-                    &item.download.save_path,
-                    Some(cat),
-                    &item.download.format_preset,
-                    item.download.format_selector.as_deref(),
-                );
-                if let Ok(Some(refreshed)) = db.get_download(item.download.id) {
-                    item.download = refreshed;
-                }
+            let effective_raw_cat = raw_req_category
+                .clone()
+                .or(item.download.category_id.clone());
+            let db_category_id = normalize_db_category_id(effective_raw_cat.as_deref());
+            db.update_download_dialog_options(
+                item.download.id,
+                &DownloadDialogUpdate {
+                    filename: &item.download.filename,
+                    save_path: &item.download.save_path,
+                    category_id: db_category_id.as_deref(),
+                    queue_id: Some(&effective_queue_id),
+                    format_preset: &item.download.format_preset,
+                    format_selector: item.download.format_selector.as_deref(),
+                    max_connections_override: req.max_connections_override,
+                    post_action: post_action_opt,
+                    torrent_selected_files_json: selected_files_json.as_deref(),
+                    torrent_stop_seeding: stop_seeding,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+
+            if let (Some(ref custom_dir), Some(ref cat)) = (&explicit_dir, &effective_raw_cat) {
+                let _ = db.set_category_last_dir(cat, &custom_dir.display().to_string());
+            }
+
+            if let Ok(Some(refreshed)) = db.get_download(item.download.id) {
+                item.download = refreshed;
             }
             item
         }
@@ -947,7 +1526,7 @@ fn stop_all_downloads(state: tauri::State<'_, AppState>) -> Result<usize, String
 }
 
 #[tauri::command]
-fn delete_download_entry(
+async fn delete_download_entry(
     state: tauri::State<'_, AppState>,
     id: i64,
     delete_file: Option<bool>,
@@ -960,30 +1539,75 @@ fn delete_download_entry(
     if let Ok(mut plans) = state.fast_video_plans.lock() {
         plans.remove(&id);
     }
+    if let Ok(mut refreshed) = state.refresh_resume_ids.lock() {
+        refreshed.remove(&id);
+    }
     if let Ok(mut pending) = state.pending_dialog.lock() {
         if pending.as_ref().and_then(|p| p.download_id) == Some(id) {
             *pending = None;
         }
     }
 
-    let save_path_opt = {
+    let (save_path_opt, is_torrent, protected_dirs) = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        let path_opt = db
-            .get_download(id)
-            .ok()
-            .flatten()
-            .map(|r| PathBuf::from(r.save_path));
+        let existing = db.get_download(id).ok().flatten();
+        let is_torrent = existing
+            .as_ref()
+            .is_some_and(|r| r.source_kind == DownloadSourceKind::Torrent);
+        let path_opt = existing.map(|r| PathBuf::from(r.save_path));
+        let mut protected = vec![
+            default_download_dir(),
+            resolve_effective_download_dir(&db, None),
+        ];
+        for cat in [
+            "video",
+            "compressed",
+            "documents",
+            "music",
+            "programs",
+            "torrent",
+        ] {
+            protected.push(resolve_effective_download_dir(&db, Some(cat)));
+            if let Ok(Some(last)) = db.get_category_last_dir(cat) {
+                protected.push(PathBuf::from(last));
+            }
+        }
         let deleted = db.delete_download(id).map_err(|e| e.to_string())?;
         if !deleted {
             return Ok(false);
         }
-        path_opt
+        (path_opt, is_torrent, protected)
     };
 
-    if delete_file == Some(true) {
+    // Wait briefly for the cancelled worker to release Windows file handles on `.hmdm.part`.
+    let wait_deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < wait_deadline {
+        let still_active = state
+            .active_jobs
+            .lock()
+            .ok()
+            .is_some_and(|jobs| jobs.contains_key(&id));
+        if !still_active {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let remove_disk = delete_file == Some(true);
+    if is_torrent {
+        let tm = Arc::clone(&state.torrent_manager);
+        let _ = tm.delete_download(id, remove_disk).await;
+    }
+
+    if remove_disk {
         if let Some(save_path) = save_path_opt {
             if save_path.is_file() {
                 let _ = std::fs::remove_file(&save_path);
+            } else if is_torrent
+                && save_path.is_dir()
+                && is_safe_torrent_dir_to_remove(&save_path, &protected_dirs)
+            {
+                let _ = std::fs::remove_dir_all(&save_path);
             }
             if let Ok(part) = part_path_for(&save_path) {
                 if part.is_file() {
@@ -1002,7 +1626,7 @@ fn start_or_resume_download(app: AppHandle, id: i64) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn pause_download(
+async fn pause_download(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     id: i64,
@@ -1017,6 +1641,18 @@ fn pause_download(
     } else {
         false
     };
+
+    let is_torrent = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.get_download(id).ok().flatten())
+        .is_some_and(|r| r.source_kind == DownloadSourceKind::Torrent);
+
+    if is_torrent {
+        let tm = Arc::clone(&state.torrent_manager);
+        let _ = tm.pause_download(id).await;
+    }
 
     if !signaled {
         if let Ok(db) = state.db.lock() {
@@ -1055,6 +1691,584 @@ fn open_download_folder(state: tauri::State<'_, AppState>, id: i64) -> Result<()
         PathBuf::from(rec.save_path)
     };
     toast::reveal_in_explorer(&save_path)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 v0.3 Tauri Commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_category_last_dir(
+    state: tauri::State<'_, AppState>,
+    category_id: String,
+) -> Result<Option<String>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_category_last_dir(category_id.trim())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_site_connection_limit(
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<Option<usize>, String> {
+    let Ok(parsed) = validate_download_url(url.trim()) else {
+        return Ok(None);
+    };
+    let Some(host) = parsed.host_str() else {
+        return Ok(None);
+    };
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_site_max_connections(host).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_site_connections(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<SiteConnectionRecord>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_site_connections().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_site_connection(state: tauri::State<'_, AppState>, host: String) -> Result<bool, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.clear_site_connection(&host).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn diagnose_browsers() -> Vec<browser_repair::BrowserDiagnostic> {
+    browser_repair::diagnose_browsers()
+}
+
+#[tauri::command]
+fn repair_browser_integration(
+    browser_id: Option<String>,
+) -> Result<Vec<browser_repair::BrowserDiagnostic>, String> {
+    browser_repair::repair_browser_integration(browser_id)
+}
+
+#[tauri::command]
+fn repair_all_browsers() -> Result<Vec<browser_repair::BrowserDiagnostic>, String> {
+    browser_repair::repair_browser_integration(None)
+}
+
+#[tauri::command]
+fn open_extension_folder() -> Result<String, String> {
+    browser_repair::open_extension_folder()
+}
+
+#[tauri::command]
+async fn probe_torrent(
+    state: tauri::State<'_, AppState>,
+    source: String,
+) -> Result<TorrentProbeInfo, String> {
+    let torrent_source = resolve_torrent_source(&source).await?;
+    let tm = Arc::clone(&state.torrent_manager);
+    tm.probe_torrent(torrent_source)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pick_torrent_file() -> Result<Option<String>, String> {
+    let picked = pick_torrent_file_native(None, "HMDM — Select BitTorrent File")?;
+    Ok(picked.map(|p| p.display().to_string()))
+}
+
+#[tauri::command]
+fn list_queues(state: tauri::State<'_, AppState>) -> Result<Vec<QueueRecord>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_queues().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_queue(
+    state: tauri::State<'_, AppState>,
+    mut queue: QueueRecord,
+) -> Result<QueueRecord, String> {
+    queue.id = queue.id.trim().to_string();
+    queue.name = queue.name.trim().to_string();
+    if queue.id.is_empty() {
+        return Err("Queue ID must not be empty".to_string());
+    }
+    if queue.name.is_empty() {
+        queue.name = queue.id.clone();
+    }
+    queue.max_concurrent = queue.max_concurrent.clamp(1, 20);
+    queue.retry_count = queue.retry_count.clamp(0, 50);
+    queue.days_mask &= 0x7f;
+
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.upsert_queue(&queue).map_err(|e| e.to_string())?;
+    let saved = db
+        .list_queues()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|q| q.id == queue.id)
+        .unwrap_or(queue);
+    Ok(saved)
+}
+
+#[tauri::command]
+fn delete_queue(state: tauri::State<'_, AppState>, queue_id: String) -> Result<bool, String> {
+    let trimmed = queue_id.trim();
+    if let Ok(mut stopped) = state.manual_stopped_queues.lock() {
+        stopped.remove(trimmed);
+    }
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_queue(trimmed).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn start_queue(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    queue_id: String,
+) -> Result<usize, String> {
+    let target_queue = queue_id.trim().to_string();
+    if let Ok(mut stopped) = state.manual_stopped_queues.lock() {
+        stopped.remove(&target_queue);
+    }
+
+    let ids_to_start = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let queue = db
+            .list_queues()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|q| q.id == target_queue)
+            .ok_or_else(|| format!("Queue not found: {target_queue}"))?;
+        let downloads = db.list_downloads().map_err(|e| e.to_string())?;
+        let global_max = read_max_concurrent_downloads(&db);
+
+        let mut active_global = 0usize;
+        let mut active_in_queue = 0usize;
+        let mut candidates: Vec<(i64, i64, i64)> = Vec::new();
+        for item in &downloads {
+            let dl = &item.download;
+            if dl.status == DownloadStatus::Downloading {
+                active_global += 1;
+                if dl.queue_id.as_deref().unwrap_or("main") == target_queue {
+                    active_in_queue += 1;
+                }
+            } else if matches!(dl.status, DownloadStatus::Queued | DownloadStatus::Paused)
+                && dl.queue_id.as_deref().unwrap_or("main") == target_queue
+            {
+                candidates.push((dl.priority, dl.created_at, dl.id));
+            }
+        }
+        // Higher priority first, then oldest created_at / lowest id first.
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let candidate_ids: Vec<i64> = candidates.into_iter().map(|(_, _, id)| id).collect();
+        let queue_selected = select_next_queued_ids(&queue, active_in_queue, &candidate_ids);
+        let global_slots = global_max.saturating_sub(active_global);
+        queue_selected
+            .into_iter()
+            .take(global_slots)
+            .collect::<Vec<i64>>()
+    };
+
+    let started = ids_to_start.len();
+    for id in ids_to_start {
+        spawn_download_job(&app, id, Vec::new());
+    }
+    Ok(started)
+}
+
+#[tauri::command]
+async fn stop_queue(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    queue_id: String,
+) -> Result<usize, String> {
+    let target_queue = queue_id.trim().to_string();
+    if let Ok(mut stopped) = state.manual_stopped_queues.lock() {
+        stopped.insert(target_queue.clone());
+    }
+
+    let targets: Vec<(i64, bool)> = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let downloads = db.list_downloads().map_err(|e| e.to_string())?;
+        downloads
+            .into_iter()
+            .filter(|item| {
+                item.download.status == DownloadStatus::Downloading
+                    && item.download.queue_id.as_deref().unwrap_or("main") == target_queue
+            })
+            .map(|item| {
+                (
+                    item.download.id,
+                    item.download.source_kind == DownloadSourceKind::Torrent,
+                )
+            })
+            .collect()
+    };
+
+    let mut stopped_count = 0usize;
+    for (id, is_torrent) in targets {
+        let signaled = if let Ok(jobs) = state.active_jobs.lock() {
+            if let Some(tx) = jobs.get(&id) {
+                let _ = tx.send(true);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_torrent {
+            let tm = Arc::clone(&state.torrent_manager);
+            let _ = tm.pause_download(id).await;
+        }
+        if !signaled {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.update_download_status(id, DownloadStatus::Paused, None, None);
+                emit_status_snapshot(&app, &db, id, ProgressSnapshot::default());
+            }
+        }
+        stopped_count += 1;
+    }
+    Ok(stopped_count)
+}
+
+#[tauri::command]
+fn detect_batch_sequence(url: String) -> Option<DetectedBatchSequence> {
+    detect_numeric_sequence(url.trim())
+}
+
+#[tauri::command]
+fn expand_batch_pattern_cmd(pattern: String) -> Result<Vec<String>, String> {
+    expand_batch_pattern(&pattern).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn smart_probe_batch(pattern: String) -> Result<SmartProbeResult, String> {
+    let wildcard = normalize_smart_probe_wildcard(&pattern)?;
+    smart_probe_padding(&wildcard, &BTreeMap::new())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn enqueue_batch_downloads(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    urls: Vec<String>,
+    save_dir: String,
+    queue_id: String,
+) -> Result<usize, String> {
+    let joined = urls.join("\n");
+    let valid_urls = parse_url_list(&joined);
+    if valid_urls.is_empty() {
+        return Err("No valid HTTP(S) or magnet URLs provided".to_string());
+    }
+
+    let explicit_dir = {
+        let trimmed = save_dir.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    };
+
+    let (inserted_ids, to_start) = {
+        let mut db = state.db.lock().map_err(|e| e.to_string())?;
+        let effective_queue_id = resolve_existing_queue_id(&db, Some(&queue_id));
+        let mut ids = Vec::with_capacity(valid_urls.len());
+        for url in valid_urls {
+            let item = enqueue_download_record(
+                &mut db,
+                explicit_dir.as_deref(),
+                EnqueueParams {
+                    url,
+                    page_url: None,
+                    title: None,
+                    filename: None,
+                    source_kind: None,
+                    queue_id: Some(effective_queue_id.clone()),
+                    format_preset: None,
+                    format_selector: None,
+                    headers: BTreeMap::new(),
+                    cookies: Vec::new(),
+                    subtitles: Vec::new(),
+                },
+            )?;
+            ids.push(item.download.id);
+        }
+
+        let manually_stopped = state
+            .manual_stopped_queues
+            .lock()
+            .ok()
+            .is_some_and(|s| s.contains(&effective_queue_id));
+        let start_ids = if manually_stopped {
+            Vec::new()
+        } else {
+            let queue = db
+                .list_queues()
+                .ok()
+                .and_then(|qs| qs.into_iter().find(|q| q.id == effective_queue_id));
+            let downloads = db.list_downloads().unwrap_or_default();
+            let global_max = read_max_concurrent_downloads(&db);
+            let active_global = downloads
+                .iter()
+                .filter(|d| d.download.status == DownloadStatus::Downloading)
+                .count();
+            let active_in_queue = downloads
+                .iter()
+                .filter(|d| {
+                    d.download.status == DownloadStatus::Downloading
+                        && d.download.queue_id.as_deref().unwrap_or("main") == effective_queue_id
+                })
+                .count();
+            let selected = match queue {
+                Some(ref q) => select_next_queued_ids(q, active_in_queue, &ids),
+                None => ids.iter().copied().take(global_max).collect(),
+            };
+            selected
+                .into_iter()
+                .take(global_max.saturating_sub(active_global))
+                .collect()
+        };
+
+        (ids, start_ids)
+    };
+
+    if let Some(&last_id) = inserted_ids.last() {
+        let _ = app.emit("hmdm://downloads-changed", last_id);
+    }
+    for id in to_start {
+        spawn_download_job(&app, id, Vec::new());
+    }
+    Ok(inserted_ids.len())
+}
+
+#[tauri::command]
+async fn crawl_site_links(url: String, depth: u8) -> Result<Vec<GrabbedLink>, String> {
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let req = GrabberRequest {
+        root_url: url.trim().to_string(),
+        max_depth: depth.min(2),
+        max_pages: 40,
+        allowed_extensions: Vec::new(),
+        same_origin_only: true,
+        headers: BTreeMap::new(),
+    };
+    run_site_crawler(req, cancel_rx)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn take_pending_page_links(state: tauri::State<'_, AppState>) -> Option<OpenPageLinksPayload> {
+    state
+        .pending_page_links
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+}
+
+#[tauri::command]
+fn refresh_download_link(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    new_url: String,
+) -> Result<(), String> {
+    let parsed = validate_download_url(new_url.trim()).map_err(|e| e.to_string())?;
+    {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let exists = db.get_download(id).map_err(|e| e.to_string())?.is_some();
+        if !exists {
+            return Err("Download entry not found".to_string());
+        }
+        db.refresh_download_link(id, parsed.as_str(), None)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Ok(mut refreshed) = state.refresh_resume_ids.lock() {
+        refreshed.insert(id);
+    }
+    let _ = app.emit("hmdm://downloads-changed", id);
+    spawn_download_job(&app, id, Vec::new());
+    Ok(())
+}
+
+#[tauri::command]
+fn set_download_post_action(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    action: Option<String>,
+) -> Result<(), String> {
+    let normalized = action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .map(|s| PostAction::from_str_opt(Some(s)).as_str());
+    {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.update_download_post_action(id, normalized)
+            .map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("hmdm://downloads-changed", id);
+    Ok(())
+}
+
+#[tauri::command]
+fn abort_scheduled_shutdown() -> Result<(), String> {
+    abort_system_shutdown()
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    toast::open_external_url(&url)
+}
+
+#[tauri::command]
+fn open_path_in_explorer(path: String) -> Result<(), String> {
+    toast::reveal_in_explorer(Path::new(path.trim()))
+}
+
+#[tauri::command]
+async fn run_media_tool(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    input_path: String,
+    mode: String,
+    preset: String,
+) -> Result<String, String> {
+    let input = PathBuf::from(input_path.trim());
+    if !input.is_file() {
+        return Err(format!("Input media file not found: {}", input.display()));
+    }
+
+    let db_arc = Arc::clone(&state.db);
+    let ffmpeg_exe = ensure_tool_ready(&app, &db_arc, "ffmpeg").await?;
+    let (args, output_path) = parse_media_tool_spec(&mode, &preset, &input)?;
+
+    let ffprobe_exe = ffmpeg_exe.with_file_name("ffprobe.exe");
+    let total_duration_secs = if ffprobe_exe.is_file() {
+        probe_media_codecs(&ffprobe_exe, &input)
+            .await
+            .ok()
+            .and_then(|info| info.duration_secs)
+    } else {
+        None
+    };
+
+    let job_num = state.next_media_job_id.fetch_add(1, Ordering::SeqCst);
+    let job_id = format!("media-{job_num}");
+    let task_job_id = job_id.clone();
+    let app_handle = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let _ = app_handle.emit(
+            "hmdm://media-tool-progress",
+            MediaToolProgressPayload {
+                job_id: task_job_id.clone(),
+                percent: 0.0,
+                status: "running".to_string(),
+                output_path: None,
+                error: None,
+            },
+        );
+
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<f64>();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let prog_app = app_handle.clone();
+        let prog_job_id = task_job_id.clone();
+        let forwarder = tokio::spawn(async move {
+            let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+            while let Some(pct) = prog_rx.recv().await {
+                if pct >= 100.0 || last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    last_emit = Instant::now();
+                    let _ = prog_app.emit(
+                        "hmdm://media-tool-progress",
+                        MediaToolProgressPayload {
+                            job_id: prog_job_id.clone(),
+                            percent: pct.clamp(0.0, 99.9),
+                            status: "running".to_string(),
+                            output_path: None,
+                            error: None,
+                        },
+                    );
+                }
+            }
+        });
+
+        let res = run_ffmpeg_tool(
+            &ffmpeg_exe,
+            &args,
+            total_duration_secs,
+            Some(prog_tx),
+            cancel_rx,
+        )
+        .await;
+        let _ = forwarder.await;
+
+        match res {
+            Ok(()) => {
+                let _ = app_handle.emit(
+                    "hmdm://media-tool-progress",
+                    MediaToolProgressPayload {
+                        job_id: task_job_id,
+                        percent: 100.0,
+                        status: "completed".to_string(),
+                        output_path: Some(output_path.display().to_string()),
+                        error: None,
+                    },
+                );
+            }
+            Err(err) => {
+                let _ = app_handle.emit(
+                    "hmdm://media-tool-progress",
+                    MediaToolProgressPayload {
+                        job_id: task_job_id,
+                        percent: 0.0,
+                        status: "failed".to_string(),
+                        output_path: None,
+                        error: Some(err.to_string()),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(job_id)
+}
+
+#[tauri::command]
+fn show_main_window(app: AppHandle) {
+    show_or_create_main_window(&app);
+}
+
+#[tauri::command]
+fn toggle_mini_window(app: AppHandle) -> Result<bool, String> {
+    if let Some(mini) = app.get_webview_window("mini") {
+        let _ = mini.close();
+        return Ok(false);
+    }
+
+    WebviewWindowBuilder::new(
+        &app,
+        "mini",
+        tauri::WebviewUrl::App("index.html?view=mini".into()),
+    )
+    .title("HMDM Mini")
+    .inner_size(340.0, 126.0)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .build()
+    .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn redact_url_for_report(raw: &str) -> String {
@@ -1356,6 +2570,8 @@ struct ProgressSnapshot<'a> {
     segments: Vec<SegmentInput>,
     segment_speeds: Vec<f64>,
     phase: Option<&'a str>,
+    peers_live: Option<usize>,
+    upload_speed_bps: Option<f64>,
 }
 
 fn emit_status_snapshot(app: &AppHandle, db: &Database, id: i64, snap: ProgressSnapshot<'_>) {
@@ -1374,6 +2590,8 @@ fn emit_status_snapshot(app: &AppHandle, db: &Database, id: i64, snap: ProgressS
                 phase: snap.phase.map(str::to_string),
                 error_code: rec.error_code,
                 error_message: rec.error_message,
+                peers_live: snap.peers_live,
+                upload_speed_bps: snap.upload_speed_bps,
             },
         );
     }
@@ -1407,53 +2625,80 @@ fn decrypt_headers_map(db: &Database, download_id: i64) -> BTreeMap<String, Stri
     BTreeMap::new()
 }
 
+fn filter_cookies_for_url(cookies: &[IpcCookie], target_url: &str) -> Vec<IpcCookie> {
+    cookies
+        .iter()
+        .filter(|c| {
+            !c.name.trim().is_empty()
+                && cookie_matches_url(
+                    &c.domain,
+                    &c.path,
+                    c.secure,
+                    c.include_subdomains,
+                    target_url,
+                )
+        })
+        .cloned()
+        .collect()
+}
+
+fn is_safe_torrent_dir_to_remove(candidate: &Path, protected_dirs: &[PathBuf]) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    };
+    let cand = norm(candidate);
+    if cand.is_empty() || cand.len() <= 3 {
+        return false;
+    }
+    // Must be strictly deeper than every protected download root (never equal or an ancestor).
+    !protected_dirs.iter().any(|root| {
+        let r = norm(root);
+        !r.is_empty() && (cand == r || r.starts_with(&format!("{cand}\\")))
+    })
+}
+
+fn build_probe_cache_key(url: &str, filtered_cookies: &[IpcCookie]) -> String {
+    let mut pairs: Vec<String> = filtered_cookies
+        .iter()
+        .map(|c| format!("{}={}", c.name.trim(), c.value.trim()))
+        .collect();
+    pairs.sort();
+    let material = format!("{}\n{}", url.trim(), pairs.join(";"));
+    sha256_hex(material.as_bytes())
+}
+
 fn netscape_cookies_from_ipc(
     cookies: &[IpcCookie],
     headers: &BTreeMap<String, String>,
     url: &str,
 ) -> Vec<NetscapeCookie> {
-    if !cookies.is_empty() {
-        return cookies
-            .iter()
+    if is_account_lock_site(url) {
+        return Vec::new();
+    }
+    let matched = filter_cookies_for_url(cookies, url);
+    if !matched.is_empty() {
+        return matched
+            .into_iter()
             .map(|c| NetscapeCookie {
-                domain: c.domain.clone(),
+                domain: c.domain,
                 include_subdomains: c.include_subdomains,
-                path: c.path.clone(),
+                path: c.path,
                 secure: c.secure,
                 expires_at: c.expires_at,
-                name: c.name.clone(),
-                value: c.value.clone(),
+                name: c.name,
+                value: c.value,
             })
             .collect();
     }
 
-    let cookie_hdr = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-        .map(|(_, v)| v.as_str());
-    let Some(raw) = cookie_hdr else {
-        return Vec::new();
-    };
-    let Ok(parsed) = validate_download_url(url) else {
-        return Vec::new();
-    };
-    let Some(host) = parsed.host_str() else {
-        return Vec::new();
-    };
-    raw.split(';')
-        .filter_map(|pair| {
-            let (name, value) = pair.trim().split_once('=')?;
-            Some(NetscapeCookie {
-                domain: format!(".{host}"),
-                include_subdomains: true,
-                path: "/".to_string(),
-                secure: parsed.scheme() == "https",
-                expires_at: 1_900_000_000,
-                name: name.trim().to_string(),
-                value: value.trim().to_string(),
-            })
-        })
-        .collect()
+    // Never rewrite cross-domain merged cookies onto another host; only parse a stored
+    // Cookie header when it was already captured for this exact non-lock URL host.
+    let _ = headers;
+    Vec::new()
 }
 
 fn pump_lines<R: AsyncRead + Unpin + Send + 'static>(reader: R, tx: mpsc::UnboundedSender<String>) {
@@ -1564,7 +2809,12 @@ async fn execute_yt_dlp_worker(
         })?;
         decrypt_headers_map(&guard, rec.id)
     };
-    let netscape = netscape_cookies_from_ipc(cookies, &raw_headers, &rec.url);
+    let protect_account = is_account_lock_site(&rec.url);
+    let netscape = if protect_account {
+        Vec::new()
+    } else {
+        netscape_cookies_from_ipc(cookies, &raw_headers, &rec.url)
+    };
     let headers: BTreeMap<String, String> = raw_headers
         .into_iter()
         .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
@@ -1585,9 +2835,10 @@ async fn execute_yt_dlp_worker(
     let mut use_cookies_file = false;
     let mut updated_on_failure = false;
     for _attempt in 0..3 {
-        let _cookie_guard = if use_cookies_file && !netscape.is_empty() {
+        let _cookie_guard = if !protect_account && use_cookies_file && !netscape.is_empty() {
+            // H2: Always store ephemeral Netscape cookie jars in OS temp dir (never synced Downloads).
             Some(
-                TempCookiesFile::create_in(save_dir, &netscape)
+                TempCookiesFile::create_in(&std::env::temp_dir(), &netscape)
                     .map_err(|e| (DownloadStatus::Failed, "COOKIE_ERR", e.to_string()))?,
             )
         } else {
@@ -2074,6 +3325,7 @@ async fn execute_fast_video_worker(
                             segments: evt.segments,
                             segment_speeds: evt.segment_speeds,
                             phase: if all_done { Some("muxing") } else { None },
+                            ..Default::default()
                         },
                     );
                 }
@@ -2136,11 +3388,179 @@ async fn execute_fast_video_worker(
     }
 }
 
+async fn execute_torrent_worker(
+    app: &AppHandle,
+    db_arc: &Arc<Mutex<Database>>,
+    torrent_manager: &Arc<TorrentManager>,
+    rec: &DownloadRecord,
+    cancel_rx: &watch::Receiver<bool>,
+) -> Result<(), (DownloadStatus, &'static str, String)> {
+    let source = resolve_torrent_source(&rec.url)
+        .await
+        .map_err(|e| (DownloadStatus::Failed, "TORRENT_SOURCE_ERROR", e))?;
+
+    let save_path = PathBuf::from(&rec.save_path);
+    let save_dir = if save_path.is_dir() {
+        save_path.clone()
+    } else {
+        save_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    };
+    std::fs::create_dir_all(&save_dir)
+        .map_err(|e| (DownloadStatus::Failed, "IO_ERROR", e.to_string()))?;
+
+    let _sleep_guard = SleepInhibitorGuard::acquire()
+        .map_err(|e| (DownloadStatus::Failed, "PREFLIGHT_FAILED", e.to_string()))?;
+
+    let selected_indices: Option<Vec<usize>> = rec
+        .torrent_selected_files_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Vec<usize>>(raw).ok())
+        .filter(|v| !v.is_empty());
+    let stop_seeding = rec.torrent_stop_seeding;
+
+    if let Ok(guard) = db_arc.lock() {
+        let _ = guard.update_download_status(rec.id, DownloadStatus::Downloading, None, None);
+        emit_status_snapshot(app, &guard, rec.id, ProgressSnapshot::default());
+    }
+
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<TorrentProgressEvent>();
+    let app_for_prog = app.clone();
+    let db_for_prog = Arc::clone(db_arc);
+    let selected_json_clone = rec.torrent_selected_files_json.clone();
+    let forwarder = tokio::spawn(async move {
+        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+        let mut hash_saved = false;
+        while let Some(evt) = prog_rx.recv().await {
+            if evt.finished || last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                last_emit = Instant::now();
+                let remaining = evt.total_bytes.saturating_sub(evt.downloaded_bytes);
+                let eta = if evt.finished {
+                    Some(0)
+                } else if evt.download_speed_bps > 1.0 {
+                    Some((remaining as f64 / evt.download_speed_bps).ceil() as u64)
+                } else {
+                    None
+                };
+                if let Ok(guard) = db_for_prog.lock() {
+                    if !hash_saved && !evt.info_hash.is_empty() {
+                        let _ = guard.update_download_torrent_meta(
+                            evt.download_id,
+                            &evt.info_hash,
+                            selected_json_clone.as_deref(),
+                            stop_seeding,
+                        );
+                        hash_saved = true;
+                    }
+                    let _ = guard.update_download_progress_direct(
+                        evt.download_id,
+                        evt.downloaded_bytes as i64,
+                        (evt.total_bytes > 0).then_some(evt.total_bytes as i64),
+                    );
+                    emit_status_snapshot(
+                        &app_for_prog,
+                        &guard,
+                        evt.download_id,
+                        ProgressSnapshot {
+                            speed: Some(evt.download_speed_bps),
+                            eta,
+                            peers_live: Some(evt.peers_live),
+                            upload_speed_bps: Some(evt.upload_speed_bps),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+    });
+
+    let res = torrent_manager
+        .start_torrent(
+            rec.id,
+            source,
+            save_dir.clone(),
+            selected_indices,
+            stop_seeding,
+            prog_tx,
+            cancel_rx.clone(),
+        )
+        .await;
+    let _ = forwarder.await;
+
+    match res {
+        Ok(probe_info) => {
+            // C2: Always resolve inside the torrent's dedicated isolated subfolder — never shared Downloads root.
+            let isolated_dir = probe_info
+                .output_dir
+                .clone()
+                .unwrap_or_else(|| save_dir.join(sanitize_filename(&probe_info.name)));
+            let resolved_path = if probe_info.files.len() == 1 {
+                let candidate = isolated_dir.join(&probe_info.files[0].path);
+                if candidate.is_file() {
+                    candidate
+                } else {
+                    isolated_dir.join(&probe_info.name)
+                }
+            } else {
+                isolated_dir
+            };
+
+            if resolved_path.is_file() {
+                let motw_url = if validate_download_url(&rec.url).is_ok() {
+                    rec.url.clone()
+                } else if let Some(ref page) = rec.page_url {
+                    if validate_download_url(page).is_ok() {
+                        page.clone()
+                    } else {
+                        format!("https://bittorrent.invalid/{}", probe_info.info_hash)
+                    }
+                } else {
+                    format!("https://bittorrent.invalid/{}", probe_info.info_hash)
+                };
+                let _ = apply_mark_of_the_web(&resolved_path, &motw_url, rec.page_url.as_deref());
+            }
+
+            if let Ok(guard) = db_arc.lock() {
+                let final_name = sanitize_filename(&probe_info.name);
+                let total_i64 = i64::try_from(probe_info.total_bytes).ok();
+                let _ = guard.update_download_torrent_meta(
+                    rec.id,
+                    &probe_info.info_hash,
+                    rec.torrent_selected_files_json.as_deref(),
+                    stop_seeding,
+                );
+                let _ = guard.update_download_metadata(
+                    rec.id,
+                    None,
+                    &final_name,
+                    &resolved_path.display().to_string(),
+                    total_i64,
+                    false,
+                    None,
+                    None,
+                    true,
+                );
+                if let Some(bytes_i64) = total_i64 {
+                    let _ =
+                        guard.update_download_progress_direct(rec.id, bytes_i64, Some(bytes_i64));
+                }
+            }
+            Ok(())
+        }
+        Err(TorrentError::Paused) => Err((DownloadStatus::Paused, "PAUSED", String::new())),
+        Err(err) => Err((DownloadStatus::Failed, "TORRENT_ERROR", err.to_string())),
+    }
+}
+
 fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>) {
     let state = app.state::<AppState>();
     let db_arc = Arc::clone(&state.db);
     let active_jobs_arc = Arc::clone(&state.active_jobs);
     let fast_video_plans_arc = Arc::clone(&state.fast_video_plans);
+    let torrent_manager_arc = Arc::clone(&state.torrent_manager);
+    let refresh_resume_ids_arc = Arc::clone(&state.refresh_resume_ids);
 
     let mut cancel_rx = {
         let Ok(mut jobs) = active_jobs_arc.lock() else {
@@ -2192,6 +3612,7 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                                         segments: evt.segments,
                                         segment_speeds: evt.segment_speeds,
                                         phase: None,
+                                        ..Default::default()
                                     },
                                 );
                             }
@@ -2199,22 +3620,41 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                     }
                 });
 
-                let (max_connections, speed_limit_bps, mut headers) = db_arc
+                let (default_conns, speed_limit_bps, debrid_timeout_secs, mut headers) = db_arc
                     .lock()
                     .map(|guard| {
                         let (conns, limit) = read_http_settings(&guard);
+                        let timeout = read_debrid_timeout_secs(&guard);
                         let hdrs = decrypt_headers_map(&guard, rec.id);
-                        (conns, limit, hdrs)
+                        (conns, limit, timeout, hdrs)
                     })
-                    .unwrap_or_else(|_| (16, None, BTreeMap::new()));
+                    .unwrap_or_else(|_| (16, None, 120, BTreeMap::new()));
+                let max_connections = rec
+                    .max_connections_override
+                    .map(|v| v.clamp(1, 32) as usize)
+                    .unwrap_or(default_conns);
+                let refresh_resume = refresh_resume_ids_arc
+                    .lock()
+                    .ok()
+                    .is_some_and(|mut set| set.remove(&download_id));
+
                 if let Some(ref page) = rec.page_url {
                     if !headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
                         headers.insert("Referer".to_string(), page.clone());
                     }
                 }
-                if !cookies.is_empty() && !headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
+                if is_account_lock_site(&rec.url) {
+                    headers.retain(|k, _| {
+                        matches!(
+                            k.trim().to_ascii_lowercase().as_str(),
+                            "user-agent" | "referer" | "accept-language"
+                        )
+                    });
+                } else if !cookies.is_empty()
+                    && !headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
                 {
-                    let cookie_pair: String = cookies
+                    let filtered_cookies = filter_cookies_for_url(&cookies, &rec.url);
+                    let cookie_pair: String = filtered_cookies
                         .iter()
                         .filter(|c| !c.name.trim().is_empty())
                         .map(|c| format!("{}={}", c.name.trim(), c.value.trim()))
@@ -2237,6 +3677,8 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                     HttpEngineConfig {
                         segment_count: max_connections,
                         speed_limit_bps,
+                        response_header_timeout: Duration::from_secs(debrid_timeout_secs),
+                        refresh_resume,
                         ..HttpEngineConfig::default()
                     },
                     cancel_rx.clone(),
@@ -2250,8 +3692,35 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                     Err(HttpEngineError::Paused) => {
                         Err((DownloadStatus::Paused, "PAUSED", String::new()))
                     }
+                    Err(HttpEngineError::PermanentHttp {
+                        status: 404,
+                        reason,
+                        downloaded_zero: true,
+                    }) => Err((
+                        DownloadStatus::Failed,
+                        "ONE_TIME_LINK_404",
+                        format!("HTTP 404: {reason}"),
+                    )),
+                    Err(HttpEngineError::PermanentHttp {
+                        status: 410,
+                        reason,
+                        downloaded_zero: true,
+                    }) => Err((
+                        DownloadStatus::Failed,
+                        "ONE_TIME_LINK_410",
+                        format!("HTTP 410: {reason}"),
+                    )),
+                    Err(HttpEngineError::PermanentHttp { status, reason, .. }) => Err((
+                        DownloadStatus::Failed,
+                        "HTTP_PERMANENT",
+                        format!("HTTP {status}: {reason}"),
+                    )),
+                    Err(HttpEngineError::RefreshContentMismatch { reason }) => {
+                        Err((DownloadStatus::NeedsRefresh, "REFRESH_MISMATCH", reason))
+                    }
                     Err(HttpEngineError::BlockedOrExpired { status, reason }) => {
-                        if resolve_verified_tool(&db_arc, "yt-dlp").is_ok()
+                        if rec.downloaded_bytes == 0
+                            && resolve_verified_tool(&db_arc, "yt-dlp").is_ok()
                             && resolve_verified_tool(&db_arc, "deno").is_ok()
                             && resolve_verified_tool(&db_arc, "ffmpeg").is_ok()
                         {
@@ -2296,13 +3765,18 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                             .lock()
                             .map(|g| decrypt_headers_map(&g, rec.id))
                             .unwrap_or_default();
-                        let netscape = netscape_cookies_from_ipc(&cookies, &raw_headers, &rec.url);
+                        let protect_account = is_account_lock_site(&rec.url);
+                        let netscape = if protect_account {
+                            Vec::new()
+                        } else {
+                            netscape_cookies_from_ipc(&cookies, &raw_headers, &rec.url)
+                        };
                         let clean_headers: BTreeMap<String, String> = raw_headers
                             .into_iter()
                             .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
                             .collect();
                         let temp_dir = std::env::temp_dir();
-                        let cookie_guard = if !netscape.is_empty() {
+                        let cookie_guard = if !protect_account && !netscape.is_empty() {
                             TempCookiesFile::create_in(&temp_dir, &netscape).ok()
                         } else {
                             None
@@ -2406,9 +3880,13 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
             EngineRoute::M3u8Dl => {
                 execute_m3u8_worker(&app_handle, &db_arc, &rec, &mut cancel_rx).await
             }
+            EngineRoute::Torrent => {
+                execute_torrent_worker(&app_handle, &db_arc, &torrent_manager_arc, &rec, &cancel_rx)
+                    .await
+            }
         };
 
-        if let Ok(guard) = db_arc.lock() {
+        let completed_post: Option<(DownloadRecord, bool)> = if let Ok(guard) = db_arc.lock() {
             match outcome {
                 Ok(()) => {
                     if let Ok(mut map) = fast_video_plans_arc.lock() {
@@ -2431,6 +3909,21 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                             },
                         );
                         notify_completion(&app_handle, &guard, &updated);
+                        let av_enabled = is_av_scan_enabled(&guard);
+                        if av_enabled {
+                            let _ = guard.update_av_scan_result(download_id, "pending", None);
+                            let _ = app_handle.emit(
+                                "hmdm://av-scan-updated",
+                                AvScanUpdatedPayload {
+                                    download_id,
+                                    status: "pending".to_string(),
+                                    detail: None,
+                                },
+                            );
+                        }
+                        Some((updated, av_enabled))
+                    } else {
+                        None
                     }
                 }
                 Err((DownloadStatus::Paused, _, _)) => {
@@ -2446,6 +3939,7 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                         download_id,
                         ProgressSnapshot::default(),
                     );
+                    None
                 }
                 Err((status, code, msg)) => {
                     let clean_msg = redact_log_line(&msg);
@@ -2461,6 +3955,65 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                         download_id,
                         ProgressSnapshot::default(),
                     );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some((completed_rec, av_enabled)) = completed_post {
+            if av_enabled {
+                let scan_app = app_handle.clone();
+                let scan_db = Arc::clone(&db_arc);
+                let scan_path = PathBuf::from(&completed_rec.save_path);
+                tauri::async_runtime::spawn(async move {
+                    let outcome = scan_file_with_defender(&scan_path).await;
+                    let (status_str, detail) = match outcome {
+                        AvScanOutcome::Clean => ("clean", None),
+                        AvScanOutcome::ThreatDetected { detail } => {
+                            ("threat_detected", Some(detail))
+                        }
+                        AvScanOutcome::Skipped { reason } => ("skipped", Some(reason)),
+                        AvScanOutcome::Error { detail } => ("error", Some(detail)),
+                    };
+                    if let Ok(db) = scan_db.lock() {
+                        let _ =
+                            db.update_av_scan_result(download_id, status_str, detail.as_deref());
+                    }
+                    let _ = scan_app.emit(
+                        "hmdm://av-scan-updated",
+                        AvScanUpdatedPayload {
+                            download_id,
+                            status: status_str.to_string(),
+                            detail,
+                        },
+                    );
+                });
+            }
+
+            let action = PostAction::from_str_opt(completed_rec.post_action.as_deref());
+            match action {
+                PostAction::None => {}
+                PostAction::OpenFile => {
+                    let _ = toast::open_file_default_app(Path::new(&completed_rec.save_path));
+                }
+                PostAction::OpenFolder => {
+                    let _ = toast::reveal_in_explorer(Path::new(&completed_rec.save_path));
+                }
+                PostAction::Lock | PostAction::Sleep | PostAction::Hibernate => {
+                    let _ = execute_system_power_action(action, 0);
+                }
+                PostAction::Shutdown => {
+                    if execute_system_power_action(PostAction::Shutdown, 30).is_ok() {
+                        let _ = app_handle.emit(
+                            "hmdm://shutdown-countdown",
+                            ShutdownCountdownPayload {
+                                seconds: 30,
+                                reason: completed_rec.filename.clone(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -2598,6 +4151,429 @@ fn run_install_tools_cli() -> i32 {
     })
 }
 
+async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcResponse {
+    match req {
+        IpcRequest::Ping => IpcResponse::Pong,
+        IpcRequest::ShowMain => {
+            let h = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                show_or_create_main_window(&h);
+            });
+            IpcResponse::Pong
+        }
+        IpcRequest::Hello { source, tab_url } => {
+            let state = app_handle.state::<AppState>();
+            let id = state.next_event_id.fetch_add(1, Ordering::SeqCst);
+            let payload = IpcEventPayload {
+                id,
+                source: source.clone(),
+                tab_url,
+                timestamp_ms: now_millis(),
+            };
+            if let Ok(mut guard) = state.recent_ipc_events.lock() {
+                push_recent_ipc_event(&mut guard, payload.clone());
+            }
+            let _ = app_handle.emit("hmdm://ipc-message", payload);
+            let h = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                show_or_create_main_window(&h);
+            });
+            IpcResponse::Ack {
+                app: "HMDM".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                message: format!("Connected to HMDM (source: {source})"),
+            }
+        }
+        IpcRequest::EnqueueDownload {
+            url,
+            page_url,
+            title,
+            filename,
+            source_kind,
+            format_preset,
+            format_selector,
+            headers,
+            cookies,
+            subtitles,
+            one_click,
+        } => {
+            let state = app_handle.state::<AppState>();
+            let (record_res, should_autostart) = {
+                let Ok(mut db_guard) = state.db.lock() else {
+                    return IpcResponse::Error {
+                        message: "Database lock unavailable".to_string(),
+                    };
+                };
+                let auto = one_click.unwrap_or_else(|| is_one_click_enabled(&db_guard));
+                let res = enqueue_download_record(
+                    &mut db_guard,
+                    None,
+                    EnqueueParams {
+                        url,
+                        page_url,
+                        title,
+                        filename,
+                        source_kind,
+                        queue_id: None,
+                        format_preset,
+                        format_selector,
+                        headers,
+                        cookies: cookies.clone(),
+                        subtitles,
+                    },
+                );
+                (res, auto)
+            };
+
+            match record_res {
+                Ok(inserted) => {
+                    let dl_id = inserted.download.id;
+                    let _ = app_handle.emit("hmdm://downloads-changed", dl_id);
+                    if should_autostart {
+                        spawn_download_job(&app_handle, dl_id, cookies);
+                    } else {
+                        let dialog_payload = OpenDownloadDialogPayload {
+                            download_id: Some(dl_id),
+                            url: inserted.download.url.clone(),
+                            page_url: inserted.download.page_url.clone(),
+                            title: inserted.download.title.clone(),
+                            filename: Some(inserted.download.filename.clone()),
+                            source_kind: Some(inserted.download.source_kind),
+                        };
+                        if let Ok(mut pending) = state.pending_dialog.lock() {
+                            *pending = Some(dialog_payload.clone());
+                        }
+                        let h = app_handle.clone();
+                        let _ = app_handle.run_on_main_thread(move || {
+                            show_or_create_main_window(&h);
+                            let _ = h.emit("hmdm://open-download-dialog", &dialog_payload);
+                        });
+                    }
+                    IpcResponse::DownloadAccepted {
+                        download_id: dl_id,
+                        filename: inserted.download.filename,
+                        source_kind: inserted.download.source_kind,
+                    }
+                }
+                Err(err) => IpcResponse::Error { message: err },
+            }
+        }
+        IpcRequest::ProbeMedia {
+            url,
+            page_url,
+            headers,
+            cookies,
+        } => {
+            let trimmed = url.trim().to_string();
+            let state = app_handle.state::<AppState>();
+            let probe_cache = Arc::clone(&state.probe_cache);
+            let db_arc = Arc::clone(&state.db);
+
+            let parsed = match validate_download_url(&trimmed) {
+                Ok(u) => u,
+                Err(err) => {
+                    return IpcResponse::ProbeResult {
+                        title: None,
+                        is_drm: false,
+                        formats: Vec::new(),
+                        direct_size: None,
+                        error: Some(err.to_string()),
+                    };
+                }
+            };
+
+            let protect_account = is_account_lock_site(parsed.as_str());
+            let matched_cookies = if protect_account {
+                Vec::new()
+            } else {
+                filter_cookies_for_url(&cookies, parsed.as_str())
+            };
+            // M5: Key cache by URL + filtered cookie fingerprint so auth contexts never leak.
+            let cache_key = build_probe_cache_key(parsed.as_str(), &matched_cookies);
+
+            if let Ok(mut cache) = probe_cache.lock() {
+                cache.retain(|_, (ts, _)| ts.elapsed() < PROBE_CACHE_TTL);
+                if let Some((_, cached_resp)) = cache.get(&cache_key) {
+                    return cached_resp.clone();
+                }
+            }
+
+            let (route, _) = classify_download_route(parsed.as_str(), None);
+            let cacheable = matches!(route, EngineRoute::YtDlp | EngineRoute::RustHttp);
+            let resp = match route {
+                EngineRoute::YtDlp => {
+                    let yt_exe = match ensure_tool_ready(&app_handle, &db_arc, "yt-dlp").await {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return IpcResponse::ProbeResult {
+                                title: None,
+                                is_drm: false,
+                                formats: Vec::new(),
+                                direct_size: None,
+                                error: Some(err),
+                            };
+                        }
+                    };
+                    let deno_exe = match ensure_tool_ready(&app_handle, &db_arc, "deno").await {
+                        Ok(p) => p,
+                        Err(err) => {
+                            return IpcResponse::ProbeResult {
+                                title: None,
+                                is_drm: false,
+                                formats: Vec::new(),
+                                direct_size: None,
+                                error: Some(err),
+                            };
+                        }
+                    };
+
+                    let netscape = if protect_account {
+                        Vec::new()
+                    } else {
+                        netscape_cookies_from_ipc(&matched_cookies, &headers, parsed.as_str())
+                    };
+                    let clean_headers: BTreeMap<String, String> = headers
+                        .into_iter()
+                        .filter(|(k, _)| {
+                            if protect_account {
+                                matches!(
+                                    k.trim().to_ascii_lowercase().as_str(),
+                                    "user-agent" | "referer" | "accept-language"
+                                )
+                            } else {
+                                !k.eq_ignore_ascii_case("cookie")
+                            }
+                        })
+                        .collect();
+                    let temp_dir = std::env::temp_dir();
+                    let cookie_guard = if !protect_account && !netscape.is_empty() {
+                        TempCookiesFile::create_in(&temp_dir, &netscape).ok()
+                    } else {
+                        None
+                    };
+
+                    match probe_yt_dlp_formats(
+                        parsed.as_str(),
+                        &deno_exe,
+                        &yt_exe,
+                        cookie_guard.as_ref().map(|c| c.path()),
+                        &clean_headers,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok(info) => {
+                            let formats = info
+                                .formats
+                                .into_iter()
+                                .map(|f| IpcMediaFormat {
+                                    id: f.id,
+                                    label: f.label,
+                                    container: f.container,
+                                    height: f.height,
+                                    fps: f.fps.map(|v| v.round() as u32),
+                                    vcodec: f.vcodec,
+                                    acodec: f.acodec,
+                                    filesize_bytes: f.filesize_bytes,
+                                    is_audio_only: f.is_audio_only,
+                                    yt_dlp_selector: f.yt_dlp_selector,
+                                })
+                                .collect();
+                            IpcResponse::ProbeResult {
+                                title: Some(info.title),
+                                is_drm: info.is_drm,
+                                formats,
+                                direct_size: None,
+                                error: None,
+                            }
+                        }
+                        Err(err) => IpcResponse::ProbeResult {
+                            title: None,
+                            is_drm: false,
+                            formats: Vec::new(),
+                            direct_size: None,
+                            error: Some(err.to_string()),
+                        },
+                    }
+                }
+                EngineRoute::RustHttp => {
+                    match probe_direct_url(parsed.as_str(), &headers, false).await {
+                        Ok(p) => IpcResponse::ProbeResult {
+                            title: Some(p.filename),
+                            is_drm: false,
+                            formats: Vec::new(),
+                            direct_size: p.total_bytes,
+                            error: None,
+                        },
+                        Err(err) => IpcResponse::ProbeResult {
+                            title: None,
+                            is_drm: false,
+                            formats: Vec::new(),
+                            direct_size: None,
+                            error: Some(err.to_string()),
+                        },
+                    }
+                }
+                EngineRoute::M3u8Dl | EngineRoute::Torrent => IpcResponse::ProbeResult {
+                    title: page_url,
+                    is_drm: false,
+                    formats: Vec::new(),
+                    direct_size: None,
+                    error: None,
+                },
+            };
+
+            if cacheable && matches!(&resp, IpcResponse::ProbeResult { error: None, .. }) {
+                if let Ok(mut cache) = probe_cache.lock() {
+                    cache.retain(|_, (ts, _)| ts.elapsed() < PROBE_CACHE_TTL);
+                    if cache.len() >= MAX_PROBE_CACHE_ENTRIES {
+                        if let Some(oldest_key) = cache
+                            .iter()
+                            .min_by_key(|(_, (ts, _))| *ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            cache.remove(&oldest_key);
+                        }
+                    }
+                    cache.insert(cache_key, (Instant::now(), resp.clone()));
+                }
+            }
+
+            resp
+        }
+        IpcRequest::OpenPageLinks {
+            page_url,
+            page_title,
+            links,
+        } => {
+            let converted = convert_ipc_page_links(links);
+            let count = converted.len();
+            let safe_page_url = validate_download_url(page_url.trim())
+                .map(|u| u.as_str().to_string())
+                .unwrap_or_else(|_| page_url.trim().to_string());
+            let payload = OpenPageLinksPayload {
+                page_url: safe_page_url,
+                page_title,
+                links: converted,
+            };
+
+            let state = app_handle.state::<AppState>();
+            if let Ok(mut pending) = state.pending_page_links.lock() {
+                *pending = Some(payload.clone());
+            }
+            let h = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                show_or_create_main_window(&h);
+                let _ = h.emit("hmdm://open-page-links", &payload);
+            });
+            IpcResponse::PageLinksAccepted { count }
+        }
+    }
+}
+
+async fn run_scheduler_tick(app_handle: &AppHandle) {
+    let state = app_handle.state::<AppState>();
+    let (queues, downloads, global_max) = {
+        let Ok(db) = state.db.lock() else { return };
+        let Ok(qs) = db.list_queues() else { return };
+        let Ok(dls) = db.list_downloads() else {
+            return;
+        };
+        let gmax = read_max_concurrent_downloads(&db);
+        (qs, dls, gmax)
+    };
+
+    let manual_stopped: HashSet<String> = state
+        .manual_stopped_queues
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let (weekday_bit, now_minutes) = current_local_weekday_bit_and_minutes();
+
+    let db_active_global = downloads
+        .iter()
+        .filter(|d| d.download.status == DownloadStatus::Downloading)
+        .count();
+    let jobs_active_global = state.active_jobs.lock().map(|j| j.len()).unwrap_or(0);
+    let mut global_active = db_active_global.max(jobs_active_global);
+
+    let mut ids_to_start: Vec<i64> = Vec::new();
+    let mut ids_to_pause: Vec<(i64, bool)> = Vec::new();
+
+    for queue in &queues {
+        if !queue.schedule_enabled || manual_stopped.contains(&queue.id) {
+            continue;
+        }
+        if is_within_schedule_window(weekday_bit, now_minutes, queue) {
+            let active_in_queue = downloads
+                .iter()
+                .filter(|d| {
+                    d.download.status == DownloadStatus::Downloading
+                        && d.download.queue_id.as_deref().unwrap_or("main") == queue.id
+                })
+                .count();
+            let mut queued_candidates: Vec<(i64, i64, i64)> = downloads
+                .iter()
+                .filter(|d| {
+                    d.download.status == DownloadStatus::Queued
+                        && d.download.queue_id.as_deref().unwrap_or("main") == queue.id
+                })
+                .map(|d| (d.download.priority, d.download.created_at, d.download.id))
+                .collect();
+            queued_candidates.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let queued_ids: Vec<i64> = queued_candidates.into_iter().map(|(_, _, id)| id).collect();
+            let per_queue = select_next_queued_ids(queue, active_in_queue, &queued_ids);
+            let global_budget = global_max.saturating_sub(global_active);
+            for id in per_queue.into_iter().take(global_budget) {
+                ids_to_start.push(id);
+                global_active += 1;
+            }
+        } else {
+            for item in &downloads {
+                if item.download.status == DownloadStatus::Downloading
+                    && item.download.queue_id.as_deref().unwrap_or("main") == queue.id
+                {
+                    ids_to_pause.push((
+                        item.download.id,
+                        item.download.source_kind == DownloadSourceKind::Torrent,
+                    ));
+                }
+            }
+        }
+    }
+
+    for (id, is_torrent) in ids_to_pause {
+        let signaled = if let Ok(jobs) = state.active_jobs.lock() {
+            if let Some(tx) = jobs.get(&id) {
+                let _ = tx.send(true);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if is_torrent {
+            let tm = Arc::clone(&state.torrent_manager);
+            let _ = tm.pause_download(id).await;
+        }
+        if !signaled {
+            if let Ok(db) = state.db.lock() {
+                let _ = db.update_download_status(id, DownloadStatus::Paused, None, None);
+                emit_status_snapshot(app_handle, &db, id, ProgressSnapshot::default());
+            }
+        }
+    }
+
+    for id in ids_to_start {
+        spawn_download_job(app_handle, id, Vec::new());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if std::env::args().any(|arg| arg == "--install-tools") {
@@ -2619,6 +4595,7 @@ pub fn run() {
         None => Database::open_in_memory().expect("in-memory SQLite DB"),
     };
     let _ = db.reset_interrupted_downloads();
+    let _ = sweep_stale_cookie_files(&std::env::temp_dir());
 
     let app_state = AppState {
         info: AppInfo {
@@ -2638,6 +4615,12 @@ pub fn run() {
         pending_dialog: Mutex::new(None),
         tools_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         tools_bootstrap: Arc::new(Mutex::new(ToolsBootstrapState::default())),
+        torrent_manager: Arc::new(TorrentManager::new(default_download_dir())),
+        probe_cache: Arc::new(Mutex::new(HashMap::new())),
+        pending_page_links: Mutex::new(None),
+        refresh_resume_ids: Arc::new(Mutex::new(HashSet::new())),
+        manual_stopped_queues: Arc::new(Mutex::new(HashSet::new())),
+        next_media_job_id: AtomicU64::new(1),
     };
 
     let app = tauri::Builder::default()
@@ -2668,7 +4651,36 @@ pub fn run() {
             stop_all_downloads,
             open_download_file,
             open_download_folder,
-            get_diagnostic_report
+            get_diagnostic_report,
+            get_category_last_dir,
+            get_site_connection_limit,
+            list_site_connections,
+            clear_site_connection,
+            diagnose_browsers,
+            repair_browser_integration,
+            repair_all_browsers,
+            open_extension_folder,
+            probe_torrent,
+            pick_torrent_file,
+            list_queues,
+            upsert_queue,
+            delete_queue,
+            start_queue,
+            stop_queue,
+            detect_batch_sequence,
+            expand_batch_pattern_cmd,
+            smart_probe_batch,
+            enqueue_batch_downloads,
+            crawl_site_links,
+            take_pending_page_links,
+            refresh_download_link,
+            set_download_post_action,
+            abort_scheduled_shutdown,
+            open_external_url,
+            open_path_in_explorer,
+            run_media_tool,
+            show_main_window,
+            toggle_mini_window
         ])
         .setup(move |app| {
             if start_minimized {
@@ -2687,6 +4699,18 @@ pub fn run() {
                         break;
                     }
                     let _ = sync_managed_tools_locked(&bootstrap_handle, false).await;
+                }
+            });
+
+            let scheduler_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(SCHEDULER_TICK_SECS)).await;
+                    let state = scheduler_handle.state::<AppState>();
+                    if state.quitting.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    run_scheduler_tick(&scheduler_handle).await;
                 }
             });
 
@@ -2735,111 +4759,9 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let pipe_for_server = pipe_name.clone();
             let server = tauri::async_runtime::block_on(async move {
-                PipeServer::start(pipe_for_server, move |req| match req {
-                    IpcRequest::Ping => IpcResponse::Pong,
-                    IpcRequest::ShowMain => {
-                        let h = app_handle.clone();
-                        let _ = app_handle.run_on_main_thread(move || {
-                            show_or_create_main_window(&h);
-                        });
-                        IpcResponse::Pong
-                    }
-                    IpcRequest::Hello { source, tab_url } => {
-                        let state = app_handle.state::<AppState>();
-                        let id = state.next_event_id.fetch_add(1, Ordering::SeqCst);
-                        let payload = IpcEventPayload {
-                            id,
-                            source: source.clone(),
-                            tab_url,
-                            timestamp_ms: now_millis(),
-                        };
-                        if let Ok(mut guard) = state.recent_ipc_events.lock() {
-                            push_recent_ipc_event(&mut guard, payload.clone());
-                        }
-                        let _ = app_handle.emit("hmdm://ipc-message", payload);
-                        let h = app_handle.clone();
-                        let _ = app_handle.run_on_main_thread(move || {
-                            show_or_create_main_window(&h);
-                        });
-                        IpcResponse::Ack {
-                            app: "HMDM".to_string(),
-                            version: env!("CARGO_PKG_VERSION").to_string(),
-                            message: format!("Connected to HMDM (source: {source})"),
-                        }
-                    }
-                    IpcRequest::EnqueueDownload {
-                        url,
-                        page_url,
-                        title,
-                        filename,
-                        source_kind,
-                        format_preset,
-                        headers,
-                        cookies,
-                        subtitles,
-                        one_click,
-                    } => {
-                        let state = app_handle.state::<AppState>();
-                        let (record_res, should_autostart) = {
-                            let Ok(mut db_guard) = state.db.lock() else {
-                                return IpcResponse::Error {
-                                    message: "Database lock unavailable".to_string(),
-                                };
-                            };
-                            let auto = one_click.unwrap_or_else(|| is_one_click_enabled(&db_guard));
-                            let res = enqueue_download_record(
-                                &mut db_guard,
-                                None,
-                                EnqueueParams {
-                                    url,
-                                    page_url,
-                                    title,
-                                    filename,
-                                    source_kind,
-                                    format_preset,
-                                    format_selector: None,
-                                    headers,
-                                    cookies: cookies.clone(),
-                                    subtitles,
-                                },
-                            );
-                            (res, auto)
-                        };
-
-                        match record_res {
-                            Ok(inserted) => {
-                                let dl_id = inserted.download.id;
-                                let _ = app_handle.emit("hmdm://downloads-changed", dl_id);
-                                if should_autostart {
-                                    spawn_download_job(&app_handle, dl_id, cookies);
-                                } else {
-                                    let dialog_payload = OpenDownloadDialogPayload {
-                                        download_id: Some(dl_id),
-                                        url: inserted.download.url.clone(),
-                                        page_url: inserted.download.page_url.clone(),
-                                        title: inserted.download.title.clone(),
-                                        filename: Some(inserted.download.filename.clone()),
-                                        source_kind: Some(inserted.download.source_kind),
-                                    };
-                                    if let Ok(mut pending) = state.pending_dialog.lock() {
-                                        *pending = Some(dialog_payload.clone());
-                                    }
-                                    let h = app_handle.clone();
-                                    let _ = app_handle.run_on_main_thread(move || {
-                                        show_or_create_main_window(&h);
-                                        let _ =
-                                            h.emit("hmdm://open-download-dialog", &dialog_payload);
-                                    });
-                                }
-                                IpcResponse::DownloadAccepted {
-                                    download_id: dl_id,
-                                    filename: inserted.download.filename,
-                                    source_kind: inserted.download.source_kind,
-                                }
-                            }
-                            Err(err) => IpcResponse::Error { message: err },
-                        }
-                    }
+                PipeServer::start_async(pipe_for_server, move |req| {
+                    let h = app_handle.clone();
+                    async move { handle_ipc_request(h, req).await }
                 })
             });
 
@@ -2990,18 +4912,39 @@ mod tests {
                 title: Some("حلقة 1 & التحدي".to_string()),
                 filename: None,
                 source_kind: None,
+                queue_id: None,
                 format_preset: Some("mp4_1080p".to_string()),
                 format_selector: None,
                 headers,
-                cookies: vec![IpcCookie {
-                    domain: ".cinema.example.com".to_string(),
-                    include_subdomains: true,
-                    path: "/".to_string(),
-                    secure: true,
-                    expires_at: 1_900_000_000,
-                    name: "SID".to_string(),
-                    value: "super_secret_sid".to_string(),
-                }],
+                cookies: vec![
+                    IpcCookie {
+                        domain: ".cdn.example.com".to_string(),
+                        include_subdomains: true,
+                        path: "/".to_string(),
+                        secure: true,
+                        expires_at: 1_900_000_000,
+                        name: "SID".to_string(),
+                        value: "super_secret_sid".to_string(),
+                    },
+                    IpcCookie {
+                        domain: ".cinema.example.com".to_string(),
+                        include_subdomains: true,
+                        path: "/".to_string(),
+                        secure: true,
+                        expires_at: 1_900_000_000,
+                        name: "CROSS".to_string(),
+                        value: "must_not_leak".to_string(),
+                    },
+                    IpcCookie {
+                        domain: ".instagram.com".to_string(),
+                        include_subdomains: true,
+                        path: "/".to_string(),
+                        secure: true,
+                        expires_at: 1_900_000_000,
+                        name: "IGSID".to_string(),
+                        value: "ig_must_not_leak".to_string(),
+                    },
+                ],
                 subtitles: vec![IpcSubtitle {
                     url: "https://cdn.example.com/subs/ar.vtt".to_string(),
                     language: Some("ar".to_string()),
@@ -3020,6 +4963,8 @@ mod tests {
             .unwrap()
             .expect("headers should be DPAPI encrypted");
         assert!(decrypted.contains("super_secret_sid"));
+        assert!(!decrypted.contains("must_not_leak"));
+        assert!(!decrypted.contains("ig_must_not_leak"));
 
         let info = AppInfo {
             name: "HMDM".to_string(),
@@ -3078,5 +5023,133 @@ mod tests {
         db.set_setting_json("speed_limit_bps", &serde_json::json!(0))
             .unwrap();
         assert_eq!(read_http_settings(&db), (1, None));
+    }
+
+    #[test]
+    fn normalize_smart_probe_wildcard_handles_star_brackets_and_numbers() {
+        assert_eq!(
+            normalize_smart_probe_wildcard("https://cdn.example.com/lec-*.mp4").unwrap(),
+            "https://cdn.example.com/lec-*.mp4"
+        );
+        assert_eq!(
+            normalize_smart_probe_wildcard("https://cdn.example.com/lec-[001-010].mp4").unwrap(),
+            "https://cdn.example.com/lec-*.mp4"
+        );
+        assert_eq!(
+            normalize_smart_probe_wildcard("https://cdn.example.com/lec-007.mp4").unwrap(),
+            "https://cdn.example.com/lec-*.mp4"
+        );
+        assert_eq!(
+            normalize_smart_probe_wildcard("http://[::1]:8080/ch-[01-05].zip").unwrap(),
+            "http://[::1]:8080/ch-*.zip"
+        );
+        assert!(normalize_smart_probe_wildcard("https://cdn.example.com/a-*-*.mp4").is_err());
+        assert!(normalize_smart_probe_wildcard("https://cdn.example.com/nodigits.mp4").is_err());
+    }
+
+    #[test]
+    fn open_external_url_command_rejects_unsafe_schemes() {
+        assert!(open_external_url("javascript:alert(1)".to_string()).is_err());
+        assert!(open_external_url("file:///C:/Windows/win.ini".to_string()).is_err());
+        assert!(open_external_url("cmd.exe".to_string()).is_err());
+    }
+
+    #[test]
+    fn enqueue_download_record_handles_magnet_uri_and_fk_safe_category() {
+        let mut db = Database::open_in_memory().expect("in-memory DB");
+        let base_dir = Path::new(r"C:\Users\Test\Downloads\HMDM");
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu+24.04+Desktop.iso";
+
+        let inserted = enqueue_download_record(
+            &mut db,
+            Some(base_dir),
+            EnqueueParams {
+                url: magnet.to_string(),
+                page_url: None,
+                title: None,
+                filename: None,
+                source_kind: None,
+                queue_id: Some("nonexistent_queue".to_string()),
+                format_preset: None,
+                format_selector: None,
+                headers: BTreeMap::new(),
+                cookies: Vec::new(),
+                subtitles: Vec::new(),
+            },
+        )
+        .expect("magnet URI must persist cleanly");
+
+        assert_eq!(inserted.download.source_kind, DownloadSourceKind::Torrent);
+        assert_eq!(inserted.download.filename, "Ubuntu 24.04 Desktop.iso");
+        assert_eq!(inserted.download.queue_id.as_deref(), Some("main"));
+        assert!(inserted.download.torrent_stop_seeding);
+        assert_eq!(inserted.download.category_id, None);
+    }
+
+    #[test]
+    fn convert_ipc_page_links_sanitizes_deduplicates_and_classifies() {
+        let converted = convert_ipc_page_links(vec![
+            IpcPageLink {
+                url: "javascript:void(0)".to_string(),
+                filename: None,
+                text: None,
+                tag: Some("a".to_string()),
+                ext: None,
+            },
+            IpcPageLink {
+                url: "https://example.com/files/lecture_01.pdf".to_string(),
+                filename: None,
+                text: Some("Lecture 1".to_string()),
+                tag: Some("a".to_string()),
+                ext: None,
+            },
+            IpcPageLink {
+                url: "https://example.com/files/lecture_01.pdf".to_string(),
+                filename: Some("dup.pdf".to_string()),
+                text: None,
+                tag: None,
+                ext: Some("pdf".to_string()),
+            },
+            IpcPageLink {
+                url: "https://example.com/media/clip.mp4".to_string(),
+                filename: Some("clip.mp4".to_string()),
+                text: None,
+                tag: Some("video".to_string()),
+                ext: Some(".MP4".to_string()),
+            },
+        ]);
+        assert_eq!(converted.len(), 2);
+        assert_eq!(converted[0].filename, "lecture_01.pdf");
+        assert_eq!(converted[0].extension, "pdf");
+        assert_eq!(converted[0].category, "documents");
+        assert_eq!(converted[1].extension, "mp4");
+        assert_eq!(converted[1].category, "video");
+    }
+
+    #[test]
+    fn parse_media_tool_spec_accepts_frontend_and_snake_case_presets() {
+        let base = std::env::temp_dir().join(format!("hmdm_media_spec_{}", std::process::id()));
+        let input = base.join("sample.mkv");
+
+        let (args1, out1) =
+            parse_media_tool_spec("convert", "mp4_h264", &input).expect("frontend mp4_h264");
+        assert!(out1.ends_with("sample_converted.mp4"));
+        assert!(args1.iter().any(|a| a == "libx264"));
+
+        let (args2, out2) = parse_media_tool_spec("convert", "mp3_192k", &input).expect("mp3_192k");
+        assert!(out2.ends_with("sample_converted.mp3"));
+        assert!(args2.iter().any(|a| a == "libmp3lame"));
+
+        let (args3, out3) = parse_media_tool_spec("compress", "whatsapp_720p", &input)
+            .expect("frontend whatsapp_720p");
+        assert!(out3.ends_with("sample_compressed.mp4"));
+        assert!(args3.iter().any(|a| a == "30"));
+
+        let (_args4, out4) = parse_media_tool_spec("compress", "balanced_crf28", &input)
+            .expect("snake_case balanced_crf28");
+        assert!(out4.ends_with("sample_compressed.mp4"));
+
+        assert!(parse_media_tool_spec("convert", "unknown", &input).is_err());
+        assert!(parse_media_tool_spec("invalid", "mp4_h264", &input).is_err());
     }
 }

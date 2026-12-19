@@ -86,9 +86,39 @@ fn to_wide_null(path: &Path) -> Vec<u16> {
         .collect()
 }
 
+pub fn is_potentially_executable_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe"
+            | "msi"
+            | "msix"
+            | "appx"
+            | "bat"
+            | "cmd"
+            | "ps1"
+            | "vbs"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "scr"
+            | "pif"
+            | "com"
+            | "lnk"
+            | "url"
+            | "reg"
+            | "hta"
+    )
+}
+
 pub fn open_file_default_app(path: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("Downloaded file not found: {}", path.display()));
+    }
+    if is_potentially_executable_path(path) {
+        return reveal_in_explorer(path);
     }
     let wide = to_wide_null(path);
     // SAFETY: `wide` is null-terminated UTF-16 pointing to an existing regular file on disk.
@@ -173,6 +203,35 @@ pub fn open_folder_in_explorer(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let parsed = core_engine::security::validate_download_url(url.trim())
+        .map_err(|e| format!("Refused to open unsafe URL: {e}"))?;
+    let wide: Vec<u16> = parsed
+        .as_str()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is null-terminated UTF-16 strictly validated as http:// or https://.
+    let res = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res.0 as isize) <= 32 {
+        return Err(format!(
+            "Windows failed to open URL (code {}): {}",
+            res.0 as isize,
+            parsed.as_str()
+        ));
+    }
+    Ok(())
+}
+
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     match resolve_reveal_target(path)? {
         RevealTarget::OpenDirectory(dir) => open_folder_in_explorer(&dir),
@@ -244,5 +303,44 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_external_url_rejects_dangerous_schemes_and_executables() {
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32/cmd.exe",
+            "cmd.exe",
+            "cmd.exe /c calc",
+            "ftp://example.com/archive.zip",
+            "data:text/html,<script>alert(1)</script>",
+            "ms-msdt:/id PCWDiagnostic",
+            "--exec=calc.exe",
+            "https://example.com/a b",
+        ] {
+            assert!(
+                open_external_url(bad).is_err(),
+                "expected open_external_url to reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn executable_extensions_are_flagged_for_safe_reveal() {
+        assert!(is_potentially_executable_path(Path::new(
+            r"C:\Dl\setup.exe"
+        )));
+        assert!(is_potentially_executable_path(Path::new(r"C:\Dl\link.LNK")));
+        assert!(is_potentially_executable_path(Path::new(
+            r"C:\Dl\script.ps1"
+        )));
+        assert!(is_potentially_executable_path(Path::new(r"C:\Dl\site.url")));
+        assert!(!is_potentially_executable_path(Path::new(
+            r"C:\Dl\movie.mp4"
+        )));
+        assert!(!is_potentially_executable_path(Path::new(
+            r"C:\Dl\notes.pdf"
+        )));
     }
 }

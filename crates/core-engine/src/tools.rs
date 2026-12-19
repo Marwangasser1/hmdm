@@ -87,6 +87,12 @@ impl ToolsManifest {
     }
 }
 
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
 pub fn compute_sha256_file(path: &Path) -> Result<String, ToolError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -143,8 +149,15 @@ pub fn tool_install_dir(base_dir: &Path, tool_name: &str, version: &str) -> Path
     base_dir.join(tool_name).join(version)
 }
 
+pub fn resolve_tools_base_dir(
+    exe_dir: Option<&Path>,
+    local_appdata: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    crate::db::resolve_data_root(exe_dir, local_appdata).map(|root| root.join("tools"))
+}
+
 pub fn default_tools_base_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("HMDM").join("tools"))
+    crate::db::current_data_root().map(|root| root.join("tools"))
 }
 
 fn now_nanos() -> u128 {
@@ -370,6 +383,12 @@ pub fn inspect_tools_status(
 }
 
 pub fn build_platform_http_client() -> Result<reqwest::Client, ToolError> {
+    build_platform_http_client_with_connect_timeout(std::time::Duration::from_secs(20))
+}
+
+pub fn build_platform_http_client_with_connect_timeout(
+    connect_timeout: std::time::Duration,
+) -> Result<reqwest::Client, ToolError> {
     // ADR-002 locks pure-Rust `ring` crypto (instead of `aws-lc-rs`) to avoid CMake/NASM build friction on Windows.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
@@ -381,6 +400,7 @@ pub fn build_platform_http_client() -> Result<reqwest::Client, ToolError> {
 
     reqwest::Client::builder()
         .use_preconfigured_tls(tls)
+        .connect_timeout(connect_timeout)
         .user_agent(concat!("HMDM/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| ToolError::Http(format!("HTTP client init failed: {e}")))
@@ -1069,6 +1089,31 @@ mod tests {
         assert_eq!(
             resolved,
             PathBuf::from(r"C:\Users\Test\AppData\Local\HMDM\tools\yt-dlp\2026.12.06")
+        );
+    }
+
+    #[test]
+    fn resolve_tools_base_dir_switches_between_portable_and_standard_modes() {
+        let dir = tempdir().expect("tempdir");
+        let exe_dir = dir.path().join("HMDM Portable");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+        let local = std::ffi::OsString::from(r"C:\Users\Test\AppData\Local");
+
+        // Standard mode: %LOCALAPPDATA%\HMDM\tools
+        assert_eq!(
+            resolve_tools_base_dir(Some(&exe_dir), Some(local.as_os_str())),
+            Some(PathBuf::from(r"C:\Users\Test\AppData\Local\HMDM\tools"))
+        );
+
+        // Portable mode: portable.flag beside hmdm.exe -> <exe_dir>\data\tools
+        std::fs::write(exe_dir.join(crate::db::PORTABLE_FLAG_FILE), b"").expect("portable.flag");
+        assert_eq!(
+            resolve_tools_base_dir(Some(&exe_dir), Some(local.as_os_str())),
+            Some(exe_dir.join("data").join("tools"))
+        );
+        assert_eq!(
+            resolve_tools_base_dir(Some(&exe_dir), None),
+            Some(exe_dir.join("data").join("tools"))
         );
     }
 

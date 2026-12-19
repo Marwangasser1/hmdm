@@ -2,11 +2,11 @@ use std::io::{self, ErrorKind};
 use std::time::Duration;
 
 use core_engine::ipc::{read_frame, resolve_pipe_name, write_frame, IpcRequest, IpcResponse};
-use core_engine::pipe::send_pipe_request;
+use core_engine::pipe::{send_pipe_request_with_timeout, DEFAULT_PIPE_READ_TIMEOUT};
 use nmh_bridge::{resolve_app_exe, spawn_detached_breakaway};
 
 async fn forward_with_auto_wake(pipe_name: &str, req: &IpcRequest) -> IpcResponse {
-    match send_pipe_request(pipe_name, req).await {
+    match send_pipe_request_with_timeout(pipe_name, req, DEFAULT_PIPE_READ_TIMEOUT).await {
         Ok(resp) => return resp,
         Err(core_engine::ipc::IpcError::Io(e)) if e.kind() == ErrorKind::NotFound => {}
         Err(err) => {
@@ -27,6 +27,7 @@ async fn forward_with_auto_wake(pipe_name: &str, req: &IpcRequest) -> IpcRespons
     let app_exe = resolve_app_exe(&current_exe);
     let wake_args: &[&str] = match req {
         IpcRequest::Ping
+        | IpcRequest::ProbeMedia { .. }
         | IpcRequest::EnqueueDownload {
             one_click: Some(true),
             ..
@@ -41,7 +42,7 @@ async fn forward_with_auto_wake(pipe_name: &str, req: &IpcRequest) -> IpcRespons
 
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        match send_pipe_request(pipe_name, req).await {
+        match send_pipe_request_with_timeout(pipe_name, req, DEFAULT_PIPE_READ_TIMEOUT).await {
             Ok(resp) => return resp,
             Err(core_engine::ipc::IpcError::Io(e)) if e.kind() == ErrorKind::NotFound => continue,
             Err(err) => {

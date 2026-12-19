@@ -130,12 +130,91 @@ INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES
     ('auto_update_tools', 'true', 0);
 "#;
 
+const SCHEMA_V4_SQL: &str = r#"
+ALTER TABLE downloads ADD COLUMN max_connections_override INTEGER;
+ALTER TABLE downloads ADD COLUMN post_action TEXT;
+ALTER TABLE downloads ADD COLUMN av_scan_status TEXT;
+ALTER TABLE downloads ADD COLUMN av_scan_detail TEXT;
+ALTER TABLE downloads ADD COLUMN torrent_info_hash TEXT;
+ALTER TABLE downloads ADD COLUMN torrent_selected_files_json TEXT;
+ALTER TABLE downloads ADD COLUMN torrent_stop_seeding INTEGER NOT NULL DEFAULT 1;
+
+ALTER TABLE queues ADD COLUMN days_mask INTEGER NOT NULL DEFAULT 127;
+ALTER TABLE queues ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 3;
+ALTER TABLE queues ADD COLUMN move_failed_to_end INTEGER NOT NULL DEFAULT 1;
+
+CREATE TABLE IF NOT EXISTS site_connections (
+    host TEXT PRIMARY KEY,
+    max_connections INTEGER NOT NULL,
+    consecutive_ok INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS category_dirs (
+    category_id TEXT PRIMARY KEY,
+    last_dir TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES
+    ('density', '"comfortable"', 0),
+    ('av_scan_enabled', 'true', 0),
+    ('torrent_stop_seeding_default', 'true', 0),
+    ('debrid_slow_timeout_secs', '120', 0),
+    ('compat_h264_aac', 'true', 0),
+    ('browser_fallback_on_404_410', 'true', 0),
+    ('mini_window_enabled', 'false', 0);
+"#;
+
+/// File name that switches HMDM into Portable mode when placed beside `hmdm.exe`.
+pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
+
+/// Site-memory caps are clamped to this range.
+pub const SITE_MIN_CONNECTIONS: usize = 1;
+pub const SITE_MAX_CONNECTIONS: usize = 32;
+/// Once a relaxed cap reaches this value the host is considered healthy and the cap is removed.
+pub const SITE_UNCAPPED_THRESHOLD: usize = 16;
+/// Consecutive clean completions required before a cap is relaxed by one.
+pub const SITE_RELAX_AFTER_OK: i64 = 3;
+
 const DOWNLOAD_SELECT_COLUMNS: &str =
     "id, url, final_url, page_url, source_kind, title, filename, save_path,
     category_id, queue_id, priority, status, total_bytes,
     expected_size_estimated, downloaded_bytes, etag, last_modified,
     supports_range, format_preset, attempts, error_code, error_message, created_at, completed_at,
-    format_selector";
+    format_selector, max_connections_override, post_action, av_scan_status, av_scan_detail,
+    torrent_info_hash, torrent_selected_files_json, torrent_stop_seeding";
+
+const QUEUE_SELECT_COLUMNS: &str =
+    "id, name, max_concurrent, schedule_enabled, start_time, stop_time,
+    post_action, days_mask, retry_count, move_failed_to_end";
+
+/// Resolves the HMDM data root (SQLite DB + managed tools).
+///
+/// Portable mode: when `exe_dir` contains `portable.flag`, data lives in `<exe_dir>\data`.
+/// Installed mode: `%LOCALAPPDATA%\HMDM`.
+pub fn resolve_data_root(
+    exe_dir: Option<&Path>,
+    local_appdata: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir {
+        if dir.join(PORTABLE_FLAG_FILE).is_file() {
+            return Some(dir.join("data"));
+        }
+    }
+    local_appdata
+        .filter(|p| !p.is_empty())
+        .map(|p| PathBuf::from(p).join("HMDM"))
+}
+
+/// [`resolve_data_root`] for the running process (`current_exe` + `%LOCALAPPDATA%`).
+pub fn current_data_root() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let local = std::env::var_os("LOCALAPPDATA");
+    resolve_data_root(exe_dir.as_deref(), local.as_deref())
+}
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -151,22 +230,25 @@ pub enum DbError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DownloadSourceKind {
+    #[default]
     Direct,
     Hls,
     Dash,
     Platform,
+    Torrent,
 }
 
 impl DownloadSourceKind {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Direct => "direct",
             Self::Hls => "hls",
             Self::Dash => "dash",
             Self::Platform => "platform",
+            Self::Torrent => "torrent",
         }
     }
 
@@ -176,6 +258,7 @@ impl DownloadSourceKind {
             "hls" => Ok(Self::Hls),
             "dash" => Ok(Self::Dash),
             "platform" => Ok(Self::Platform),
+            "torrent" => Ok(Self::Torrent),
             other => Err(rusqlite::Error::FromSqlConversionFailure(
                 0,
                 rusqlite::types::Type::Text,
@@ -320,6 +403,54 @@ pub struct NewDownload {
     #[serde(default)]
     pub format_selector: Option<String>,
     pub headers_json: Option<String>,
+    /// Per-download connection cap chosen in the dialog (`None` = global setting).
+    #[serde(default)]
+    pub max_connections_override: Option<i64>,
+    /// Action after completion (e.g. `shutdown`, `sleep`, `hibernate`, `exit`).
+    #[serde(default)]
+    pub post_action: Option<String>,
+    #[serde(default)]
+    pub torrent_info_hash: Option<String>,
+    /// JSON array of selected torrent file indices (e.g. `[0,2]`; `None` = all files).
+    #[serde(default)]
+    pub torrent_selected_files_json: Option<String>,
+    /// Pause the swarm at 100% (ON by default).
+    #[serde(default = "default_true")]
+    pub torrent_stop_seeding: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for NewDownload {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            final_url: None,
+            page_url: None,
+            source_kind: DownloadSourceKind::Direct,
+            title: None,
+            filename: String::new(),
+            save_path: String::new(),
+            category_id: None,
+            queue_id: None,
+            priority: 0,
+            total_bytes: None,
+            expected_size_estimated: false,
+            etag: None,
+            last_modified: None,
+            supports_range: false,
+            format_preset: None,
+            format_selector: None,
+            headers_json: None,
+            max_connections_override: None,
+            post_action: None,
+            torrent_info_hash: None,
+            torrent_selected_files_json: None,
+            torrent_stop_seeding: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +481,70 @@ pub struct DownloadRecord {
     pub completed_at: Option<i64>,
     #[serde(default)]
     pub format_selector: Option<String>,
+    #[serde(default)]
+    pub max_connections_override: Option<i64>,
+    #[serde(default)]
+    pub post_action: Option<String>,
+    /// `clean` / `threat` / `skipped` / `error` (see `defender::AvScanOutcome::status_str`).
+    #[serde(default)]
+    pub av_scan_status: Option<String>,
+    #[serde(default)]
+    pub av_scan_detail: Option<String>,
+    #[serde(default)]
+    pub torrent_info_hash: Option<String>,
+    #[serde(default)]
+    pub torrent_selected_files_json: Option<String>,
+    #[serde(default = "default_true")]
+    pub torrent_stop_seeding: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueRecord {
+    pub id: String,
+    pub name: String,
+    pub max_concurrent: i64,
+    pub schedule_enabled: bool,
+    pub start_time: Option<String>,
+    pub stop_time: Option<String>,
+    pub post_action: Option<String>,
+    /// Bit 0 = Sunday ... bit 6 = Saturday (`127` = every day).
+    #[serde(default = "default_days_mask")]
+    pub days_mask: i64,
+    #[serde(default = "default_retry_count")]
+    pub retry_count: i64,
+    #[serde(default = "default_true")]
+    pub move_failed_to_end: bool,
+}
+
+fn default_days_mask() -> i64 {
+    127
+}
+
+fn default_retry_count() -> i64 {
+    3
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteConnectionRecord {
+    pub host: String,
+    pub max_connections: i64,
+    pub consecutive_ok: i64,
+    pub updated_at: i64,
+}
+
+/// User-editable fields from the pre-start download dialog (v0.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadDialogUpdate<'a> {
+    pub filename: &'a str,
+    pub save_path: &'a str,
+    pub category_id: Option<&'a str>,
+    pub queue_id: Option<&'a str>,
+    pub format_preset: &'a str,
+    pub format_selector: Option<&'a str>,
+    pub max_connections_override: Option<i64>,
+    pub post_action: Option<&'a str>,
+    pub torrent_selected_files_json: Option<&'a str>,
+    pub torrent_stop_seeding: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +613,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(SCHEMA_V1_SQL),
         M::up(SCHEMA_V2_SQL),
         M::up(SCHEMA_V3_SQL),
+        M::up(SCHEMA_V4_SQL),
     ])
 }
 
@@ -457,7 +653,43 @@ fn map_download_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord>
         created_at: row.get(22)?,
         completed_at: row.get(23)?,
         format_selector: row.get(24)?,
+        max_connections_override: row.get(25)?,
+        post_action: row.get(26)?,
+        av_scan_status: row.get(27)?,
+        av_scan_detail: row.get(28)?,
+        torrent_info_hash: row.get(29)?,
+        torrent_selected_files_json: row.get(30)?,
+        torrent_stop_seeding: row.get::<_, i64>(31)? != 0,
     })
+}
+
+fn map_queue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueRecord> {
+    Ok(QueueRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        max_concurrent: row.get(2)?,
+        schedule_enabled: row.get::<_, i64>(3)? != 0,
+        start_time: row.get(4)?,
+        stop_time: row.get(5)?,
+        post_action: row.get(6)?,
+        days_mask: row.get(7)?,
+        retry_count: row.get(8)?,
+        move_failed_to_end: row.get::<_, i64>(9)? != 0,
+    })
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn normalize_optional_text(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(ToString::to_string)
+}
+
+fn clamp_connections(raw: Option<i64>) -> Option<i64> {
+    raw.map(|v| v.clamp(SITE_MIN_CONNECTIONS as i64, SITE_MAX_CONNECTIONS as i64))
 }
 
 fn normalize_format_selector(raw: Option<&str>) -> Option<String> {
@@ -508,8 +740,9 @@ impl Database {
         Ok(Self { conn })
     }
 
+    /// `%LOCALAPPDATA%\HMDM\hmdm.sqlite`, or `<exe_dir>\data\hmdm.sqlite` in Portable mode.
     pub fn default_db_path() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("HMDM").join("hmdm.sqlite"))
+        current_data_root().map(|root| root.join("hmdm.sqlite"))
     }
 
     pub fn journal_mode(&self) -> Result<String, DbError> {
@@ -550,6 +783,9 @@ impl Database {
             .map(|p| crate::formats::FormatPreset::from_id(p).as_str())
             .unwrap_or("mp4_720p");
         let format_selector = normalize_format_selector(item.format_selector.as_deref());
+        let post_action = normalize_optional_text(item.post_action.as_deref());
+        let info_hash = normalize_optional_text(item.torrent_info_hash.as_deref());
+        let selected_files = normalize_optional_text(item.torrent_selected_files_json.as_deref());
         let now = now_unix_secs();
 
         self.conn.execute(
@@ -558,13 +794,15 @@ impl Database {
                 category_id, queue_id, priority, status, total_bytes,
                 expected_size_estimated, downloaded_bytes, etag, last_modified,
                 supports_range, format_preset, headers_dpapi_blob, attempts, created_at,
-                format_selector
+                format_selector, max_connections_override, post_action, torrent_info_hash,
+                torrent_selected_files_json, torrent_stop_seeding
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, 0, ?14, ?15,
                 ?16, ?17, ?18, 0, ?19,
-                ?20
+                ?20, ?21, ?22, ?23,
+                ?24, ?25
             )",
             params![
                 item.url,
@@ -587,6 +825,11 @@ impl Database {
                 encrypted_headers,
                 now,
                 format_selector,
+                clamp_connections(item.max_connections_override),
+                post_action,
+                info_hash,
+                selected_files,
+                i64::from(item.torrent_stop_seeding),
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -1005,6 +1248,330 @@ impl Database {
                 value_json = excluded.value_json,
                 updated_at = excluded.updated_at",
             params![key, serialized, now],
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // V4: per-host connection memory (`site_connections`)
+    // -----------------------------------------------------------------------
+
+    pub fn get_site_max_connections(&self, host: &str) -> Result<Option<usize>, DbError> {
+        let host = normalize_host(host);
+        let raw: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT max_connections FROM site_connections WHERE host = ?1",
+                params![host],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.map(|v| {
+            usize::try_from(v)
+                .unwrap_or(SITE_MIN_CONNECTIONS)
+                .clamp(SITE_MIN_CONNECTIONS, SITE_MAX_CONNECTIONS)
+        }))
+    }
+
+    /// Remembers that `host` throttled us (HTTP 429/503/403 on extra connections).
+    /// Stores `min(existing cap, new_max)` clamped to `1..=32` and resets the success streak.
+    pub fn record_site_degrade(&self, host: &str, new_max: usize) -> Result<(), DbError> {
+        let host = normalize_host(host);
+        if host.is_empty() {
+            return Ok(());
+        }
+        let cap = new_max.clamp(SITE_MIN_CONNECTIONS, SITE_MAX_CONNECTIONS) as i64;
+        self.conn.execute(
+            "INSERT INTO site_connections (host, max_connections, consecutive_ok, updated_at)
+             VALUES (?1, ?2, 0, ?3)
+             ON CONFLICT(host) DO UPDATE SET
+                max_connections = MIN(site_connections.max_connections, excluded.max_connections),
+                consecutive_ok = 0,
+                updated_at = excluded.updated_at",
+            params![host, cap, now_unix_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// Records a clean completion for `host`. After [`SITE_RELAX_AFTER_OK`] consecutive clean
+    /// completions the cap is relaxed by one; once it reaches [`SITE_UNCAPPED_THRESHOLD`] the
+    /// cap is removed. Unknown hosts are a no-op.
+    pub fn record_site_success(&self, host: &str) -> Result<(), DbError> {
+        let host = normalize_host(host);
+        let row: Option<(i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT max_connections, consecutive_ok FROM site_connections WHERE host = ?1",
+                params![host],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((max_conn, ok)) = row else {
+            return Ok(());
+        };
+        let ok = ok + 1;
+        let now = now_unix_secs();
+        if ok >= SITE_RELAX_AFTER_OK {
+            let relaxed = max_conn + 1;
+            if relaxed >= SITE_UNCAPPED_THRESHOLD as i64 {
+                self.conn.execute(
+                    "DELETE FROM site_connections WHERE host = ?1",
+                    params![host],
+                )?;
+            } else {
+                self.conn.execute(
+                    "UPDATE site_connections
+                     SET max_connections = ?2, consecutive_ok = 0, updated_at = ?3
+                     WHERE host = ?1",
+                    params![host, relaxed, now],
+                )?;
+            }
+        } else {
+            self.conn.execute(
+                "UPDATE site_connections SET consecutive_ok = ?2, updated_at = ?3 WHERE host = ?1",
+                params![host, ok, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_site_connections(&self) -> Result<Vec<SiteConnectionRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT host, max_connections, consecutive_ok, updated_at
+             FROM site_connections ORDER BY host ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SiteConnectionRecord {
+                host: row.get(0)?,
+                max_connections: row.get(1)?,
+                consecutive_ok: row.get(2)?,
+                updated_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn clear_site_connection(&self, host: &str) -> Result<bool, DbError> {
+        let affected = self.conn.execute(
+            "DELETE FROM site_connections WHERE host = ?1",
+            params![normalize_host(host)],
+        )?;
+        Ok(affected > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // V4: per-category last-used folder
+    // -----------------------------------------------------------------------
+
+    pub fn get_category_last_dir(&self, category_id: &str) -> Result<Option<String>, DbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT last_dir FROM category_dirs WHERE category_id = ?1",
+                params![category_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_category_last_dir(&self, category_id: &str, dir: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO category_dirs (category_id, last_dir, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(category_id) DO UPDATE SET
+                last_dir = excluded.last_dir,
+                updated_at = excluded.updated_at",
+            params![category_id, dir, now_unix_secs()],
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // V4: download-level updates
+    // -----------------------------------------------------------------------
+
+    /// "Refresh Link": swaps in a fresh URL (and optionally fresh headers) while keeping the
+    /// `.hmdm.part` progress (`segments` and `downloaded_bytes` are NOT touched). The job is
+    /// set to `paused` so the engine re-verifies the 64 KB overlap on the next start.
+    pub fn refresh_download_link(
+        &self,
+        id: i64,
+        new_url: &str,
+        new_headers_json: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE downloads
+             SET url = ?2,
+                 final_url = NULL,
+                 status = ?3,
+                 error_code = NULL,
+                 error_message = NULL
+             WHERE id = ?1",
+            params![id, new_url, DownloadStatus::Paused.as_str()],
+        )?;
+        if let Some(raw) = new_headers_json {
+            let blob = if raw.is_empty() {
+                None
+            } else {
+                Some(protect_secret(raw.as_bytes())?)
+            };
+            self.conn.execute(
+                "UPDATE downloads SET headers_dpapi_blob = ?2 WHERE id = ?1",
+                params![id, blob],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn update_av_scan_result(
+        &self,
+        id: i64,
+        status: &str,
+        detail: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE downloads SET av_scan_status = ?2, av_scan_detail = ?3 WHERE id = ?1",
+            params![id, status, detail],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_post_action(
+        &self,
+        id: i64,
+        action: Option<&str>,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE downloads SET post_action = ?2 WHERE id = ?1",
+            params![id, normalize_optional_text(action)],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_dialog_options(
+        &self,
+        id: i64,
+        opts: &DownloadDialogUpdate<'_>,
+    ) -> Result<(), DbError> {
+        let preset = crate::formats::FormatPreset::from_id(opts.format_preset).as_str();
+        self.conn.execute(
+            "UPDATE downloads
+             SET filename = ?2,
+                 save_path = ?3,
+                 category_id = ?4,
+                 queue_id = ?5,
+                 format_preset = ?6,
+                 format_selector = ?7,
+                 max_connections_override = ?8,
+                 post_action = ?9,
+                 torrent_selected_files_json = ?10,
+                 torrent_stop_seeding = ?11
+             WHERE id = ?1",
+            params![
+                id,
+                opts.filename,
+                opts.save_path,
+                opts.category_id,
+                opts.queue_id,
+                preset,
+                normalize_format_selector(opts.format_selector),
+                clamp_connections(opts.max_connections_override),
+                normalize_optional_text(opts.post_action),
+                normalize_optional_text(opts.torrent_selected_files_json),
+                i64::from(opts.torrent_stop_seeding),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_torrent_meta(
+        &self,
+        id: i64,
+        info_hash: &str,
+        selected_files_json: Option<&str>,
+        stop_seeding: bool,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE downloads
+             SET torrent_info_hash = ?2,
+                 torrent_selected_files_json = ?3,
+                 torrent_stop_seeding = ?4
+             WHERE id = ?1",
+            params![
+                id,
+                info_hash.trim().to_ascii_lowercase(),
+                normalize_optional_text(selected_files_json),
+                i64::from(stop_seeding),
+            ],
+        )?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // V4: queues
+    // -----------------------------------------------------------------------
+
+    pub fn list_queues(&self) -> Result<Vec<QueueRecord>, DbError> {
+        let sql = format!(
+            "SELECT {QUEUE_SELECT_COLUMNS} FROM queues
+             ORDER BY CASE WHEN id = 'main' THEN 0 ELSE 1 END, name ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_queue_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn upsert_queue(&self, q: &QueueRecord) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO queues (
+                id, name, max_concurrent, schedule_enabled, start_time, stop_time,
+                post_action, days_mask, retry_count, move_failed_to_end
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                max_concurrent = excluded.max_concurrent,
+                schedule_enabled = excluded.schedule_enabled,
+                start_time = excluded.start_time,
+                stop_time = excluded.stop_time,
+                post_action = excluded.post_action,
+                days_mask = excluded.days_mask,
+                retry_count = excluded.retry_count,
+                move_failed_to_end = excluded.move_failed_to_end",
+            params![
+                q.id,
+                q.name,
+                q.max_concurrent.max(1),
+                i64::from(q.schedule_enabled),
+                q.start_time,
+                q.stop_time,
+                normalize_optional_text(q.post_action.as_deref()),
+                q.days_mask & 0x7f,
+                q.retry_count.max(0),
+                i64::from(q.move_failed_to_end),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a queue after moving its downloads to `main`. The `main` queue is never deleted.
+    pub fn delete_queue(&self, id: &str) -> Result<bool, DbError> {
+        if id == "main" {
+            return Ok(false);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE downloads SET queue_id = 'main' WHERE queue_id = ?1",
+            params![id],
+        )?;
+        let affected = tx.execute("DELETE FROM queues WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    pub fn assign_download_queue(&self, id: i64, queue_id: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE downloads SET queue_id = ?2 WHERE id = ?1",
+            params![id, queue_id],
         )?;
         Ok(())
     }

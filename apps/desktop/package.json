@@ -1,7 +1,7 @@
 {
   "name": "hmdm-desktop",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,6 +9,7 @@
     "check": "svelte-check --tsconfig ./tsconfig.json"
   },
   "dependencies": {
+    "@fontsource/ibm-plex-sans-arabic": "^5.3.1",
     "@tauri-apps/api": "^2.2.0"
   },
   "devDependencies": {

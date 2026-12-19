@@ -81,6 +81,22 @@ try {
     Copy-Item -LiteralPath $relApp -Destination $installedExe -Force
     Copy-Item -LiteralPath $relNmh -Destination $installedNmh -Force
 
+    # Mirror unpacked MV3 extension files for Chrome/Brave/Vivaldi zero-cost unpacked installs
+    $extSource = Join-Path $repoRoot 'extensions\browser-mv3'
+    $extTarget = Join-Path $installDir 'extension'
+    if (Test-Path -LiteralPath $extSource) {
+        if (Test-Path -LiteralPath $extTarget) {
+            Remove-Item -LiteralPath $extTarget -Recurse -Force
+        }
+        [System.IO.Directory]::CreateDirectory($extTarget) | Out-Null
+        Get-ChildItem -LiteralPath $extSource -Force | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $extTarget -Recurse -Force
+        }
+        Write-Host "[PASS] Bundled unpacked extension mirrored: $extTarget" -ForegroundColor Green
+    } else {
+        Write-Warning "Extension source not found at: $extSource"
+    }
+
     if (Test-Path -LiteralPath $runningNmh) {
         Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -eq $runningNmh } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }

@@ -158,6 +158,7 @@ fn insert_substream_record(
         format_preset: Some("mp4_720p".to_string()),
         format_selector: None,
         headers_json: None,
+        ..Default::default()
     })?;
     Ok((Arc::new(Mutex::new(db)), dl_id))
 }

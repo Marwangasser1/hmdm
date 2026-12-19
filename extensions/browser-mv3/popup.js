@@ -17,6 +17,15 @@ const STRINGS = {
     mediaHeading: 'Detected Media',
     mediaEmpty: 'No video streams captured on this tab yet.',
     mediaDownloadBtn: 'Download',
+    qualitiesBtn: 'Qualities ▾',
+    qualitiesLoading: 'Checking available qualities...',
+    qualitiesEmpty: 'No separate qualities found.',
+    qualitiesError: 'Could not probe qualities. Is HMDM open?',
+    moreOptionsBtn: 'More options in HMDM...',
+    grabLinksBtn: 'Grab all links on page',
+    grabbingLinks: 'Collecting links from page...',
+    grabLinksOk: 'Sent links to HMDM.',
+    grabLinksEmpty: 'No downloadable links found on this page.',
     mediaQueuedOk: 'Queued download in HMDM.',
     mediaSavedLocal: 'Saved video directly from tab.',
     mediaPageBtn: 'Download Page Video',
@@ -60,6 +69,15 @@ const STRINGS = {
     mediaHeading: 'الوسائط المكتشفة',
     mediaEmpty: 'لم يتم التقاط بث فيديو في هذا التبويب بعد.',
     mediaDownloadBtn: 'تحميل',
+    qualitiesBtn: 'الجودات ▾',
+    qualitiesLoading: 'جاري فحص الجودات المتاحة...',
+    qualitiesEmpty: 'لم يتم العثور على جودات إضافية.',
+    qualitiesError: 'تعذر فحص الجودات. تأكد أن برنامج HMDM يعمل.',
+    moreOptionsBtn: 'خيارات أكثر في HMDM...',
+    grabLinksBtn: 'جلب كل الروابط في الصفحة',
+    grabbingLinks: 'جاري جمع الروابط من الصفحة...',
+    grabLinksOk: 'تم إرسال الروابط إلى HMDM.',
+    grabLinksEmpty: 'لم يتم العثور على روابط في هذه الصفحة.',
     mediaQueuedOk: 'تم إرسال التحميل إلى HMDM بنجاح.',
     mediaSavedLocal: 'تم حفظ الفيديو مباشرة من المتصفح.',
     mediaPageBtn: 'تحميل فيديو الصفحة',
@@ -112,6 +130,7 @@ const themeGraphiteBtn = document.getElementById('themeGraphite');
 const statusDot = document.getElementById('statusDot');
 const statusLabel = document.getElementById('statusLabel');
 const statusDetail = document.getElementById('statusDetail');
+const grabLinksBtn = document.getElementById('grabLinksBtn');
 const testBtn = document.getElementById('testBtn');
 const pingBtn = document.getElementById('pingBtn');
 const resultBanner = document.getElementById('resultBanner');
@@ -126,6 +145,8 @@ const unhideSiteBtn = document.getElementById('unhideSiteBtn');
 let lastState = { status: 'idle', detail: 'com.hmdm.host' };
 let lastResultState = { kind: 'neutral', key: 'ready', extra: '' };
 let lastTabMedia = { media: [], subtitles: [], topDrm: null, pageUrl: null, pageTitle: null };
+let expandedQualityUrl = null;
+let qualityProbeCache = new Map();
 
 function t() {
   return STRINGS[currentLang] || STRINGS.en;
@@ -191,6 +212,7 @@ function applyLanguage(lang) {
   settingsPanel.setAttribute('aria-label', dict.settingsTitle);
   labelLanguage.textContent = dict.labelLanguage;
   labelTheme.textContent = dict.labelTheme;
+  if (grabLinksBtn) grabLinksBtn.textContent = dict.grabLinksBtn;
   testBtn.textContent = dict.connectBtn;
   pingBtn.textContent = dict.pingBtn;
   detailsSummary.textContent = dict.detailsSummary;
@@ -228,9 +250,15 @@ function formatBridgeError(rawMsg) {
   return rawMsg || '';
 }
 
-function triggerMediaDownload(item) {
-  testBtn.disabled = true;
-  pingBtn.disabled = true;
+function setActionButtonsDisabled(disabled) {
+  testBtn.disabled = disabled;
+  pingBtn.disabled = disabled;
+  if (grabLinksBtn) grabLinksBtn.disabled = disabled;
+}
+
+function triggerMediaDownload(item, extraOptions) {
+  const opts = extraOptions && typeof extraOptions === 'object' ? extraOptions : {};
+  setActionButtonsDisabled(true);
   lastResultState = { kind: 'neutral', key: 'connecting', extra: '' };
   renderResultBanner();
 
@@ -243,8 +271,7 @@ function triggerMediaDownload(item) {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const tab = tabs && tabs[0] ? tabs[0] : null;
       if (!tab || typeof tab.id !== 'number') {
-        testBtn.disabled = false;
-        pingBtn.disabled = false;
+        setActionButtonsDisabled(false);
         lastResultState = { kind: 'err', key: 'failed', extra: '' };
         renderResultBanner();
         return;
@@ -253,8 +280,7 @@ function triggerMediaDownload(item) {
         tab.id,
         { action: 'save_in_tab_video', url: item ? item.url : null },
         (reply) => {
-          testBtn.disabled = false;
-          pingBtn.disabled = false;
+          setActionButtonsDisabled(false);
           if (chrome.runtime.lastError) {
             const msg = chrome.runtime.lastError.message;
             lastResultState = { kind: 'err', key: 'failed', extra: msg };
@@ -280,12 +306,14 @@ function triggerMediaDownload(item) {
       page_url: lastTabMedia.pageUrl,
       title: lastTabMedia.pageTitle,
       source_kind: item ? item.kind : null,
+      format_preset: opts.formatPreset || null,
+      format_selector: opts.formatSelector || null,
+      one_click: typeof opts.oneClick === 'boolean' ? opts.oneClick : null,
       headers: (item && item.headers) || {},
       subtitles: (item && item.subtitles) || lastTabMedia.subtitles || [],
     },
     (reply) => {
-      testBtn.disabled = false;
-      pingBtn.disabled = false;
+      setActionButtonsDisabled(false);
       if (chrome.runtime.lastError) {
         const msg = chrome.runtime.lastError.message;
         lastResultState = { kind: 'err', key: 'failed', extra: formatBridgeError(msg) };
@@ -302,6 +330,193 @@ function triggerMediaDownload(item) {
       loadSessionPortStatus();
     }
   );
+}
+
+function toggleQualityListForTarget(targetItem, targetUrl) {
+  if (!targetUrl) return;
+  if (expandedQualityUrl === targetUrl) {
+    expandedQualityUrl = null;
+    renderDetectedMedia();
+    return;
+  }
+  expandedQualityUrl = targetUrl;
+  const cached = qualityProbeCache.get(targetUrl);
+  if (cached && cached.status === 'done') {
+    renderDetectedMedia();
+    return;
+  }
+  qualityProbeCache.set(targetUrl, { status: 'loading', formats: [], isDrm: false, error: '' });
+  renderDetectedMedia();
+
+  chrome.runtime.sendMessage(
+    {
+      action: 'probe_media',
+      url: targetUrl,
+      page_url: lastTabMedia.pageUrl,
+      headers: (targetItem && targetItem.headers) || {},
+    },
+    (reply) => {
+      if (chrome.runtime.lastError) {
+        qualityProbeCache.set(targetUrl, {
+          status: 'error',
+          formats: [],
+          isDrm: false,
+          error: chrome.runtime.lastError.message,
+        });
+      } else if (!reply || !reply.ok || !reply.response || reply.response.type === 'error') {
+        qualityProbeCache.set(targetUrl, {
+          status: 'error',
+          formats: [],
+          isDrm: false,
+          error: (reply && (reply.error || reply.response?.message)) || '',
+        });
+      } else {
+        const info = reply.response.info || reply.response;
+        qualityProbeCache.set(targetUrl, {
+          status: 'done',
+          formats: Array.isArray(info?.formats) ? info.formats : [],
+          isDrm: Boolean(info?.is_drm),
+          error: '',
+        });
+      }
+      if (expandedQualityUrl === targetUrl) {
+        renderDetectedMedia();
+      }
+    }
+  );
+}
+
+function buildQualityListElement(item, targetUrl) {
+  const dict = t();
+  const rules = globalThis.HmdmMediaRules;
+  const entry = qualityProbeCache.get(targetUrl) || { status: 'loading', formats: [], isDrm: false };
+  const wrap = document.createElement('div');
+  wrap.className = 'media-qual-list';
+
+  if (entry.status === 'loading') {
+    const note = document.createElement('div');
+    note.className = 'media-qual-note';
+    note.textContent = dict.qualitiesLoading;
+    wrap.appendChild(note);
+  } else if (entry.status === 'error') {
+    const note = document.createElement('div');
+    note.className = 'media-qual-note err';
+    note.textContent = dict.qualitiesError;
+    wrap.appendChild(note);
+  } else if (entry.isDrm) {
+    const note = document.createElement('div');
+    note.className = 'drm-banner';
+    note.textContent = dict.drmBlockedMsg;
+    wrap.appendChild(note);
+    return wrap;
+  } else if (!entry.formats || entry.formats.length === 0) {
+    const note = document.createElement('div');
+    note.className = 'media-qual-note';
+    note.textContent = dict.qualitiesEmpty;
+    wrap.appendChild(note);
+  } else {
+    for (const fmt of entry.formats) {
+      const optBtn = document.createElement('button');
+      optBtn.type = 'button';
+      optBtn.className = 'media-qual-option';
+      optBtn.dir = 'ltr';
+      optBtn.textContent =
+        rules && typeof rules.formatQualityOptionLabel === 'function'
+          ? rules.formatQualityOptionLabel(fmt)
+          : String(fmt?.label || fmt?.yt_dlp_selector || 'Best Available');
+      optBtn.addEventListener('click', () => {
+        const preset =
+          rules && typeof rules.mapFormatToPreset === 'function'
+            ? rules.mapFormatToPreset(fmt)
+            : 'mp4_best';
+        triggerMediaDownload(item, {
+          formatSelector: fmt?.yt_dlp_selector || null,
+          formatPreset: preset,
+          oneClick: true,
+        });
+      });
+      wrap.appendChild(optBtn);
+    }
+  }
+
+  const moreBtn = document.createElement('button');
+  moreBtn.type = 'button';
+  moreBtn.className = 'media-qual-option';
+  moreBtn.textContent = dict.moreOptionsBtn;
+  moreBtn.addEventListener('click', () => triggerMediaDownload(item, { oneClick: false }));
+  wrap.appendChild(moreBtn);
+
+  return wrap;
+}
+
+function triggerGrabPageLinks() {
+  if (!chrome.tabs || !chrome.runtime) return;
+  setActionButtonsDisabled(true);
+  lastResultState = { kind: 'neutral', key: 'grabbingLinks', extra: '' };
+  renderResultBanner();
+
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    const tab = tabs && tabs[0] ? tabs[0] : null;
+    if (!tab || typeof tab.id !== 'number') {
+      setActionButtonsDisabled(false);
+      lastResultState = { kind: 'err', key: 'failed', extra: '' };
+      renderResultBanner();
+      return;
+    }
+
+    chrome.tabs.sendMessage(
+      tab.id,
+      { action: 'collect_page_links' },
+      { frameId: 0 },
+      (collected) => {
+        if (chrome.runtime.lastError || !collected || !collected.ok) {
+          setActionButtonsDisabled(false);
+          const msg = chrome.runtime.lastError
+            ? chrome.runtime.lastError.message
+            : (collected && collected.error) || '';
+          lastResultState = { kind: 'err', key: 'failed', extra: formatBridgeError(msg) };
+          output.textContent = JSON.stringify({ ok: false, error: msg }, null, 2);
+          renderResultBanner();
+          return;
+        }
+
+        const rawLinks = Array.isArray(collected.links) ? collected.links : [];
+        if (rawLinks.length === 0) {
+          setActionButtonsDisabled(false);
+          lastResultState = { kind: 'neutral', key: 'grabLinksEmpty', extra: '' };
+          renderResultBanner();
+          return;
+        }
+
+        chrome.runtime.sendMessage(
+          {
+            action: 'open_page_links',
+            page_url: collected.page_url || tab.url || '',
+            page_title: collected.page_title || tab.title || '',
+            links: rawLinks,
+          },
+          (reply) => {
+            setActionButtonsDisabled(false);
+            if (chrome.runtime.lastError) {
+              const msg = chrome.runtime.lastError.message;
+              lastResultState = { kind: 'err', key: 'failed', extra: formatBridgeError(msg) };
+              output.textContent = JSON.stringify({ ok: false, error: msg }, null, 2);
+            } else if (reply && reply.ok && (!reply.response || reply.response.type !== 'error')) {
+              const count = typeof reply.count === 'number' ? String(reply.count) : String(rawLinks.length);
+              lastResultState = { kind: 'ok', key: 'grabLinksOk', extra: count };
+              output.textContent = JSON.stringify(reply, null, 2);
+            } else {
+              const errText = (reply && (reply.error || reply.response?.message)) || '';
+              lastResultState = { kind: 'err', key: 'failed', extra: formatBridgeError(errText) };
+              output.textContent = JSON.stringify(reply || {}, null, 2);
+            }
+            renderResultBanner();
+            loadSessionPortStatus();
+          }
+        );
+      }
+    );
+  });
 }
 
 function shortMediaLabel(url) {
@@ -327,15 +542,40 @@ function renderDetectedMedia() {
     return;
   }
 
+  const rules = globalThis.HmdmMediaRules;
   const playable = (lastTabMedia.media || []).filter((m) => !m.isDrm).slice(0, 4);
   if (playable.length === 0) {
     if (lastTabMedia.pageUrl && lastTabMedia.pageUrl.startsWith('http')) {
+      const isEncryptedHost = Boolean(
+        rules && typeof rules.isEncryptedWebAppHost === 'function' && rules.isEncryptedWebAppHost(activeTabHostname)
+      );
+      const wrap = document.createElement('div');
+      wrap.className = 'media-item';
+
+      const actions = document.createElement('div');
+      actions.className = 'media-page-actions';
+
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'btn btn-secondary';
       btn.textContent = dict.mediaPageBtn;
       btn.addEventListener('click', () => triggerMediaDownload(null));
-      mediaContainer.appendChild(btn);
+      actions.appendChild(btn);
+
+      if (!isEncryptedHost) {
+        const qBtn = document.createElement('button');
+        qBtn.type = 'button';
+        qBtn.className = 'media-qual-btn';
+        qBtn.textContent = dict.qualitiesBtn;
+        qBtn.addEventListener('click', () => toggleQualityListForTarget(null, lastTabMedia.pageUrl));
+        actions.appendChild(qBtn);
+      }
+
+      wrap.appendChild(actions);
+      if (!isEncryptedHost && expandedQualityUrl === lastTabMedia.pageUrl) {
+        wrap.appendChild(buildQualityListElement(null, lastTabMedia.pageUrl));
+      }
+      mediaContainer.appendChild(wrap);
     } else {
       const empty = document.createElement('div');
       empty.className = 'media-empty';
@@ -348,6 +588,9 @@ function renderDetectedMedia() {
   for (const item of playable) {
     const row = document.createElement('div');
     row.className = 'media-item';
+
+    const topRow = document.createElement('div');
+    topRow.className = 'media-item-row';
 
     const meta = document.createElement('div');
     meta.className = 'media-meta';
@@ -378,14 +621,36 @@ function renderDetectedMedia() {
     meta.appendChild(name);
     meta.appendChild(tags);
 
+    const btnGroup = document.createElement('div');
+    btnGroup.className = 'media-actions';
+
+    const isSw = Boolean(
+      item.url && rules && typeof rules.isEncryptedSwMediaUrl === 'function' && rules.isEncryptedSwMediaUrl(item.url)
+    );
+    if (!isSw) {
+      const qualBtn = document.createElement('button');
+      qualBtn.type = 'button';
+      qualBtn.className = 'media-qual-btn';
+      qualBtn.textContent = dict.qualitiesBtn;
+      qualBtn.addEventListener('click', () => toggleQualityListForTarget(item, item.url));
+      btnGroup.appendChild(qualBtn);
+    }
+
     const dlBtn = document.createElement('button');
     dlBtn.type = 'button';
     dlBtn.className = 'media-dl-btn';
     dlBtn.textContent = dict.mediaDownloadBtn;
     dlBtn.addEventListener('click', () => triggerMediaDownload(item));
+    btnGroup.appendChild(dlBtn);
 
-    row.appendChild(meta);
-    row.appendChild(dlBtn);
+    topRow.appendChild(meta);
+    topRow.appendChild(btnGroup);
+    row.appendChild(topRow);
+
+    if (!isSw && expandedQualityUrl === item.url) {
+      row.appendChild(buildQualityListElement(item, item.url));
+    }
+
     mediaContainer.appendChild(row);
   }
 }
@@ -446,14 +711,12 @@ function loadSessionPortStatus() {
 }
 
 function sendAction(action, pendingKey, successKey) {
-  testBtn.disabled = true;
-  pingBtn.disabled = true;
+  setActionButtonsDisabled(true);
   lastResultState = { kind: 'neutral', key: pendingKey, extra: '' };
   renderResultBanner();
 
   chrome.runtime.sendMessage({ action }, (reply) => {
-    testBtn.disabled = false;
-    pingBtn.disabled = false;
+    setActionButtonsDisabled(false);
 
     if (chrome.runtime.lastError) {
       const msg = chrome.runtime.lastError.message;
@@ -495,6 +758,12 @@ langArBtn.addEventListener('click', () => saveLanguage('ar'));
 themeAutoBtn.addEventListener('click', () => saveTheme('auto'));
 themeDaylightBtn.addEventListener('click', () => saveTheme('daylight'));
 themeGraphiteBtn.addEventListener('click', () => saveTheme('graphite'));
+
+if (grabLinksBtn) {
+  grabLinksBtn.addEventListener('click', () => {
+    triggerGrabPageLinks();
+  });
+}
 
 testBtn.addEventListener('click', () => {
   sendAction('send_hello', 'connecting', 'connectedOk');

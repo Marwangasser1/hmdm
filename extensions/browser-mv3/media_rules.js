@@ -411,6 +411,253 @@
     return cleanTitle + '_' + stamp + extensionFromMime(mimeType);
   }
 
+  function normalizeCodecName(rawCodec) {
+    if (!rawCodec || typeof rawCodec !== 'string') return '';
+    var cleaned = rawCodec.trim();
+    if (!cleaned || cleaned.toLowerCase() === 'none') return '';
+    var lower = cleaned.toLowerCase();
+    if (lower.indexOf('avc1') === 0 || lower === 'h264' || lower === 'h.264' || lower === 'x264') {
+      return 'H.264';
+    }
+    if (lower.indexOf('hev1') === 0 || lower.indexOf('hvc1') === 0 || lower === 'hevc' || lower === 'h265' || lower === 'h.265' || lower === 'x265') {
+      return 'H.265';
+    }
+    if (lower.indexOf('vp09') === 0 || lower === 'vp9') return 'VP9';
+    if (lower.indexOf('vp08') === 0 || lower === 'vp8') return 'VP8';
+    if (lower.indexOf('av01') === 0 || lower === 'av1') return 'AV1';
+    if (lower.indexOf('mp4a') === 0 || lower === 'aac') return 'AAC';
+    var base = cleaned.split('.')[0].trim();
+    return base ? base.toUpperCase() : '';
+  }
+
+  function formatBytesCompact(bytes) {
+    var num = Number(bytes);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    var gb = 1024 * 1024 * 1024;
+    var mb = 1024 * 1024;
+    var kb = 1024;
+    if (num >= gb) {
+      return (num / gb).toFixed(1).replace(/\.0$/, '') + ' GB';
+    }
+    if (num >= mb) {
+      return String(Math.round(num / mb)) + ' MB';
+    }
+    if (num >= kb) {
+      return String(Math.round(num / kb)) + ' KB';
+    }
+    return String(Math.round(num)) + ' B';
+  }
+
+  function extractBitrateLabel(fmt) {
+    var raw = fmt.abr !== undefined ? fmt.abr : (fmt.bitrate_kbps !== undefined ? fmt.bitrate_kbps : fmt.audio_bitrate);
+    if (raw !== undefined && raw !== null && raw !== '') {
+      if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+        return String(Math.round(raw)) + 'K';
+      }
+      var str = String(raw).trim();
+      if (str) {
+        var mStr = str.match(/^(\d+(?:\.\d+)?)\s*(k(?:bps)?)?$/i);
+        if (mStr) return String(Math.round(parseFloat(mStr[1]))) + 'K';
+        return str.toUpperCase();
+      }
+    }
+    if (typeof fmt.label === 'string') {
+      var mLabel = fmt.label.match(/\b(\d+)\s*k(?:bps)?\b/i);
+      if (mLabel) return mLabel[1] + 'K';
+    }
+    return '';
+  }
+
+  function isAudioOnlyFormat(fmt) {
+    if (!fmt || typeof fmt !== 'object') return false;
+    if (fmt.is_audio_only || fmt.audio_only || fmt.audioOnly) return true;
+    var height = Number(fmt.height || 0);
+    if (height > 0) return false;
+    var ext = String(fmt.container || fmt.ext || '').trim().toLowerCase().replace(/^\./, '');
+    if (ext === 'mp3' || ext === 'm4a' || ext === 'opus' || ext === 'aac' || ext === 'ogg' || ext === 'flac' || ext === 'wav') {
+      return true;
+    }
+    var vc = String(fmt.vcodec || fmt.video_codec || '').trim().toLowerCase();
+    var ac = String(fmt.acodec || fmt.audio_codec || '').trim().toLowerCase();
+    return vc === 'none' && Boolean(ac && ac !== 'none');
+  }
+
+  function formatQualityOptionLabel(fmt) {
+    if (!fmt || typeof fmt !== 'object') return 'Best Available';
+    var sizeBytes = fmt.filesize_bytes !== undefined
+      ? fmt.filesize_bytes
+      : (fmt.filesize !== undefined ? fmt.filesize : (fmt.filesize_approx !== undefined ? fmt.filesize_approx : fmt.size_bytes));
+    var sizeText = formatBytesCompact(sizeBytes);
+    var containerRaw = String(fmt.container || fmt.ext || '').trim().replace(/^\./, '');
+    var container = containerRaw ? containerRaw.toUpperCase() : '';
+
+    if (isAudioOnlyFormat(fmt)) {
+      var audioName = container || 'AUDIO';
+      var bitrate = extractBitrateLabel(fmt);
+      var audioLabel = audioName + ' \u2014 Audio Only' + (bitrate ? ' (' + bitrate + ')' : '');
+      return sizeText ? audioLabel + ' \u2014 ' + sizeText : audioLabel;
+    }
+
+    var height = Number(fmt.height || 0);
+    var codec = normalizeCodecName(fmt.vcodec || fmt.video_codec);
+    var head = '';
+    if (height > 0) {
+      head = String(Math.round(height)) + 'p';
+      if (container) head += ' ' + container;
+      if (codec) head += ' (' + codec + ')';
+    } else if (fmt.label && String(fmt.label).trim()) {
+      head = String(fmt.label).trim();
+    } else if (container) {
+      head = 'Best ' + container + (codec ? ' (' + codec + ')' : '');
+    } else {
+      head = 'Best Available';
+    }
+
+    return sizeText && head.indexOf(sizeText) === -1 ? head + ' \u2014 ' + sizeText : head;
+  }
+
+  function mapFormatToPreset(fmt) {
+    if (!fmt || typeof fmt !== 'object') return 'mp4_best';
+    var ext = String(fmt.container || fmt.ext || '').trim().toLowerCase().replace(/^\./, '');
+
+    if (isAudioOnlyFormat(fmt)) {
+      if (ext === 'mp3') return 'audio_mp3';
+      if (ext === 'opus' || ext === 'ogg') return 'audio_opus';
+      return 'audio_m4a';
+    }
+
+    if (ext === 'mkv') return 'mkv_best';
+    if (ext === 'webm') return 'webm_best';
+
+    var height = Number(fmt.height || 0);
+    if (height > 1080) return 'mp4_best';
+    if (height >= 1080) return 'mp4_1080p';
+    if (height >= 600) return 'mp4_720p';
+    if (height > 0) return 'mp4_480p';
+    return 'mp4_best';
+  }
+
+  function normalizeBypassKey(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    var trimmed = rawUrl.trim();
+    if (!trimmed) return '';
+    var parsed = safeParseUrl(trimmed);
+    if (!parsed) return '';
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    parsed.hash = '';
+    return parsed.href;
+  }
+
+  function createBypassTracker(ttlMs) {
+    var ttl = typeof ttlMs === 'number' && Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : 15000;
+    var entries = new Map();
+
+    function prune(now) {
+      var ts = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+      entries.forEach(function (expiresAt, key) {
+        if (ts > expiresAt) {
+          entries.delete(key);
+        }
+      });
+    }
+
+    function markBypass(url, now) {
+      var key = normalizeBypassKey(url);
+      if (!key) return false;
+      var ts = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+      prune(ts);
+      entries.set(key, ts + ttl);
+      return true;
+    }
+
+    function shouldBypass(url, now) {
+      var key = normalizeBypassKey(url);
+      if (!key) return false;
+      var ts = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+      prune(ts);
+      if (!entries.has(key)) return false;
+      var expiresAt = entries.get(key);
+      entries.delete(key);
+      return ts <= expiresAt;
+    }
+
+    return {
+      markBypass: markBypass,
+      shouldBypass: shouldBypass,
+      prune: prune,
+    };
+  }
+
+  function deriveFilenameFromUrl(parsedUrl) {
+    if (!parsedUrl || !parsedUrl.pathname) return '';
+    var segments = parsedUrl.pathname.split('/').filter(Boolean);
+    if (segments.length === 0) return '';
+    var last = segments[segments.length - 1];
+    try {
+      return decodeURIComponent(last);
+    } catch (_) {
+      return last;
+    }
+  }
+
+  function filterAndDedupePageLinks(rawLinks, baseUrl, maxCount) {
+    var cap = typeof maxCount === 'number' && maxCount > 0 ? Math.floor(maxCount) : 2000;
+    if (!Array.isArray(rawLinks) || cap <= 0) return [];
+    var seen = new Set();
+    var out = [];
+
+    for (var i = 0; i < rawLinks.length && out.length < cap; i++) {
+      var item = rawLinks[i];
+      var rawUrl = '';
+      var rawText = '';
+      var rawTag = 'a';
+
+      if (typeof item === 'string') {
+        rawUrl = item;
+      } else if (item && typeof item === 'object') {
+        rawUrl = typeof item.url === 'string'
+          ? item.url
+          : (typeof item.href === 'string' ? item.href : (typeof item.src === 'string' ? item.src : ''));
+        rawText = typeof item.text === 'string' ? item.text : '';
+        rawTag = typeof item.tag === 'string' ? item.tag : 'a';
+      }
+
+      rawUrl = String(rawUrl || '').trim();
+      if (!rawUrl) continue;
+
+      var parsed = null;
+      try {
+        parsed = baseUrl ? new URL(rawUrl, baseUrl) : new URL(rawUrl);
+      } catch (_) {
+        parsed = null;
+      }
+      if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+        continue;
+      }
+
+      parsed.hash = '';
+      var href = parsed.href;
+      if (seen.has(href)) continue;
+      seen.add(href);
+
+      var filename = deriveFilenameFromUrl(parsed);
+      var extWithDot = extractExtension(filename);
+      var ext = extWithDot ? extWithDot.slice(1) : '';
+      var text = String(rawText || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+      var tag = String(rawTag || 'a').trim().toLowerCase() || 'a';
+
+      out.push({
+        url: href,
+        filename: filename,
+        ext: ext,
+        text: text,
+        tag: tag,
+      });
+    }
+
+    return out;
+  }
+
   return {
     classifyMediaUrl: classifyMediaUrl,
     analyzeHlsManifest: analyzeHlsManifest,
@@ -424,5 +671,9 @@
     isEncryptedSwMediaUrl: isEncryptedSwMediaUrl,
     extensionFromMime: extensionFromMime,
     buildLocalVideoFilename: buildLocalVideoFilename,
+    formatQualityOptionLabel: formatQualityOptionLabel,
+    mapFormatToPreset: mapFormatToPreset,
+    createBypassTracker: createBypassTracker,
+    filterAndDedupePageLinks: filterAndDedupePageLinks,
   };
 });

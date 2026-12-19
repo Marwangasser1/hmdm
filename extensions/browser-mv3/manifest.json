@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "HMDM Browser Integration",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Connects your browser downloads and media streams to HMDM on Windows.",
   "icons": {
     "32": "icons/32x32.png",

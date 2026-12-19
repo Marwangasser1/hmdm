@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +14,10 @@ use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use crate::ipc::{
     current_user_sid, read_frame_async, write_frame_async, IpcError, IpcRequest, IpcResponse,
 };
+
+/// Default client read timeout on the Windows Named Pipe (35s so `ProbeMedia` never times out
+/// prematurely while `yt-dlp` probes formats).
+pub const DEFAULT_PIPE_READ_TIMEOUT: Duration = Duration::from_secs(35);
 
 struct PipeSecurity {
     sd: PSECURITY_DESCRIPTOR,
@@ -83,6 +88,18 @@ impl PipeServer {
     where
         F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
     {
+        let handler = Arc::new(handler);
+        Self::start_async(pipe_name, move |req| {
+            let h = Arc::clone(&handler);
+            async move { h(req) }
+        })
+    }
+
+    pub fn start_async<F, Fut>(pipe_name: String, handler: F) -> Result<Self, IpcError>
+    where
+        F: Fn(IpcRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = IpcResponse> + Send + 'static,
+    {
         let mut current_server = create_pipe_instance(&pipe_name, true)?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let handler = Arc::new(handler);
@@ -109,7 +126,7 @@ impl PipeServer {
                                 }
                                 let h = Arc::clone(&handler);
                                 tokio::spawn(async move {
-                                    handle_connection(conn, h).await;
+                                    handle_connection_async(conn, h).await;
                                 });
                             }
                             Err(err) => {
@@ -137,14 +154,15 @@ impl PipeServer {
     }
 }
 
-async fn handle_connection<F>(mut conn: NamedPipeServer, handler: Arc<F>)
+async fn handle_connection_async<F, Fut>(mut conn: NamedPipeServer, handler: Arc<F>)
 where
-    F: Fn(IpcRequest) -> IpcResponse + Send + Sync + 'static,
+    F: Fn(IpcRequest) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = IpcResponse> + Send + 'static,
 {
     loop {
         match read_frame_async::<_, IpcRequest>(&mut conn).await {
             Ok(Some(req)) => {
-                let resp = handler(req);
+                let resp = handler(req).await;
                 if let Err(err) = write_frame_async(&mut conn, &resp).await {
                     eprintln!("HMDM pipe write failed: {err}");
                     break;
@@ -162,9 +180,10 @@ where
     }
 }
 
-pub async fn send_pipe_request(
+pub async fn send_pipe_request_with_timeout(
     pipe_name: &str,
     request: &IpcRequest,
+    read_timeout: Duration,
 ) -> Result<IpcResponse, IpcError> {
     const ERROR_PIPE_BUSY: i32 = 231;
     let mut attempts = 0u32;
@@ -180,18 +199,36 @@ pub async fn send_pipe_request(
     };
 
     write_frame_async(&mut client, request).await?;
-    match read_frame_async::<_, IpcResponse>(&mut client).await? {
-        Some(resp) => Ok(resp),
-        None => Err(IpcError::Io(std::io::Error::new(
+    let read_res = tokio::time::timeout(
+        read_timeout,
+        read_frame_async::<_, IpcResponse>(&mut client),
+    )
+    .await;
+    match read_res {
+        Ok(Ok(Some(resp))) => Ok(resp),
+        Ok(Ok(None)) => Err(IpcError::Io(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             "pipe closed before response",
         ))),
+        Ok(Err(err)) => Err(err),
+        Err(_) => Err(IpcError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("pipe response timed out after {}s", read_timeout.as_secs()),
+        ))),
     }
+}
+
+pub async fn send_pipe_request(
+    pipe_name: &str,
+    request: &IpcRequest,
+) -> Result<IpcResponse, IpcError> {
+    send_pipe_request_with_timeout(pipe_name, request, DEFAULT_PIPE_READ_TIMEOUT).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::{IpcMediaFormat, IpcPageLink};
 
     #[tokio::test]
     async fn pipe_server_handles_ping_and_arabic_hello() {
@@ -203,7 +240,7 @@ mod tests {
                 version: "0.1.0".to_string(),
                 message: format!("connected from {source}"),
             },
-            IpcRequest::EnqueueDownload { .. } => IpcResponse::Error {
+            _ => IpcResponse::Error {
                 message: "unused in unit test".to_string(),
             },
         })
@@ -232,6 +269,94 @@ mod tests {
                 message: "connected from browser-mv3".to_string(),
             }
         );
+
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn pipe_server_start_async_handles_probe_and_timeout() {
+        let pipe_name = format!(r"\\.\pipe\hmdm-ipc-async-test-{}", std::process::id());
+        let server = PipeServer::start_async(pipe_name.clone(), |req| async move {
+            match req {
+                IpcRequest::ProbeMedia { url, .. } => {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    IpcResponse::ProbeResult {
+                        title: Some(format!("Probed {url}")),
+                        is_drm: false,
+                        formats: vec![IpcMediaFormat {
+                            id: "22".to_string(),
+                            label: "720p MP4".to_string(),
+                            container: "mp4".to_string(),
+                            height: Some(720),
+                            fps: Some(30),
+                            vcodec: Some("avc1".to_string()),
+                            acodec: Some("mp4a".to_string()),
+                            filesize_bytes: Some(10_000_000),
+                            is_audio_only: false,
+                            yt_dlp_selector: "22/best".to_string(),
+                        }],
+                        direct_size: None,
+                        error: None,
+                    }
+                }
+                IpcRequest::OpenPageLinks { links, .. } => {
+                    IpcResponse::PageLinksAccepted { count: links.len() }
+                }
+                IpcRequest::Ping => {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    IpcResponse::Pong
+                }
+                _ => IpcResponse::Pong,
+            }
+        })
+        .expect("start_async pipe server");
+
+        let probe = send_pipe_request(
+            &pipe_name,
+            &IpcRequest::ProbeMedia {
+                url: "https://example.com/watch".to_string(),
+                page_url: None,
+                headers: Default::default(),
+                cookies: vec![],
+            },
+        )
+        .await
+        .expect("probe over async pipe");
+        assert!(matches!(
+            probe,
+            IpcResponse::ProbeResult { ref formats, is_drm: false, .. } if formats.len() == 1
+        ));
+
+        let links_resp = send_pipe_request(
+            &pipe_name,
+            &IpcRequest::OpenPageLinks {
+                page_url: "https://example.com".to_string(),
+                page_title: None,
+                links: vec![IpcPageLink {
+                    url: "https://example.com/a.zip".to_string(),
+                    filename: None,
+                    text: None,
+                    tag: None,
+                    ext: Some("zip".to_string()),
+                }],
+            },
+        )
+        .await
+        .expect("open page links");
+        assert_eq!(links_resp, IpcResponse::PageLinksAccepted { count: 1 });
+
+        // Verify read timeout triggers when handler exceeds client timeout.
+        let timeout_err = send_pipe_request_with_timeout(
+            &pipe_name,
+            &IpcRequest::Ping,
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("must time out");
+        assert!(matches!(
+            timeout_err,
+            IpcError::Io(ref e) if e.kind() == std::io::ErrorKind::TimedOut
+        ));
 
         server.stop();
     }

@@ -1,4 +1,5 @@
 pub mod fast_video;
+pub mod ffmpeg_tools;
 pub mod m3u8dl;
 pub mod yt_dlp;
 
@@ -36,6 +37,10 @@ pub enum SidecarError {
     InvalidHeader(String),
     #[error("Missing required sidecar binary: {0}")]
     MissingBinary(String),
+    #[error("Sidecar process cancelled")]
+    Cancelled,
+    #[error("Sidecar process failed: {0}")]
+    ProcessFailed(String),
 }
 
 pub fn strip_ansi_codes(input: &str) -> String {

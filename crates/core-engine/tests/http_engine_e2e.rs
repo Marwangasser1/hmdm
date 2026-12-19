@@ -2,21 +2,22 @@ use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use core_engine::db::{Database, DownloadSourceKind, DownloadStatus, NewDownload};
+use core_engine::db::{Database, DownloadSourceKind, DownloadStatus, NewDownload, SegmentState};
 use core_engine::http_engine::{
-    apply_resume_rewind, parse_content_range_total, probe_direct_url, run_http_download,
-    validators_match, HttpDownloadRequest, HttpEngineConfig, HttpEngineError, HttpProgressEvent,
-    RESUME_REWIND_BYTES,
+    apply_resume_rewind, parse_content_range_total, part_path_for, probe_direct_url,
+    run_http_download, validators_match, HttpDownloadRequest, HttpEngineConfig, HttpEngineError,
+    HttpProgressEvent, APP_FALLBACK_USER_AGENT, RESUME_REWIND_BYTES,
 };
 use core_engine::ipc::{read_frame, write_frame, IpcCookie, IpcRequest, IpcResponse, IpcSubtitle};
 use core_engine::motw::read_mark_of_the_web;
 use core_engine::preflight::{
-    active_sleep_inhibitor_count, check_fat32_limit, free_disk_space_bytes, required_space_bytes,
-    volume_filesystem_name, PreflightError, SleepCoordinator, SleepInhibitorGuard,
-    FAT32_MAX_FILE_BYTES,
+    active_sleep_inhibitor_count, check_fat32_limit, enable_ntfs_sparse, free_disk_space_bytes,
+    required_space_bytes, volume_filesystem_name, PreflightError, SleepCoordinator,
+    SleepInhibitorGuard, FAT32_MAX_FILE_BYTES,
 };
 use core_engine::router::{classify_download_route, EngineRoute};
 use sha2::{Digest, Sha256};
@@ -273,6 +274,7 @@ fn insert_test_download(db: &Database, url: &str, save_path: &Path) -> i64 {
         format_preset: Some("mp4_720p".to_string()),
         format_selector: None,
         headers_json: Some(r#"{"Cookie":"sid=top_secret"}"#.to_string()),
+        ..Default::default()
     })
     .expect("insert_download")
 }
@@ -556,6 +558,7 @@ async fn etag_change_on_resume_restarts_cleanly_from_zero() {
         allow_insecure_loopback: true,
         segment_count: 2,
         checkpoint_interval: Duration::from_millis(25),
+        allow_restart_on_validator_change: true,
         ..Default::default()
     };
 
@@ -704,6 +707,10 @@ fn preflight_space_fat32_and_sleep_inhibitor_lifecycle() {
         required_space_bytes(1_000, DownloadSourceKind::Platform),
         2_000
     );
+    assert_eq!(
+        required_space_bytes(1_000, DownloadSourceKind::Torrent),
+        1_050
+    );
 
     assert!(check_fat32_limit("FAT32", FAT32_MAX_FILE_BYTES, Path::new("E:\\a.mp4")).is_ok());
     assert!(matches!(
@@ -769,6 +776,24 @@ fn smart_router_and_enqueue_ipc_round_trip() {
         classify_download_route("https://cdn.example.com/downloads/installer.exe", None),
         (EngineRoute::RustHttp, DownloadSourceKind::Direct)
     );
+    assert_eq!(
+        classify_download_route(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            None
+        ),
+        (EngineRoute::Torrent, DownloadSourceKind::Torrent)
+    );
+    assert_eq!(
+        classify_download_route("https://releases.example.com/ubuntu.iso.torrent", None),
+        (EngineRoute::Torrent, DownloadSourceKind::Torrent)
+    );
+    assert_eq!(
+        classify_download_route(
+            "https://cdn.example.com/blob",
+            Some(DownloadSourceKind::Torrent)
+        ),
+        (EngineRoute::Torrent, DownloadSourceKind::Torrent)
+    );
 
     let mut headers = BTreeMap::new();
     headers.insert("Referer".to_string(), "https://site.example/".to_string());
@@ -779,6 +804,7 @@ fn smart_router_and_enqueue_ipc_round_trip() {
         filename: None,
         source_kind: Some(DownloadSourceKind::Hls),
         format_preset: Some("mp4_720p".to_string()),
+        format_selector: Some("bestvideo+bestaudio".to_string()),
         headers,
         cookies: vec![IpcCookie {
             domain: ".site.example".to_string(),
@@ -993,4 +1019,883 @@ async fn speed_limit_bps_throttles_all_connections_together() {
         elapsed >= Duration::from_millis(1_300),
         "shared rate limiter must throttle total throughput, finished in {elapsed:?}"
     );
+}
+
+#[test]
+fn ntfs_sparse_flag_enables_cleanly_on_temp_file() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path().join("sparse_test.hmdm.part");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .expect("open temp file");
+
+    let enabled = enable_ntfs_sparse(&file).expect("enable_ntfs_sparse must not error");
+    let fs = volume_filesystem_name(dir.path()).expect("volume fs");
+    if fs.eq_ignore_ascii_case("NTFS") {
+        assert!(enabled, "FSCTL_SET_SPARSE must return Ok(true) on NTFS");
+    }
+}
+
+#[tokio::test]
+async fn part_file_survives_403_404_410_and_error_untouched() {
+    let dir = tempdir().expect("tempdir");
+    let payload = deterministic_bytes(1024 * 1024, 61);
+    let mut behavior = MockBehavior::new(payload.clone(), "\"survive-etag\"");
+    behavior.chunk_size = 32 * 1024;
+    behavior.chunk_delay = Duration::from_millis(12);
+    let addr = spawn_mock_http_server(behavior.clone()).await;
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let save_path = dir.path().join("important.iso");
+    let url = format!("http://{addr}/important.iso");
+    let dl_id = {
+        let db = Database::open(&db_path).unwrap();
+        insert_test_download(&db, &url, &save_path)
+    };
+    let db = Arc::new(std::sync::Mutex::new(Database::open(&db_path).unwrap()));
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<HttpProgressEvent>();
+    let cfg = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 2,
+        checkpoint_interval: Duration::from_millis(25),
+        max_retries: 1,
+        initial_backoff: Duration::from_millis(5),
+        ..Default::default()
+    };
+    let req = HttpDownloadRequest {
+        download_id: dl_id,
+        url: url.clone(),
+        referrer_url: None,
+        save_path: save_path.clone(),
+        headers: BTreeMap::new(),
+    };
+
+    tokio::spawn(async move {
+        while let Some(evt) = prog_rx.recv().await {
+            if evt.downloaded_bytes >= 128 * 1024 {
+                let _ = cancel_tx.send(true);
+                break;
+            }
+        }
+    });
+
+    let err = run_http_download(
+        db.clone(),
+        req.clone(),
+        cfg.clone(),
+        cancel_rx,
+        Some(prog_tx),
+    )
+    .await
+    .expect_err("must pause");
+    assert!(matches!(err, HttpEngineError::Paused));
+
+    let part_path = part_path_for(&save_path).expect("part_path");
+    assert!(part_path.is_file());
+    let before_bytes = std::fs::read(&part_path).expect("read part file");
+    let before_sha = sha256_hex(&before_bytes);
+    assert!(!before_bytes.is_empty());
+
+    // Now simulate 403, 404, 410, and 500 errors on resume — .hmdm.part MUST NEVER be deleted or modified!
+    for status in [403u16, 404, 410, 500] {
+        *behavior.forced_terminal.lock().unwrap() = Some((status, Vec::new()));
+        let (_tx, rx) = watch::channel(false);
+        let res = run_http_download(db.clone(), req.clone(), cfg.clone(), rx, None).await;
+        assert!(res.is_err(), "HTTP {status} must error");
+        assert!(
+            part_path.is_file(),
+            ".hmdm.part MUST survive HTTP {status} untouched"
+        );
+        let after_bytes = std::fs::read(&part_path).expect("read part after error");
+        assert_eq!(
+            sha256_hex(&after_bytes),
+            before_sha,
+            ".hmdm.part content changed after HTTP {status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn refresh_link_resumes_seamlessly_across_new_url_and_etag_when_64kb_overlap_matches() {
+    let dir = tempdir().expect("tempdir");
+    let payload = deterministic_bytes(1024 * 1024 + 512, 83);
+    let expected_sha = sha256_hex(&payload);
+
+    let mut behavior_old = MockBehavior::new(payload.clone(), "\"old-cdn-etag\"");
+    behavior_old.chunk_size = 32 * 1024;
+    behavior_old.chunk_delay = Duration::from_millis(12);
+    let addr_old = spawn_mock_http_server(behavior_old.clone()).await;
+
+    let behavior_new = MockBehavior::new(payload.clone(), "\"completely-different-etag\"");
+    *behavior_new.last_modified.lock().unwrap() = Some("Fri, 19 Dec 2026 12:00:00 GMT".to_string());
+    let addr_new = spawn_mock_http_server(behavior_new.clone()).await;
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let save_path = dir.path().join("refreshed_movie.mp4");
+    let url_old = format!("http://{addr_old}/mirror1/movie.mp4?token=expired");
+    let url_new = format!("http://{addr_new}/mirror2/movie.mp4?token=fresh");
+
+    let dl_id = {
+        let db = Database::open(&db_path).unwrap();
+        insert_test_download(&db, &url_old, &save_path)
+    };
+    let db = Arc::new(std::sync::Mutex::new(Database::open(&db_path).unwrap()));
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<HttpProgressEvent>();
+    let cfg = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 2,
+        checkpoint_interval: Duration::from_millis(25),
+        ..Default::default()
+    };
+
+    tokio::spawn(async move {
+        while let Some(evt) = prog_rx.recv().await {
+            if evt.downloaded_bytes >= 256 * 1024 {
+                let _ = cancel_tx.send(true);
+                break;
+            }
+        }
+    });
+
+    let err = run_http_download(
+        db.clone(),
+        HttpDownloadRequest {
+            download_id: dl_id,
+            url: url_old,
+            referrer_url: None,
+            save_path: save_path.clone(),
+            headers: BTreeMap::new(),
+        },
+        cfg.clone(),
+        cancel_rx,
+        Some(prog_tx),
+    )
+    .await
+    .expect_err("initial download must pause");
+    assert!(matches!(err, HttpEngineError::Paused));
+
+    // Refresh link in DB (clears final_url, updates url, preserves segments & .hmdm.part).
+    db.lock()
+        .unwrap()
+        .refresh_download_link(dl_id, &url_new, None)
+        .expect("refresh_download_link");
+
+    let (_tx2, rx2) = watch::channel(false);
+    let outcome = run_http_download(
+        db.clone(),
+        HttpDownloadRequest {
+            download_id: dl_id,
+            url: url_new.clone(),
+            referrer_url: None,
+            save_path: save_path.clone(),
+            headers: BTreeMap::new(),
+        },
+        cfg,
+        rx2,
+        None,
+    )
+    .await
+    .expect("Refresh Link resume with matching 64KB overlap must succeed");
+
+    assert!(
+        !outcome.restarted_due_to_validator_change,
+        "must NOT restart from byte 0 when 64KB overlap matches"
+    );
+    assert_eq!(outcome.final_url, url_new);
+    let written = std::fs::read(&outcome.final_path).expect("read final file");
+    assert_eq!(sha256_hex(&written), expected_sha);
+
+    // Ensure the new server did NOT receive a restart-from-zero `bytes=0-` request.
+    let new_reqs = behavior_new.requests.lock().unwrap().clone();
+    assert!(
+        !new_reqs
+            .iter()
+            .any(|r| r.range.as_deref() == Some("bytes=0-")),
+        "expected seamless ranged resume without bytes=0- restart, saw: {new_reqs:?}"
+    );
+}
+
+#[tokio::test]
+async fn refresh_link_rejects_mismatched_bytes_and_preserves_part_file_untouched() {
+    let dir = tempdir().expect("tempdir");
+    let payload_a = deterministic_bytes(1024 * 1024, 19);
+    // Same total size as payload_a, completely different byte content & ETag!
+    let payload_b = deterministic_bytes(1024 * 1024, 211);
+
+    let mut behavior_old = MockBehavior::new(payload_a.clone(), "\"etag-original\"");
+    behavior_old.chunk_size = 32 * 1024;
+    behavior_old.chunk_delay = Duration::from_millis(12);
+    let addr_old = spawn_mock_http_server(behavior_old).await;
+
+    let behavior_wrong = MockBehavior::new(payload_b, "\"etag-wrong-file\"");
+    let addr_wrong = spawn_mock_http_server(behavior_wrong).await;
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let save_path = dir.path().join("verify_mismatch.bin");
+    let url_old = format!("http://{addr_old}/correct.bin");
+    let url_wrong = format!("http://{addr_wrong}/wrong.bin");
+
+    let dl_id = {
+        let db = Database::open(&db_path).unwrap();
+        insert_test_download(&db, &url_old, &save_path)
+    };
+    let db = Arc::new(std::sync::Mutex::new(Database::open(&db_path).unwrap()));
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<HttpProgressEvent>();
+    let cfg = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 2,
+        checkpoint_interval: Duration::from_millis(25),
+        ..Default::default()
+    };
+
+    tokio::spawn(async move {
+        while let Some(evt) = prog_rx.recv().await {
+            if evt.downloaded_bytes >= 200 * 1024 {
+                let _ = cancel_tx.send(true);
+                break;
+            }
+        }
+    });
+
+    let err = run_http_download(
+        db.clone(),
+        HttpDownloadRequest {
+            download_id: dl_id,
+            url: url_old,
+            referrer_url: None,
+            save_path: save_path.clone(),
+            headers: BTreeMap::new(),
+        },
+        cfg.clone(),
+        cancel_rx,
+        Some(prog_tx),
+    )
+    .await
+    .expect_err("must pause");
+    assert!(matches!(err, HttpEngineError::Paused));
+
+    let part_path = part_path_for(&save_path).expect("part_path");
+    let part_before_sha = sha256_hex(&std::fs::read(&part_path).expect("read part"));
+    let segs_before = db.lock().unwrap().list_segments(dl_id).unwrap();
+
+    db.lock()
+        .unwrap()
+        .refresh_download_link(dl_id, &url_wrong, None)
+        .expect("refresh_download_link");
+
+    let (_tx2, rx2) = watch::channel(false);
+    let mismatch_err = run_http_download(
+        db.clone(),
+        HttpDownloadRequest {
+            download_id: dl_id,
+            url: url_wrong,
+            referrer_url: None,
+            save_path: save_path.clone(),
+            headers: BTreeMap::new(),
+        },
+        cfg,
+        rx2,
+        None,
+    )
+    .await
+    .expect_err("mismatched bytes must fail with RefreshContentMismatch");
+
+    assert!(
+        matches!(mismatch_err, HttpEngineError::RefreshContentMismatch { .. }),
+        "expected RefreshContentMismatch, got: {mismatch_err:?}"
+    );
+    assert!(part_path.is_file(), ".hmdm.part MUST be preserved");
+    assert_eq!(
+        sha256_hex(&std::fs::read(&part_path).expect("read part after mismatch")),
+        part_before_sha,
+        ".hmdm.part bytes MUST remain untouched"
+    );
+    let segs_after = db.lock().unwrap().list_segments(dl_id).unwrap();
+    assert_eq!(
+        segs_after.len(),
+        segs_before.len(),
+        "segments MUST NOT be cleared on RefreshContentMismatch"
+    );
+}
+
+#[tokio::test]
+async fn site_connections_persists_degraded_cap_on_429_and_clamps_subsequent_download() {
+    let dir = tempdir().expect("tempdir");
+    let payload = Arc::new(deterministic_bytes(1024 * 1024, 73));
+    let expected_sha = sha256_hex(&payload);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let max_seen_conns = Arc::new(AtomicUsize::new(0));
+    let rejected_429_count = Arc::new(AtomicUsize::new(0));
+    let max_allowed = 2usize;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let srv_payload = Arc::clone(&payload);
+    let srv_active = Arc::clone(&active_conns);
+    let srv_max_seen = Arc::clone(&max_seen_conns);
+    let srv_429 = Arc::clone(&rejected_429_count);
+    let srv = tokio::spawn(async move {
+        struct ConnGuard(Arc<AtomicUsize>);
+        impl Drop for ConnGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let data = Arc::clone(&srv_payload);
+            let active = Arc::clone(&srv_active);
+            let max_seen = Arc::clone(&srv_max_seen);
+            let count_429 = Arc::clone(&srv_429);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                let _guard = ConnGuard(Arc::clone(&active));
+                max_seen.fetch_max(cur, Ordering::SeqCst);
+
+                if cur > max_allowed {
+                    count_429.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let range_hdr = req_str
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    .and_then(|l| l.split_once(':'))
+                    .map(|(_, v)| v.trim().to_string());
+                let total = data.len();
+                let (s, e) = range_hdr
+                    .as_deref()
+                    .and_then(|r| parse_range_header(r, total))
+                    .unwrap_or((0, total - 1));
+                let slice = &data[s..=e];
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                // Stream slowly enough so concurrent connections overlap.
+                for chunk in slice.chunks(32 * 1024) {
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                    if sock.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let db = Arc::new(std::sync::Mutex::new(Database::open(&db_path).unwrap()));
+
+    let url1 = format!("http://{addr}/file1.bin");
+    let save1 = dir.path().join("file1.bin");
+    let dl1 = insert_test_download(&db.lock().unwrap(), &url1, &save1);
+
+    let cfg1 = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 4,
+        max_retries: 1,
+        initial_backoff: Duration::from_millis(5),
+        ..Default::default()
+    };
+    let (_tx1, rx1) = watch::channel(false);
+    let out1 = run_http_download(
+        db.clone(),
+        HttpDownloadRequest {
+            download_id: dl1,
+            url: url1,
+            referrer_url: None,
+            save_path: save1,
+            headers: BTreeMap::new(),
+        },
+        cfg1,
+        rx1,
+        None,
+    )
+    .await
+    .expect("first download must gracefully degrade and finish intact");
+    assert_eq!(
+        sha256_hex(&std::fs::read(&out1.final_path).unwrap()),
+        expected_sha
+    );
+
+    let learned_cap = db
+        .lock()
+        .unwrap()
+        .get_site_max_connections("127.0.0.1")
+        .expect("query site_connections")
+        .expect("degraded host cap must be persisted in site_connections");
+    assert!(
+        learned_cap <= max_allowed,
+        "expected persisted cap <= {max_allowed}, got {learned_cap}"
+    );
+
+    // Reset counters and run a second download requesting 6 connections — must be clamped!
+    max_seen_conns.store(0, Ordering::SeqCst);
+    rejected_429_count.store(0, Ordering::SeqCst);
+
+    let url2 = format!("http://{addr}/file2.bin");
+    let save2 = dir.path().join("file2.bin");
+    let dl2 = insert_test_download(&db.lock().unwrap(), &url2, &save2);
+    let cfg2 = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 6,
+        max_retries: 1,
+        initial_backoff: Duration::from_millis(5),
+        ..Default::default()
+    };
+    let (_tx2, rx2) = watch::channel(false);
+    let out2 = run_http_download(
+        db.clone(),
+        HttpDownloadRequest {
+            download_id: dl2,
+            url: url2,
+            referrer_url: None,
+            save_path: save2,
+            headers: BTreeMap::new(),
+        },
+        cfg2,
+        rx2,
+        None,
+    )
+    .await
+    .expect("clamped second download must succeed");
+
+    srv.abort();
+    assert_eq!(
+        sha256_hex(&std::fs::read(&out2.final_path).unwrap()),
+        expected_sha
+    );
+    assert!(
+        max_seen_conns.load(Ordering::SeqCst) <= learned_cap,
+        "second download exceeded learned cap {learned_cap}: saw {} concurrent conns",
+        max_seen_conns.load(Ordering::SeqCst)
+    );
+    assert_eq!(
+        rejected_429_count.load(Ordering::SeqCst),
+        0,
+        "clamped second download should trigger zero 429s"
+    );
+}
+
+#[tokio::test]
+async fn ua_fallback_retry_recovers_from_custom_ua_403() {
+    let dir = tempdir().expect("tempdir");
+    let payload = Arc::new(deterministic_bytes(128 * 1024, 37));
+    let expected_sha = sha256_hex(&payload);
+    let seen_headers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let srv_payload = Arc::clone(&payload);
+    let srv_seen = Arc::clone(&seen_headers);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let data = Arc::clone(&srv_payload);
+            let seen = Arc::clone(&srv_seen);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                seen.lock().unwrap().push(req_str.clone());
+                let lower = req_str.to_ascii_lowercase();
+                let has_sec_fetch = lower.contains("sec-fetch-");
+                let has_app_ua = req_str.contains(APP_FALLBACK_USER_AGENT);
+                if has_sec_fetch || !has_app_ua {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    data.len() - 1,
+                    data.len(),
+                    data.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&data).await;
+            });
+        }
+    });
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let save_path = dir.path().join("ua_recovered.bin");
+    let url = format!("http://{addr}/protected.bin");
+    let dl_id = {
+        let db = Database::open(&db_path).unwrap();
+        insert_test_download(&db, &url, &save_path)
+    };
+    let db = Arc::new(std::sync::Mutex::new(Database::open(&db_path).unwrap()));
+
+    let mut custom_headers = BTreeMap::new();
+    custom_headers.insert(
+        "User-Agent".to_string(),
+        "Mozilla/5.0 (Windows NT 10.0) Chrome/131.0".to_string(),
+    );
+    custom_headers.insert("Sec-Fetch-Mode".to_string(), "navigate".to_string());
+    custom_headers.insert("Sec-Fetch-Site".to_string(), "cross-site".to_string());
+
+    let cfg = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 1,
+        ua_fallback_retry: true,
+        ..Default::default()
+    };
+    let (_tx, rx) = watch::channel(false);
+    let outcome = run_http_download(
+        db,
+        HttpDownloadRequest {
+            download_id: dl_id,
+            url,
+            referrer_url: None,
+            save_path,
+            headers: custom_headers,
+        },
+        cfg,
+        rx,
+        None,
+    )
+    .await
+    .expect("UA fallback retry must recover from custom-UA 403");
+
+    srv.abort();
+    assert_eq!(
+        sha256_hex(&std::fs::read(&outcome.final_path).unwrap()),
+        expected_sha
+    );
+    let recorded = seen_headers.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2, "expected initial 403 + 1 fallback retry");
+    assert!(recorded[0].to_ascii_lowercase().contains("sec-fetch-mode"));
+    assert!(!recorded[1].to_ascii_lowercase().contains("sec-fetch-"));
+    assert!(recorded[1].contains(APP_FALLBACK_USER_AGENT));
+}
+
+#[tokio::test]
+async fn permanent_http_sets_downloaded_zero_true_on_404_and_410_at_byte_0() {
+    let dir = tempdir().expect("tempdir");
+    let payload = deterministic_bytes(64 * 1024, 9);
+    let behavior = MockBehavior::new(payload, "\"perm-etag\"");
+    let addr = spawn_mock_http_server(behavior.clone()).await;
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let db = Arc::new(std::sync::Mutex::new(Database::open(&db_path).unwrap()));
+    let cfg = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 1,
+        ..Default::default()
+    };
+
+    for status in [404u16, 410] {
+        *behavior.forced_terminal.lock().unwrap() = Some((status, Vec::new()));
+        let save_path = dir.path().join(format!("gone_{status}.bin"));
+        let url = format!("http://{addr}/gone_{status}.bin");
+        let dl_id = insert_test_download(&db.lock().unwrap(), &url, &save_path);
+        let (_tx, rx) = watch::channel(false);
+        let err = run_http_download(
+            db.clone(),
+            HttpDownloadRequest {
+                download_id: dl_id,
+                url,
+                referrer_url: None,
+                save_path,
+                headers: BTreeMap::new(),
+            },
+            cfg.clone(),
+            rx,
+            None,
+        )
+        .await
+        .expect_err("404/410 must fail");
+        assert!(
+            matches!(
+                err,
+                HttpEngineError::PermanentHttp {
+                    status: s,
+                    downloaded_zero: true,
+                    ..
+                } if s == status
+            ),
+            "expected PermanentHttp with downloaded_zero=true for HTTP {status}, got: {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resume_validator_change_preserves_part_file_by_default() {
+    let dir = tempdir().expect("tempdir");
+    let payload_a = deterministic_bytes(512 * 1024, 15);
+    let mut behavior = MockBehavior::new(payload_a.clone(), "\"etag-v1\"");
+    behavior.chunk_size = 32 * 1024;
+    behavior.chunk_delay = Duration::from_millis(12);
+    let addr = spawn_mock_http_server(behavior.clone()).await;
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let save_path = dir.path().join("preserve.bin");
+    let part_path = part_path_for(&save_path).expect("part path");
+    let url = format!("http://{addr}/preserve.bin");
+
+    let dl_id = {
+        let db = Database::open(&db_path).unwrap();
+        insert_test_download(&db, &url, &save_path)
+    };
+    let db = Arc::new(std::sync::Mutex::new(Database::open(&db_path).unwrap()));
+
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<HttpProgressEvent>();
+    let cfg = HttpEngineConfig {
+        allow_insecure_loopback: true,
+        segment_count: 1,
+        checkpoint_interval: Duration::from_millis(20),
+        ..Default::default()
+    };
+    let req = HttpDownloadRequest {
+        download_id: dl_id,
+        url,
+        referrer_url: None,
+        save_path: save_path.clone(),
+        headers: BTreeMap::new(),
+    };
+    tokio::spawn(async move {
+        while let Some(evt) = prog_rx.recv().await {
+            if evt.downloaded_bytes >= 128 * 1024 {
+                let _ = cancel_tx.send(true);
+                break;
+            }
+        }
+    });
+    let _ = run_http_download(
+        db.clone(),
+        req.clone(),
+        cfg.clone(),
+        cancel_rx,
+        Some(prog_tx),
+    )
+    .await
+    .expect_err("must pause");
+    let bytes_before = std::fs::read(&part_path).expect("part file exists after pause");
+    assert!(bytes_before.len() >= 128 * 1024);
+
+    // Captive portal simulation: server now answers 200 OK HTML (no range support, different size).
+    *behavior.support_range.lock().unwrap() = false;
+    *behavior.payload.lock().unwrap() = b"<html>Captive Portal Login</html>".to_vec();
+    *behavior.etag.lock().unwrap() = Some("\"portal-html\"".to_string());
+
+    let (_tx2, rx2) = watch::channel(false);
+    let err = run_http_download(db.clone(), req, cfg, rx2, None)
+        .await
+        .expect_err("default resume must refuse truncating on server change");
+    assert!(
+        matches!(err, HttpEngineError::ServerChanged { .. }),
+        "got: {err:?}"
+    );
+    let bytes_after = std::fs::read(&part_path).expect("part file must NOT be deleted");
+    assert_eq!(
+        bytes_after, bytes_before,
+        "partial bytes must NOT be truncated"
+    );
+    let rec = db.lock().unwrap().get_download(dl_id).unwrap().unwrap();
+    assert_eq!(rec.status, DownloadStatus::NeedsRefresh);
+    assert_eq!(rec.error_code.as_deref(), Some("SERVER_CHANGED"));
+}
+
+#[tokio::test]
+async fn resume_all_segments_already_completed_finalizes_without_truncating() {
+    let dir = tempdir().expect("tempdir");
+    let payload = deterministic_bytes(128 * 1024, 23);
+    let expected_sha = sha256_hex(&payload);
+    let db_path = dir.path().join("hmdm.sqlite");
+    let save_path = dir.path().join("recovered.bin");
+    let part_path = part_path_for(&save_path).expect("part path");
+    std::fs::write(&part_path, &payload).expect("write completed part");
+
+    let dl_id = {
+        let mut db = Database::open(&db_path).unwrap();
+        let id = insert_test_download(&db, "http://127.0.0.1:9/unreachable.bin", &save_path);
+        db.update_download_metadata(
+            id,
+            Some("http://127.0.0.1:9/unreachable.bin"),
+            "recovered.bin",
+            &save_path.display().to_string(),
+            Some(payload.len() as i64),
+            false,
+            Some("\"done\""),
+            None,
+            true,
+        )
+        .unwrap();
+        db.upsert_segments(
+            id,
+            &[core_engine::db::SegmentInput {
+                segment_index: 0,
+                start_byte: 0,
+                end_byte: Some(payload.len() as i64 - 1),
+                downloaded_bytes: payload.len() as i64,
+                state: SegmentState::Completed,
+            }],
+        )
+        .unwrap();
+        id
+    };
+    let db = Arc::new(std::sync::Mutex::new(Database::open(&db_path).unwrap()));
+    let (_tx, rx) = watch::channel(false);
+    let outcome = run_http_download(
+        db.clone(),
+        HttpDownloadRequest {
+            download_id: dl_id,
+            url: "http://127.0.0.1:9/unreachable.bin".to_string(),
+            referrer_url: None,
+            save_path: save_path.clone(),
+            headers: BTreeMap::new(),
+        },
+        HttpEngineConfig {
+            allow_insecure_loopback: true,
+            ..Default::default()
+        },
+        rx,
+        None,
+    )
+    .await
+    .expect("must recover completed part without hitting network or truncating");
+
+    assert_eq!(
+        sha256_hex(&std::fs::read(&outcome.final_path).unwrap()),
+        expected_sha
+    );
+    assert!(!part_path.exists());
+}
+
+#[tokio::test]
+async fn content_range_mismatched_start_offset_is_rejected_without_corruption() {
+    let dir = tempdir().expect("tempdir");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().unwrap();
+    let payload = deterministic_bytes(256 * 1024, 41);
+
+    // Server ignores start offset on the second request and always replies bytes 0-..
+    let srv = tokio::spawn({
+        let payload = payload.clone();
+        async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let payload = payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let total = payload.len();
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{total}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n",
+                        total - 1
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&payload).await;
+                });
+            }
+        }
+    });
+
+    let db_path = dir.path().join("hmdm.sqlite");
+    let save_path = dir.path().join("bad_range.bin");
+    let part_path = part_path_for(&save_path).expect("part path");
+    std::fs::write(&part_path, &payload[..128 * 1024]).expect("write part");
+    let url = format!("http://{addr}/bad_range.bin");
+
+    let dl_id = {
+        let mut db = Database::open(&db_path).unwrap();
+        let id = insert_test_download(&db, &url, &save_path);
+        db.update_download_metadata(
+            id,
+            Some(&url),
+            "bad_range.bin",
+            &save_path.display().to_string(),
+            Some(payload.len() as i64),
+            false,
+            Some("\"r\""),
+            None,
+            true,
+        )
+        .unwrap();
+        db.upsert_segments(
+            id,
+            &[core_engine::db::SegmentInput {
+                segment_index: 0,
+                start_byte: 0,
+                end_byte: Some(payload.len() as i64 - 1),
+                downloaded_bytes: 128 * 1024,
+                state: SegmentState::Pending,
+            }],
+        )
+        .unwrap();
+        id
+    };
+
+    let db = Arc::new(std::sync::Mutex::new(Database::open(&db_path).unwrap()));
+    let (_tx, rx) = watch::channel(false);
+    let err = run_http_download(
+        db,
+        HttpDownloadRequest {
+            download_id: dl_id,
+            url,
+            referrer_url: None,
+            save_path,
+            headers: BTreeMap::new(),
+        },
+        HttpEngineConfig {
+            allow_insecure_loopback: true,
+            segment_count: 1,
+            ..Default::default()
+        },
+        rx,
+        None,
+    )
+    .await
+    .expect_err("mismatched Content-Range start offset must fail");
+    srv.abort();
+    assert!(
+        matches!(
+            err,
+            HttpEngineError::TransientHttp {
+                status: Some(206),
+                ..
+            }
+        ),
+        "got: {err:?}"
+    );
+    assert_eq!(std::fs::read(&part_path).unwrap().len(), 128 * 1024);
 }

@@ -20,10 +20,12 @@ use crate::db::{
     SegmentState,
 };
 use crate::motw::apply_mark_of_the_web;
-use crate::preflight::{check_disk_preflight, PreflightError, SleepInhibitorGuard};
+use crate::preflight::{
+    check_disk_preflight, enable_ntfs_sparse, PreflightError, SleepInhibitorGuard,
+};
 use crate::sanitize::{parse_content_disposition_filename, sanitize_filename, MAX_FULL_PATH_UTF16};
 use crate::security::{validate_download_url, SecurityError};
-use crate::tools::{build_platform_http_client, ToolError};
+use crate::tools::{build_platform_http_client_with_connect_timeout, ToolError};
 
 pub const DEFAULT_STATIC_SEGMENTS: usize = 16;
 pub const MAX_STATIC_SEGMENTS: usize = 32;
@@ -40,6 +42,9 @@ pub const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 pub const RESUME_REWIND_BYTES: u64 = 65_536;
 pub const DEFAULT_CHECKPOINT_INTERVAL_MS: u64 = 2_500;
 pub const PART_FILE_EXTENSION: &str = ".hmdm.part";
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+pub const DEFAULT_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+pub const APP_FALLBACK_USER_AGENT: &str = "HMDM/0.3.0 (Windows NT 10.0; Win64; x64)";
 
 /// How often an idle (waiting-for-bytes) worker re-checks whether it still owns its segment.
 const OWNERSHIP_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -56,12 +61,22 @@ pub struct HttpEngineConfig {
     pub initial_backoff: Duration,
     pub max_retry_after: Duration,
     pub request_timeout: Duration,
+    /// Timeout waiting for response headers on `send()` (default 120s for Debrid / slow cloud prep).
+    pub response_header_timeout: Duration,
     pub allow_insecure_loopback: bool,
     /// When `Some(chunk)`, every ranged GET asks for at most `chunk` bytes and the worker
     /// loops to the next chunk (defeats per-request throttling, e.g. `googlevideo.com`).
     pub max_request_chunk_bytes: Option<u64>,
     /// Shared token-bucket limit across all connections of this download (`None`/`0` = off).
     pub speed_limit_bps: Option<u64>,
+    /// When `true`, an initial request with custom headers returning 403/406/400 retries once
+    /// with the HMDM desktop User-Agent and without `Sec-Fetch-*` headers.
+    pub ua_fallback_retry: bool,
+    /// When `true`, forces 64 KB byte-overlap verification when resuming from a refreshed URL.
+    pub refresh_resume: bool,
+    /// When `false` (default), a normal resume mismatch or HTTP 416 preserves `.hmdm.part`
+    /// and sets `NeedsRefresh` (`SERVER_CHANGED`) instead of truncating partial progress.
+    pub allow_restart_on_validator_change: bool,
 }
 
 impl Default for HttpEngineConfig {
@@ -73,9 +88,13 @@ impl Default for HttpEngineConfig {
             initial_backoff: Duration::from_millis(500),
             max_retry_after: Duration::from_secs(30),
             request_timeout: Duration::from_secs(60),
+            response_header_timeout: DEFAULT_RESPONSE_HEADER_TIMEOUT,
             allow_insecure_loopback: false,
             max_request_chunk_bytes: None,
             speed_limit_bps: None,
+            ua_fallback_retry: true,
+            refresh_resume: false,
+            allow_restart_on_validator_change: false,
         }
     }
 }
@@ -135,7 +154,15 @@ pub enum HttpEngineError {
     #[error("Download blocked or link expired (HTTP {status}): {reason}")]
     BlockedOrExpired { status: u16, reason: String },
     #[error("Permanent HTTP failure (HTTP {status}): {reason}")]
-    PermanentHttp { status: u16, reason: String },
+    PermanentHttp {
+        status: u16,
+        reason: String,
+        downloaded_zero: bool,
+    },
+    #[error("Refreshed link content mismatch: {reason}")]
+    RefreshContentMismatch { reason: String },
+    #[error("Server file or range capability changed: {reason}")]
+    ServerChanged { reason: String },
     #[error("Transient HTTP error: {reason}")]
     TransientHttp { status: Option<u16>, reason: String },
     #[error("Download paused")]
@@ -152,13 +179,70 @@ pub enum HttpEngineError {
     Io(#[from] io::Error),
 }
 
+/// Parses `bytes <start>-<end>/<total|*>`, returning `(start, end, total)`.
+pub fn parse_content_range(header_val: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = header_val
+        .trim()
+        .strip_prefix("bytes ")
+        .or_else(|| header_val.trim().strip_prefix("BYTES "))?;
+    let (range_part, total_part) = rest.trim().rsplit_once('/')?;
+    let (start_str, end_str) = range_part.trim().split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total_str = total_part.trim();
+    let total = if total_str == "*" || total_str.is_empty() {
+        None
+    } else {
+        Some(total_str.parse::<u64>().ok()?)
+    };
+    Some((start, end, total))
+}
+
 pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    if let Some((_, _, total)) = parse_content_range(header_val) {
+        return total;
+    }
     let (_range_part, total_part) = header_val.trim().rsplit_once('/')?;
     let total_str = total_part.trim();
     if total_str == "*" || total_str.is_empty() {
         return None;
     }
     total_str.parse::<u64>().ok()
+}
+
+fn verify_partial_content_start(
+    resp: &reqwest::Response,
+    expected_start: u64,
+) -> Result<(), HttpEngineError> {
+    if expected_start == 0 {
+        return Ok(());
+    }
+    if resp.status() != StatusCode::PARTIAL_CONTENT {
+        return Err(HttpEngineError::TransientHttp {
+            status: Some(resp.status().as_u16()),
+            reason: "server ignored Range request".to_string(),
+        });
+    }
+    if let Some(cr) = header_str(resp.headers(), "content-range") {
+        let Some((actual_start, _, _)) = parse_content_range(cr) else {
+            return Err(HttpEngineError::TransientHttp {
+                status: Some(206),
+                reason: "server returned malformed Content-Range header".to_string(),
+            });
+        };
+        if actual_start != expected_start {
+            return Err(HttpEngineError::TransientHttp {
+                status: Some(206),
+                reason: format!(
+                    "server returned mismatched Content-Range start offset (expected {expected_start}, got {actual_start})"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub fn validators_match(
@@ -342,6 +426,39 @@ fn backoff_for_attempt(cfg: &HttpEngineConfig, attempt: usize) -> Duration {
         .min(cfg.max_retry_after)
 }
 
+fn build_ua_fallback_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in headers {
+        let lower = k.trim().to_ascii_lowercase();
+        if lower == "user-agent" || lower.starts_with("sec-fetch-") {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    out.insert(
+        "User-Agent".to_string(),
+        APP_FALLBACK_USER_AGENT.to_string(),
+    );
+    out
+}
+
+fn attach_downloaded_zero(err: HttpEngineError, downloaded_bytes: u64) -> HttpEngineError {
+    match err {
+        HttpEngineError::PermanentHttp { status, reason, .. } => HttpEngineError::PermanentHttp {
+            status,
+            reason,
+            downloaded_zero: downloaded_bytes == 0,
+        },
+        other => other,
+    }
+}
+
+fn host_from_url(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+}
+
 async fn send_get_with_retry(
     client: &reqwest::Client,
     url: &str,
@@ -351,26 +468,40 @@ async fn send_get_with_retry(
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<reqwest::Response, HttpEngineError> {
     let mut attempt = 0usize;
+    let mut used_ua_fallback = false;
+    let mut fallback_headers: Option<BTreeMap<String, String>> = None;
+
     loop {
         if *cancel_rx.borrow() {
             return Err(HttpEngineError::Paused);
         }
 
-        let header_map = build_header_map(headers, range_header);
+        let active_headers = fallback_headers.as_ref().unwrap_or(headers);
+        let header_map = build_header_map(active_headers, range_header);
+        let send_fut = client.get(url).headers(header_map).send();
         let resp_res = tokio::select! {
             biased;
             _ = wait_for_cancel(cancel_rx) => return Err(HttpEngineError::Paused),
-            r = client.get(url).headers(header_map).timeout(cfg.request_timeout).send() => r,
+            r = tokio::time::timeout(cfg.response_header_timeout, send_fut) => r,
         };
 
         match resp_res {
-            Ok(resp) => {
+            Ok(Ok(resp)) => {
                 let status = resp.status();
                 if status.is_success() || status == StatusCode::PARTIAL_CONTENT {
                     return Ok(resp);
                 }
                 let code = status.as_u16();
-                if matches!(code, 401 | 403) {
+                if matches!(code, 400 | 403 | 406)
+                    && cfg.ua_fallback_retry
+                    && !used_ua_fallback
+                    && !headers.is_empty()
+                {
+                    used_ua_fallback = true;
+                    fallback_headers = Some(build_ua_fallback_headers(headers));
+                    continue;
+                }
+                if matches!(code, 401 | 403) || (used_ua_fallback && matches!(code, 400 | 406)) {
                     let cf_note = header_str(resp.headers(), "cf-mitigated")
                         .map(|v| format!(" (cf-mitigated: {v})"))
                         .unwrap_or_default();
@@ -383,6 +514,7 @@ async fn send_get_with_retry(
                     return Err(HttpEngineError::PermanentHttp {
                         status: code,
                         reason: status.to_string(),
+                        downloaded_zero: true,
                     });
                 }
                 if matches!(code, 429 | 503) && attempt < cfg.max_retries {
@@ -399,7 +531,7 @@ async fn send_get_with_retry(
                     reason: format!("HTTP {status}"),
                 });
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 if attempt < cfg.max_retries {
                     let wait = backoff_for_attempt(cfg, attempt);
                     attempt += 1;
@@ -411,6 +543,23 @@ async fn send_get_with_retry(
                 return Err(HttpEngineError::TransientHttp {
                     status: err.status().map(|s| s.as_u16()),
                     reason: err.to_string(),
+                });
+            }
+            Err(_elapsed) => {
+                if attempt < cfg.max_retries {
+                    let wait = backoff_for_attempt(cfg, attempt);
+                    attempt += 1;
+                    if sleep_with_cancel(wait, cancel_rx).await {
+                        return Err(HttpEngineError::Paused);
+                    }
+                    continue;
+                }
+                return Err(HttpEngineError::TransientHttp {
+                    status: None,
+                    reason: format!(
+                        "response header timed out after {}s",
+                        cfg.response_header_timeout.as_secs()
+                    ),
                 });
             }
         }
@@ -439,6 +588,47 @@ fn seek_write_all(file: &File, mut offset: u64, mut bytes: &[u8]) -> io::Result<
         bytes = &bytes[written..];
     }
     Ok(())
+}
+
+fn seek_read_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        let read = file.seek_read(buf, offset)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "partial file shorter than expected overlap window",
+            ));
+        }
+        offset += read as u64;
+        buf = &mut buf[read..];
+    }
+    Ok(())
+}
+
+async fn read_response_prefix(
+    resp: &mut reqwest::Response,
+    min_bytes: usize,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Vec<u8>, HttpEngineError> {
+    let mut out = Vec::with_capacity(min_bytes);
+    while out.len() < min_bytes {
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_cancel(cancel_rx) => return Err(HttpEngineError::Paused),
+            res = resp.chunk() => res,
+        };
+        match next {
+            Ok(Some(chunk)) => out.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(e) => {
+                return Err(HttpEngineError::TransientHttp {
+                    status: e.status().map(|s| s.as_u16()),
+                    reason: e.to_string(),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -533,6 +723,7 @@ struct SegmentCoordinator {
     active_workers: usize,
     max_workers: usize,
     dynamic: bool,
+    degraded: bool,
     next_index: i64,
 }
 
@@ -551,6 +742,7 @@ impl SegmentCoordinator {
             active_workers: 0,
             max_workers: max_workers.max(1),
             dynamic,
+            degraded: false,
             next_index,
         }
     }
@@ -704,14 +896,16 @@ impl SegmentCoordinator {
         best_takeover.map(|(i, _)| self.assign(i))
     }
 
-    /// Graceful degradation after HTTP 429/403 on a secondary connection: if at least one
-    /// other connection is healthy, return the segment to `Pending`, lower the concurrency
-    /// target and retire this worker. Returns `false` when the error must abort the job.
-    fn try_degrade(&mut self, task: WorkerTask) -> bool {
+    /// Graceful degradation after HTTP 429/503/403 on a secondary connection: if at least one
+    /// other connection is healthy (or already completed a segment while `max_workers > 1`),
+    /// return the segment to `Pending`, lower the concurrency target and retire this worker.
+    /// Returns `None` when the error must abort the job, `Some(None)` if already taken over,
+    /// or `Some(Some(new_max))` when degraded to a new concurrency cap.
+    fn try_degrade(&mut self, task: WorkerTask) -> Option<Option<usize>> {
         if !self.is_owner(task) {
             // Already taken over by someone else: this worker simply retires.
             self.active_workers = self.active_workers.saturating_sub(1);
-            return true;
+            return Some(None);
         }
         let now = Instant::now();
         let healthy_peers = self
@@ -724,17 +918,32 @@ impl SegmentCoordinator {
                     && now.duration_since(self.last_byte_at[*i]) < DEGRADE_PEER_RECENCY
             })
             .count();
-        if healthy_peers == 0 || self.active_workers <= 1 {
-            return false;
-        }
+        let completed_peers = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| *i != task.vec_idx && s.is_done())
+            .count();
+
+        let new_max = if healthy_peers > 0 && self.active_workers > 1 {
+            (self.active_workers - 1)
+                .min(self.max_workers.saturating_sub(1))
+                .max(1)
+        } else if completed_peers > 0 && self.max_workers > 1 {
+            (self.max_workers - 1).max(1)
+        } else {
+            return None;
+        };
+
         let i = task.vec_idx;
         self.worker_generation[i] += 1;
         self.segments[i].state = SegmentState::Pending;
         self.reserved_until[i] = self.segments[i].committed_offset();
         self.speed_ema_bps[i] = 0.0;
-        self.max_workers = (self.active_workers - 1).max(1);
-        self.active_workers -= 1;
-        true
+        self.max_workers = new_max;
+        self.degraded = true;
+        self.active_workers = self.active_workers.saturating_sub(1);
+        Some(Some(new_max))
     }
 
     fn snapshot(&self) -> (Vec<SegmentInput>, Vec<f64>, u64) {
@@ -771,6 +980,8 @@ struct WorkerCtx {
     cfg: HttpEngineConfig,
     file: Arc<File>,
     coord: Arc<Mutex<SegmentCoordinator>>,
+    db: Arc<Mutex<Database>>,
+    site_host: Option<String>,
     limiter: Option<Arc<RateLimiter>>,
     supports_range: bool,
 }
@@ -883,6 +1094,7 @@ async fn stream_response_into_segment(
     let mut write_offset = start_offset;
     let mut buf: Vec<u8> = Vec::with_capacity(WRITE_BATCH_BYTES);
     let mut last_flush = Instant::now();
+    let mut last_data_at = Instant::now();
 
     loop {
         let next = tokio::select! {
@@ -908,6 +1120,16 @@ async fn stream_response_into_segment(
                 {
                     return Ok(StreamEnd::TakenOver);
                 }
+                if last_data_at.elapsed() >= ctx.cfg.request_timeout {
+                    flush_buffer(ctx, task, &mut buf, &mut write_offset, &mut last_flush).await?;
+                    return Err(HttpEngineError::TransientHttp {
+                        status: None,
+                        reason: format!(
+                            "stream stalled without data for {}s",
+                            ctx.cfg.request_timeout.as_secs()
+                        ),
+                    });
+                }
             }
             Next::Data(Err(e)) => {
                 flush_buffer(ctx, task, &mut buf, &mut write_offset, &mut last_flush).await?;
@@ -926,6 +1148,7 @@ async fn stream_response_into_segment(
                 if chunk.is_empty() {
                     continue;
                 }
+                last_data_at = Instant::now();
                 if let Some(limiter) = &ctx.limiter {
                     let wait = limiter.reserve(chunk.len());
                     if !wait.is_zero() && sleep_with_cancel(wait, cancel_rx).await {
@@ -1038,12 +1261,8 @@ async fn run_segment_task(
                     cancel_rx,
                 )
                 .await?;
-                if offset > 0 && r.status() != StatusCode::PARTIAL_CONTENT {
-                    // Writing a 200 full body at a non-zero offset would corrupt the file.
-                    return Err(HttpEngineError::TransientHttp {
-                        status: Some(r.status().as_u16()),
-                        reason: "server ignored Range request".to_string(),
-                    });
+                if offset > 0 {
+                    verify_partial_content_start(&r, offset)?;
                 }
                 r
             }
@@ -1119,13 +1338,23 @@ async fn segment_worker(
         match run_segment_task(&ctx, task, pre_resp.take(), &mut cancel_rx).await {
             Ok(TaskEnd::Completed | TaskEnd::TakenOver) => {}
             Err(err) => {
-                let mut guard = lock_coord(&ctx.coord);
-                if !matches!(err, HttpEngineError::Paused)
-                    && is_degradable(&err)
-                    && guard.try_degrade(task)
-                {
+                let degrade_res = {
+                    let mut guard = lock_coord(&ctx.coord);
+                    if !matches!(err, HttpEngineError::Paused) && is_degradable(&err) {
+                        guard.try_degrade(task)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(new_max_opt) = degrade_res {
+                    if let (Some(new_max), Some(ref host)) = (new_max_opt, &ctx.site_host) {
+                        if let Ok(db_guard) = ctx.db.lock() {
+                            let _ = db_guard.record_site_degrade(host, new_max);
+                        }
+                    }
                     return Ok(());
                 }
+                let mut guard = lock_coord(&ctx.coord);
                 guard.active_workers = guard.active_workers.saturating_sub(1);
                 return Err(err);
             }
@@ -1220,10 +1449,11 @@ pub async fn probe_direct_url(
         initial_backoff: Duration::from_millis(250),
         max_retry_after: Duration::from_secs(5),
         request_timeout: PROBE_TIMEOUT,
+        response_header_timeout: PROBE_TIMEOUT,
         ..Default::default()
     };
     let target = validate_url_with_config(url, &cfg)?;
-    let client = build_platform_http_client()?;
+    let client = build_platform_http_client_with_connect_timeout(DEFAULT_CONNECT_TIMEOUT)?;
     let (_cancel_tx, mut cancel_rx) = watch::channel(false);
     let resp = send_get_with_retry(
         &client,
@@ -1286,7 +1516,7 @@ pub async fn run_http_download(
     std::fs::create_dir_all(save_dir)?;
 
     let headers = merge_request_headers(&db, req.download_id, &req.headers);
-    let client = build_platform_http_client()?;
+    let client = build_platform_http_client_with_connect_timeout(DEFAULT_CONNECT_TIMEOUT)?;
 
     let (saved_rec, saved_segs) = {
         let guard = db_lock(&db)?;
@@ -1303,9 +1533,21 @@ pub async fn run_http_download(
     let mut work_segments: Vec<SegmentWork> = Vec::new();
     // vec index of the segment that receives the already-open probe response.
     let mut probe_vec_idx: Option<usize> = None;
+    // Verified overlap + any trailing leftover bytes read from `probe_resp` during Refresh Link.
+    let mut verified_prefix: Option<(u64, Vec<u8>)> = None;
 
     // Attempt resume only if we have recorded segments and an intact .hmdm.part file.
     if !saved_segs.is_empty() && part_path.is_file() {
+        let already_saved_bytes: u64 = saved_segs
+            .iter()
+            .map(|s| s.downloaded_bytes.max(0) as u64)
+            .sum();
+        let is_refresh_resume = cfg.refresh_resume
+            || saved_rec
+                .as_ref()
+                .is_some_and(|r| r.final_url.is_none() || r.url != target_url);
+
+        let mut all_segments_already_done = false;
         let first_incomplete: Option<&SegmentRecord> = saved_segs.iter().find(|s| {
             if s.state == SegmentState::Completed {
                 return false;
@@ -1315,12 +1557,42 @@ pub async fn run_http_download(
                 None => true,
             }
         });
+        if first_incomplete.is_none() {
+            all_segments_already_done = true;
+        }
 
-        if let Some(first_seg) = first_incomplete {
-            let rewind_start = apply_resume_rewind(
-                first_seg.start_byte as u64,
-                first_seg.downloaded_bytes as u64,
-            );
+        if all_segments_already_done {
+            // H1b: Every segment already finished before an earlier crash/rename error —
+            // recover straight to finalize without truncating `.hmdm.part`.
+            let total_saved = saved_rec
+                .as_ref()
+                .and_then(|r| r.total_bytes)
+                .and_then(|v| u64::try_from(v).ok())
+                .or(Some(already_saved_bytes));
+            resumed_from_existing = true;
+            for seg in &saved_segs {
+                work_segments.push(SegmentWork {
+                    index: seg.segment_index,
+                    start_byte: seg.start_byte as u64,
+                    end_byte: seg.end_byte.map(|v| v as u64),
+                    downloaded_bytes: seg.downloaded_bytes.max(0) as u64,
+                    state: SegmentState::Completed,
+                });
+            }
+            probe_info = Some(ProbeInfo {
+                final_url: saved_rec
+                    .as_ref()
+                    .and_then(|r| r.final_url.clone())
+                    .unwrap_or_else(|| target_url.clone()),
+                total_bytes: total_saved,
+                supports_range: true,
+                etag: saved_rec.as_ref().and_then(|r| r.etag.clone()),
+                last_modified: saved_rec.as_ref().and_then(|r| r.last_modified.clone()),
+            });
+        } else if let Some(first_seg) = first_incomplete {
+            let first_seg_start = first_seg.start_byte as u64;
+            let first_seg_dl = first_seg.downloaded_bytes.max(0) as u64;
+            let rewind_start = apply_resume_rewind(first_seg_start, first_seg_dl);
             let range_hdr = match first_seg.end_byte {
                 Some(end) => format!("bytes={rewind_start}-{end}"),
                 None => format!("bytes={rewind_start}-"),
@@ -1336,8 +1608,14 @@ pub async fn run_http_download(
             )
             .await
             {
-                Ok(resp) => {
+                Ok(mut resp) => {
                     let info = extract_probe_info(&resp);
+                    // M3: Verify Content-Range start offset matches rewind_start on 206 responses.
+                    let start_offset_ok = if resp.status() == StatusCode::PARTIAL_CONTENT {
+                        verify_partial_content_start(&resp, rewind_start).is_ok()
+                    } else {
+                        true
+                    };
 
                     let saved_total = saved_rec
                         .as_ref()
@@ -1351,14 +1629,182 @@ pub async fn run_http_download(
                         (None, None) => true,
                         _ => false,
                     };
-                    let validators_ok = validators_match(
-                        saved_etag,
-                        saved_lm,
-                        info.etag.as_deref(),
-                        info.last_modified.as_deref(),
-                    );
+                    let url_changed = saved_rec.as_ref().is_some_and(|r| {
+                        r.url != target_url
+                            || r.final_url
+                                .as_deref()
+                                .is_some_and(|f| f != info.final_url.as_str())
+                    });
+                    let no_validators_at_all = saved_etag.is_none()
+                        && saved_lm.is_none()
+                        && info.etag.is_none()
+                        && info.last_modified.is_none();
+                    // M4: If URL changed and neither side sent ETag/Last-Modified, do NOT assume match!
+                    let validators_ok = if url_changed && no_validators_at_all {
+                        false
+                    } else {
+                        validators_match(
+                            saved_etag,
+                            saved_lm,
+                            info.etag.as_deref(),
+                            info.last_modified.as_deref(),
+                        )
+                    };
+                    let needs_overlap_verify = (is_refresh_resume || url_changed)
+                        && (!validators_ok
+                            || cfg.refresh_resume
+                            || saved_rec.as_ref().is_some_and(|r| r.final_url.is_none()));
 
-                    if info.supports_range && total_matches && validators_ok {
+                    if !start_offset_ok {
+                        let reason =
+                            "server returned mismatched Content-Range start offset on resume"
+                                .to_string();
+                        if let Ok(db_guard) = db.lock() {
+                            let _ = db_guard.update_download_status(
+                                req.download_id,
+                                DownloadStatus::NeedsRefresh,
+                                Some("SERVER_CHANGED"),
+                                Some(&reason),
+                            );
+                        }
+                        return Err(HttpEngineError::TransientHttp {
+                            status: Some(206),
+                            reason,
+                        });
+                    }
+
+                    if info.supports_range
+                        && total_matches
+                        && (validators_ok || is_refresh_resume || url_changed)
+                    {
+                        let mut first_seg_prefix_len: Option<u64> = None;
+
+                        if needs_overlap_verify {
+                            let overlap_len = first_seg_dl.min(RESUME_REWIND_BYTES) as usize;
+                            if overlap_len > 0 {
+                                let part_for_read = part_path.clone();
+                                let disk_res = tokio::task::spawn_blocking(move || {
+                                    let f = File::open(&part_for_read)?;
+                                    let mut disk_buf = vec![0u8; overlap_len];
+                                    seek_read_exact(&f, rewind_start, &mut disk_buf)?;
+                                    Ok::<Vec<u8>, io::Error>(disk_buf)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    HttpEngineError::Io(io::Error::other(e.to_string()))
+                                })?;
+
+                                let Ok(disk_buf) = disk_res else {
+                                    let reason =
+                                        "Refreshed link bytes did not match existing partial file"
+                                            .to_string();
+                                    if let Ok(db_guard) = db.lock() {
+                                        let _ = db_guard.update_download_status(
+                                            req.download_id,
+                                            DownloadStatus::NeedsRefresh,
+                                            Some("REFRESH_MISMATCH"),
+                                            Some(&reason),
+                                        );
+                                    }
+                                    return Err(HttpEngineError::RefreshContentMismatch { reason });
+                                };
+
+                                let mut net_buf =
+                                    read_response_prefix(&mut resp, overlap_len, &mut cancel_rx)
+                                        .await?;
+                                if net_buf.len() < overlap_len
+                                    || net_buf[..overlap_len] != disk_buf[..]
+                                {
+                                    let reason =
+                                        "Refreshed link bytes did not match existing partial file"
+                                            .to_string();
+                                    if let Ok(db_guard) = db.lock() {
+                                        let _ = db_guard.update_download_status(
+                                            req.download_id,
+                                            DownloadStatus::NeedsRefresh,
+                                            Some("REFRESH_MISMATCH"),
+                                            Some(&reason),
+                                        );
+                                    }
+                                    return Err(HttpEngineError::RefreshContentMismatch { reason });
+                                }
+
+                                if let Some(end) = first_seg.end_byte.map(|v| v as u64) {
+                                    let max_len = usize::try_from(
+                                        end.saturating_add(1).saturating_sub(rewind_start),
+                                    )
+                                    .unwrap_or(usize::MAX);
+                                    net_buf.truncate(max_len);
+                                }
+                                first_seg_prefix_len = Some(net_buf.len() as u64);
+                                verified_prefix = Some((rewind_start, net_buf));
+                            } else if let Some(verify_seg) =
+                                saved_segs.iter().find(|s| s.downloaded_bytes > 0)
+                            {
+                                let v_dl = verify_seg.downloaded_bytes as u64;
+                                let v_overlap = v_dl.min(RESUME_REWIND_BYTES) as usize;
+                                let v_rewind =
+                                    apply_resume_rewind(verify_seg.start_byte as u64, v_dl);
+                                let v_end = v_rewind + v_overlap as u64 - 1;
+                                let part_for_read = part_path.clone();
+                                let disk_res = tokio::task::spawn_blocking(move || {
+                                    let f = File::open(&part_for_read)?;
+                                    let mut disk_buf = vec![0u8; v_overlap];
+                                    seek_read_exact(&f, v_rewind, &mut disk_buf)?;
+                                    Ok::<Vec<u8>, io::Error>(disk_buf)
+                                })
+                                .await
+                                .map_err(|e| {
+                                    HttpEngineError::Io(io::Error::other(e.to_string()))
+                                })?;
+
+                                let Ok(disk_buf) = disk_res else {
+                                    let reason =
+                                        "Refreshed link bytes did not match existing partial file"
+                                            .to_string();
+                                    if let Ok(db_guard) = db.lock() {
+                                        let _ = db_guard.update_download_status(
+                                            req.download_id,
+                                            DownloadStatus::NeedsRefresh,
+                                            Some("REFRESH_MISMATCH"),
+                                            Some(&reason),
+                                        );
+                                    }
+                                    return Err(HttpEngineError::RefreshContentMismatch { reason });
+                                };
+
+                                let v_range = format!("bytes={v_rewind}-{v_end}");
+                                let mut v_resp = send_get_with_retry(
+                                    &client,
+                                    &target_url,
+                                    &headers,
+                                    Some(&v_range),
+                                    &cfg,
+                                    &mut cancel_rx,
+                                )
+                                .await
+                                .map_err(|e| attach_downloaded_zero(e, already_saved_bytes))?;
+                                verify_partial_content_start(&v_resp, v_rewind)?;
+                                let v_net =
+                                    read_response_prefix(&mut v_resp, v_overlap, &mut cancel_rx)
+                                        .await?;
+                                if v_net.len() < v_overlap || v_net[..v_overlap] != disk_buf[..] {
+                                    let reason =
+                                        "Refreshed link bytes did not match existing partial file"
+                                            .to_string();
+                                    if let Ok(db_guard) = db.lock() {
+                                        let _ = db_guard.update_download_status(
+                                            req.download_id,
+                                            DownloadStatus::NeedsRefresh,
+                                            Some("REFRESH_MISMATCH"),
+                                            Some(&reason),
+                                        );
+                                    }
+                                    return Err(HttpEngineError::RefreshContentMismatch { reason });
+                                }
+                            }
+                        }
+
                         resumed_from_existing = true;
                         for seg in &saved_segs {
                             let s_start = seg.start_byte as u64;
@@ -1374,11 +1820,29 @@ pub async fn run_http_download(
                                     downloaded_bytes: seg_dl,
                                     state: SegmentState::Completed,
                                 });
-                            } else {
+                            } else if seg.id == first_seg.id {
                                 let r_start = apply_resume_rewind(s_start, seg_dl);
-                                if probe_vec_idx.is_none() && seg.id == first_seg.id {
+                                let new_dl = match first_seg_prefix_len {
+                                    Some(prefix_len) => (r_start + prefix_len) - s_start,
+                                    None => r_start - s_start,
+                                };
+                                let seg_done_now = s_end.is_some_and(|e| s_start + new_dl > e);
+                                if !seg_done_now && probe_vec_idx.is_none() {
                                     probe_vec_idx = Some(work_segments.len());
                                 }
+                                work_segments.push(SegmentWork {
+                                    index: seg.segment_index,
+                                    start_byte: s_start,
+                                    end_byte: s_end,
+                                    downloaded_bytes: new_dl,
+                                    state: if seg_done_now {
+                                        SegmentState::Completed
+                                    } else {
+                                        SegmentState::Pending
+                                    },
+                                });
+                            } else {
+                                let r_start = apply_resume_rewind(s_start, seg_dl);
                                 work_segments.push(SegmentWork {
                                     index: seg.segment_index,
                                     start_byte: s_start,
@@ -1390,6 +1854,31 @@ pub async fn run_http_download(
                         }
                         probe_resp = Some(resp);
                         probe_info = Some(info);
+                    } else if !cfg.allow_restart_on_validator_change {
+                        let reason = if is_refresh_resume {
+                            "Refreshed link size or range capability did not match existing partial file"
+                        } else {
+                            "Server response changed (size, validator, or range support); partial file preserved"
+                        }
+                        .to_string();
+                        let code = if is_refresh_resume {
+                            "REFRESH_MISMATCH"
+                        } else {
+                            "SERVER_CHANGED"
+                        };
+                        if let Ok(db_guard) = db.lock() {
+                            let _ = db_guard.update_download_status(
+                                req.download_id,
+                                DownloadStatus::NeedsRefresh,
+                                Some(code),
+                                Some(&reason),
+                            );
+                        }
+                        return Err(if is_refresh_resume {
+                            HttpEngineError::RefreshContentMismatch { reason }
+                        } else {
+                            HttpEngineError::ServerChanged { reason }
+                        });
                     } else {
                         restarted_due_to_validator_change = true;
                         if let Ok(guard) = db.lock() {
@@ -1405,12 +1894,38 @@ pub async fn run_http_download(
                 Err(HttpEngineError::TransientHttp {
                     status: Some(416), ..
                 }) => {
+                    if !cfg.allow_restart_on_validator_change {
+                        let reason = if is_refresh_resume {
+                            "Refreshed link rejected byte range (HTTP 416)"
+                        } else {
+                            "Server rejected byte range (HTTP 416); partial file preserved"
+                        }
+                        .to_string();
+                        let code = if is_refresh_resume {
+                            "REFRESH_MISMATCH"
+                        } else {
+                            "SERVER_CHANGED"
+                        };
+                        if let Ok(db_guard) = db.lock() {
+                            let _ = db_guard.update_download_status(
+                                req.download_id,
+                                DownloadStatus::NeedsRefresh,
+                                Some(code),
+                                Some(&reason),
+                            );
+                        }
+                        return Err(if is_refresh_resume {
+                            HttpEngineError::RefreshContentMismatch { reason }
+                        } else {
+                            HttpEngineError::ServerChanged { reason }
+                        });
+                    }
                     restarted_due_to_validator_change = true;
                     if let Ok(guard) = db.lock() {
                         let _ = guard.clear_segments(req.download_id);
                     }
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(attach_downloaded_zero(err, already_saved_bytes)),
             }
         }
     }
@@ -1418,17 +1933,16 @@ pub async fn run_http_download(
     if !resumed_from_existing {
         let resp = match probe_resp.take() {
             Some(existing) => existing,
-            None => {
-                send_get_with_retry(
-                    &client,
-                    &target_url,
-                    &headers,
-                    Some("bytes=0-"),
-                    &cfg,
-                    &mut cancel_rx,
-                )
-                .await?
-            }
+            None => send_get_with_retry(
+                &client,
+                &target_url,
+                &headers,
+                Some("bytes=0-"),
+                &cfg,
+                &mut cancel_rx,
+            )
+            .await
+            .map_err(|e| attach_downloaded_zero(e, 0))?,
         };
         let info = probe_info
             .take()
@@ -1436,8 +1950,19 @@ pub async fn run_http_download(
 
         check_disk_preflight(save_dir, info.total_bytes, DownloadSourceKind::Direct)?;
 
+        let learned_cap = host_from_url(&info.final_url).and_then(|h| {
+            db.lock()
+                .ok()
+                .and_then(|g| g.get_site_max_connections(&h).ok().flatten())
+        });
+        let requested_segments = cfg.segment_count.clamp(1, MAX_STATIC_SEGMENTS);
+        let effective_segments = match learned_cap {
+            Some(cap) => requested_segments.min(cap).max(1),
+            None => requested_segments,
+        };
+
         let planned =
-            plan_static_segments(info.total_bytes, info.supports_range, cfg.segment_count);
+            plan_static_segments(info.total_bytes, info.supports_range, effective_segments);
         work_segments = planned
             .iter()
             .map(|&(index, start_byte, end_byte)| SegmentWork {
@@ -1458,6 +1983,13 @@ pub async fn run_http_download(
     }
 
     let info = probe_info.expect("probe_info must be populated");
+    let site_host = host_from_url(&info.final_url);
+    let learned_cap = site_host.as_deref().and_then(|h| {
+        db.lock()
+            .ok()
+            .and_then(|g| g.get_site_max_connections(h).ok().flatten())
+    });
+
     let truncate_part = !resumed_from_existing;
     let file = Arc::new(
         OpenOptions::new()
@@ -1467,6 +1999,17 @@ pub async fn run_http_download(
             .truncate(truncate_part)
             .open(&part_path)?,
     );
+    if truncate_part && info.total_bytes.is_some() {
+        let _ = enable_ntfs_sparse(&file);
+    }
+    if let Some((offset, bytes)) = verified_prefix {
+        if !bytes.is_empty() {
+            let f_write = file.clone();
+            tokio::task::spawn_blocking(move || seek_write_all(&f_write, offset, &bytes))
+                .await
+                .map_err(|e| HttpEngineError::Io(io::Error::other(e.to_string())))??;
+        }
+    }
 
     {
         let mut guard = db_lock(&db)?;
@@ -1494,7 +2037,11 @@ pub async fn run_http_download(
 
     let dynamic = info.supports_range && info.total_bytes.is_some();
     let max_workers = if info.supports_range {
-        cfg.segment_count.clamp(1, MAX_STATIC_SEGMENTS)
+        let requested = cfg.segment_count.clamp(1, MAX_STATIC_SEGMENTS);
+        match learned_cap {
+            Some(cap) => requested.min(cap).max(1),
+            None => requested,
+        }
     } else {
         1
     };
@@ -1514,6 +2061,8 @@ pub async fn run_http_download(
         cfg: cfg.clone(),
         file: file.clone(),
         coord: coord.clone(),
+        db: db.clone(),
+        site_host: site_host.clone(),
         limiter,
         supports_range: info.supports_range,
     };
@@ -1672,7 +2221,8 @@ pub async fn run_http_download(
     drop(ctx);
 
     if let Some(err) = terminal_err {
-        let (mut snap, _, _) = lock_coord(&coord).snapshot();
+        let (mut snap, _, total_dl) = lock_coord(&coord).snapshot();
+        let err = attach_downloaded_zero(err, total_dl);
         let is_paused = matches!(err, HttpEngineError::Paused);
         for seg in &mut snap {
             if seg.state == SegmentState::Active {
@@ -1704,7 +2254,15 @@ pub async fn run_http_download(
                         Some(reason),
                     );
                 }
-                HttpEngineError::PermanentHttp { status, reason } => {
+                HttpEngineError::RefreshContentMismatch { reason } => {
+                    let _ = db_guard.update_download_status(
+                        req.download_id,
+                        DownloadStatus::NeedsRefresh,
+                        Some("REFRESH_MISMATCH"),
+                        Some(reason),
+                    );
+                }
+                HttpEngineError::PermanentHttp { status, reason, .. } => {
                     let code = format!("HTTP_{status}");
                     let _ = db_guard.update_download_status(
                         req.download_id,
@@ -1730,13 +2288,13 @@ pub async fn run_http_download(
     // Release file lock on Windows before atomic rename.
     drop(file);
 
-    let (final_snap, final_dl_bytes) = {
+    let (final_snap, final_dl_bytes, was_degraded) = {
         let mut guard = lock_coord(&coord);
         for seg in guard.segments.iter_mut() {
             seg.state = SegmentState::Completed;
         }
         let (snap, _, total) = guard.snapshot();
-        (snap, total)
+        (snap, total, guard.degraded)
     };
     let final_speeds = vec![0.0; final_snap.len()];
 
@@ -1765,6 +2323,11 @@ pub async fn run_http_download(
         )?;
         db_guard.upsert_segments(req.download_id, &final_snap)?;
         db_guard.update_download_status(req.download_id, DownloadStatus::Completed, None, None)?;
+        if !was_degraded {
+            if let Some(ref host) = site_host {
+                let _ = db_guard.record_site_success(host);
+            }
+        }
     }
 
     if let Some(tx) = &progress_tx {

@@ -235,3 +235,158 @@ test('buildLocalVideoFilename sanitizes title unread count and illegal Windows c
     'web_whatsapp_com_20261217-153509.mp4'
   );
 });
+
+test('formatQualityOptionLabel formats video codecs, containers, sizes, and audio-only entries', () => {
+  assert.equal(
+    rules.formatQualityOptionLabel({
+      height: 1080,
+      container: 'mp4',
+      vcodec: 'avc1.640028',
+      filesize_bytes: 240 * 1024 * 1024,
+      is_audio_only: false,
+    }),
+    '1080p MP4 (H.264) — 240 MB'
+  );
+  assert.equal(
+    rules.formatQualityOptionLabel({
+      height: 720,
+      ext: 'webm',
+      vcodec: 'vp09.00.31.08',
+      filesize_bytes: 1.5 * 1024 * 1024 * 1024,
+      is_audio_only: false,
+    }),
+    '720p WEBM (VP9) — 1.5 GB'
+  );
+  assert.equal(
+    rules.formatQualityOptionLabel({
+      height: 480,
+      container: 'mp4',
+      vcodec: 'none',
+      is_audio_only: false,
+    }),
+    '480p MP4'
+  );
+  assert.equal(
+    rules.formatQualityOptionLabel({
+      container: 'mp3',
+      is_audio_only: true,
+      abr: 192,
+    }),
+    'MP3 — Audio Only (192K)'
+  );
+  assert.equal(
+    rules.formatQualityOptionLabel({
+      container: 'mp3',
+      is_audio_only: true,
+      label: 'MP3 Audio (192K)',
+      filesize_bytes: 4 * 1024 * 1024,
+    }),
+    'MP3 — Audio Only (192K) — 4 MB'
+  );
+  assert.equal(
+    rules.formatQualityOptionLabel({
+      container: 'm4a',
+      is_audio_only: true,
+    }),
+    'M4A — Audio Only'
+  );
+  assert.equal(rules.formatQualityOptionLabel(null), 'Best Available');
+});
+
+test('mapFormatToPreset maps probed formats to canonical HMDM format presets', () => {
+  assert.equal(rules.mapFormatToPreset({ height: 2160, container: 'mp4', is_audio_only: false }), 'mp4_best');
+  assert.equal(rules.mapFormatToPreset({ height: 1080, container: 'mp4', is_audio_only: false }), 'mp4_1080p');
+  assert.equal(rules.mapFormatToPreset({ height: 720, container: 'mp4', is_audio_only: false }), 'mp4_720p');
+  assert.equal(rules.mapFormatToPreset({ height: 480, container: 'mp4', is_audio_only: false }), 'mp4_480p');
+  assert.equal(rules.mapFormatToPreset({ height: 360, container: 'mp4', is_audio_only: false }), 'mp4_480p');
+  assert.equal(rules.mapFormatToPreset({ container: 'mp4', is_audio_only: false }), 'mp4_best');
+  assert.equal(rules.mapFormatToPreset({ height: 1080, container: 'mkv', is_audio_only: false }), 'mkv_best');
+  assert.equal(rules.mapFormatToPreset({ height: 720, container: 'webm', is_audio_only: false }), 'webm_best');
+  assert.equal(rules.mapFormatToPreset({ container: 'mp3', is_audio_only: true }), 'audio_mp3');
+  assert.equal(rules.mapFormatToPreset({ container: 'm4a', is_audio_only: true }), 'audio_m4a');
+  assert.equal(rules.mapFormatToPreset({ container: 'opus', is_audio_only: true }), 'audio_opus');
+  assert.equal(rules.mapFormatToPreset({ container: 'ogg', vcodec: 'none', acodec: 'opus' }), 'audio_opus');
+  assert.equal(rules.mapFormatToPreset(null), 'mp4_best');
+});
+
+test('createBypassTracker honors TTL, strips hash fragments, consumes one-shot bypass, and prunes expired entries', () => {
+  const tracker = rules.createBypassTracker(15000);
+  const t0 = 100000;
+  tracker.markBypass('https://cdn.example.com/file.zip?sig=1#section', t0);
+  assert.equal(tracker.shouldBypass('https://cdn.example.com/file.zip?sig=1', t0 + 1000), true);
+  // Consumed after matching once so later unrelated download is still captured.
+  assert.equal(tracker.shouldBypass('https://cdn.example.com/file.zip?sig=1', t0 + 2000), false);
+
+  tracker.markBypass('https://cdn.example.com/expired.iso', t0);
+  assert.equal(tracker.shouldBypass('https://cdn.example.com/expired.iso', t0 + 15001), false);
+
+  tracker.markBypass('https://cdn.example.com/keep.bin', t0 + 10000);
+  tracker.markBypass('https://cdn.example.com/old.bin', t0);
+  tracker.prune(t0 + 16000);
+  assert.equal(tracker.shouldBypass('https://cdn.example.com/old.bin', t0 + 16000), false);
+  assert.equal(tracker.shouldBypass('https://cdn.example.com/keep.bin', t0 + 16000), true);
+
+  assert.equal(tracker.shouldBypass('', t0), false);
+  assert.equal(tracker.shouldBypass('not a url', t0), false);
+});
+
+test('filterAndDedupePageLinks keeps http/https, resolves relative URLs, strips fragments, dedupes, derives filename/ext, and caps maxCount', () => {
+  const raw = [
+    { url: '/files/archive.ZIP?dl=1#part1', text: '  Download   Archive  ', tag: ' A ' },
+    { url: 'https://example.com/files/archive.ZIP?dl=1#part2', text: 'Duplicate', tag: 'a' },
+    { url: 'relative/%D9%83%D8%AA%D8%A7%D8%A8.pdf', text: 'كتاب', tag: 'A' },
+    { url: 'mailto:user@example.com', text: 'Email', tag: 'a' },
+    { url: 'javascript:void(0)', text: 'JS', tag: 'a' },
+    { url: 'blob:https://example.com/uuid-123', text: 'Blob', tag: 'video' },
+    { url: 'data:image/png;base64,AAAA', text: 'Data', tag: 'img' },
+    { url: 'https://cdn.example.com/media/clip.mp4', text: '  ', tag: 'SOURCE' },
+    { url: 'https://example.com/', text: 'Home', tag: 'a' },
+    'https://example.com/plain/track.mp3',
+  ];
+
+  const out = rules.filterAndDedupePageLinks(raw, 'https://example.com/docs/page.html', 2000);
+  assert.equal(out.length, 5);
+
+  assert.deepEqual(out[0], {
+    url: 'https://example.com/files/archive.ZIP?dl=1',
+    filename: 'archive.ZIP',
+    ext: 'zip',
+    text: 'Download Archive',
+    tag: 'a',
+  });
+  assert.deepEqual(out[1], {
+    url: 'https://example.com/docs/relative/%D9%83%D8%AA%D8%A7%D8%A8.pdf',
+    filename: 'كتاب.pdf',
+    ext: 'pdf',
+    text: 'كتاب',
+    tag: 'a',
+  });
+  assert.deepEqual(out[2], {
+    url: 'https://cdn.example.com/media/clip.mp4',
+    filename: 'clip.mp4',
+    ext: 'mp4',
+    text: '',
+    tag: 'source',
+  });
+  assert.deepEqual(out[3], {
+    url: 'https://example.com/',
+    filename: '',
+    ext: '',
+    text: 'Home',
+    tag: 'a',
+  });
+  assert.deepEqual(out[4], {
+    url: 'https://example.com/plain/track.mp3',
+    filename: 'track.mp3',
+    ext: 'mp3',
+    text: '',
+    tag: 'a',
+  });
+
+  // Cap check
+  const many = [];
+  for (let i = 0; i < 10; i++) {
+    many.push({ url: `https://example.com/item_${i}.bin`, text: `Item ${i}`, tag: 'a' });
+  }
+  assert.equal(rules.filterAndDedupePageLinks(many, 'https://example.com/', 4).length, 4);
+});

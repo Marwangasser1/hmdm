@@ -1,6 +1,6 @@
 use core_engine::db::{
-    migrations, Database, DownloadSourceKind, DownloadStatus, NewDownload, SegmentInput,
-    SegmentState, StreamInput, StreamType,
+    migrations, resolve_data_root, Database, DownloadDialogUpdate, DownloadSourceKind,
+    DownloadStatus, NewDownload, QueueRecord, SegmentInput, SegmentState, StreamInput, StreamType,
 };
 use serde_json::json;
 use tempfile::tempdir;
@@ -128,6 +128,7 @@ fn downloads_segments_streams_crud_and_cascade_delete() {
             format_preset: Some("mp4_1080p".to_string()),
             format_selector: Some("137+140".to_string()),
             headers_json: Some(headers_json.to_string()),
+            ..Default::default()
         })
         .expect("insert_download");
 
@@ -287,6 +288,7 @@ fn sample_new_download(format_selector: Option<&str>) -> NewDownload {
         format_preset: Some("mp4_720p".to_string()),
         format_selector: format_selector.map(ToString::to_string),
         headers_json: None,
+        ..Default::default()
     }
 }
 
@@ -418,4 +420,442 @@ fn settings_kv_round_trip() {
         Some(json!({"retries": 5, "label": "هاني منسي"}))
     );
     assert_eq!(db.get_setting_json("missing").expect("get missing"), None);
+}
+
+// ---------------------------------------------------------------------------
+// V4 schema (v0.3): portable mode, site memory, queues, AV scan, torrent metadata
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resolve_data_root_prefers_portable_flag_beside_exe() {
+    let dir = tempdir().expect("tempdir");
+    let exe_dir = dir.path().join("HMDM Portable");
+    std::fs::create_dir_all(&exe_dir).expect("exe dir");
+    let local = std::ffi::OsString::from(r"C:\Users\Test\AppData\Local");
+
+    // Installed mode: no flag -> %LOCALAPPDATA%\HMDM
+    assert_eq!(
+        resolve_data_root(Some(&exe_dir), Some(local.as_os_str())),
+        Some(std::path::PathBuf::from(
+            r"C:\Users\Test\AppData\Local\HMDM"
+        ))
+    );
+    assert_eq!(resolve_data_root(Some(&exe_dir), None), None);
+    assert_eq!(resolve_data_root(None, None), None);
+
+    // Portable mode: portable.flag beside hmdm.exe -> <exe_dir>\data
+    std::fs::write(exe_dir.join("portable.flag"), b"").expect("flag");
+    assert_eq!(
+        resolve_data_root(Some(&exe_dir), Some(local.as_os_str())),
+        Some(exe_dir.join("data"))
+    );
+    assert_eq!(
+        resolve_data_root(Some(&exe_dir), None),
+        Some(exe_dir.join("data"))
+    );
+}
+
+fn insert_legacy_download(conn: &rusqlite::Connection) {
+    conn.execute(
+        "INSERT INTO downloads (url, source_kind, filename, save_path, created_at)
+         VALUES ('https://cdn.example.com/legacy.zip', 'direct', 'legacy.zip', 'C:\\legacy.zip', 1)",
+        [],
+    )
+    .expect("legacy row");
+}
+
+fn assert_v4_defaults(db: &Database) {
+    let settings = db.get_all_settings().expect("settings");
+    assert_eq!(settings.get("density"), Some(&json!("comfortable")));
+    assert_eq!(settings.get("av_scan_enabled"), Some(&json!(true)));
+    assert_eq!(
+        settings.get("torrent_stop_seeding_default"),
+        Some(&json!(true))
+    );
+    assert_eq!(settings.get("debrid_slow_timeout_secs"), Some(&json!(120)));
+    assert_eq!(settings.get("compat_h264_aac"), Some(&json!(true)));
+    assert_eq!(
+        settings.get("browser_fallback_on_404_410"),
+        Some(&json!(true))
+    );
+    assert_eq!(settings.get("mini_window_enabled"), Some(&json!(false)));
+
+    let queues = db.list_queues().expect("list_queues");
+    let main = queues.iter().find(|q| q.id == "main").expect("main queue");
+    assert_eq!(main.days_mask, 127);
+    assert_eq!(main.retry_count, 3);
+    assert!(main.move_failed_to_end);
+}
+
+#[test]
+fn v1_and_v3_databases_upgrade_to_v4_with_defaults_and_preserved_rows() {
+    for from_version in [1usize, 3usize] {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join(format!("legacy-v{from_version}.sqlite"));
+        {
+            let mut conn = rusqlite::Connection::open(&db_path).expect("open raw");
+            migrations()
+                .to_version(&mut conn, from_version)
+                .expect("migrate to legacy version");
+            insert_legacy_download(&conn);
+            conn.execute(
+                "INSERT INTO settings (key, value_json, updated_at) VALUES ('density', '\"compact\"', 1)",
+                [],
+            )
+            .expect("pre-existing density");
+        }
+
+        let db = Database::open(&db_path).expect("upgrade to v4");
+        let list = db.list_downloads().expect("list");
+        assert_eq!(
+            list.len(),
+            1,
+            "legacy row lost upgrading from v{from_version}"
+        );
+        let rec = &list[0].download;
+        assert_eq!(rec.filename, "legacy.zip");
+        assert_eq!(rec.max_connections_override, None);
+        assert_eq!(rec.post_action, None);
+        assert_eq!(rec.av_scan_status, None);
+        assert_eq!(rec.av_scan_detail, None);
+        assert_eq!(rec.torrent_info_hash, None);
+        assert_eq!(rec.torrent_selected_files_json, None);
+        assert!(
+            rec.torrent_stop_seeding,
+            "torrent_stop_seeding defaults to 1"
+        );
+
+        // User value preserved (INSERT OR IGNORE).
+        assert_eq!(
+            db.get_setting_json("density").expect("density"),
+            Some(json!("compact"))
+        );
+        db.set_setting_json("density", &json!("comfortable"))
+            .expect("reset density");
+        assert_v4_defaults(&db);
+        assert!(db.list_site_connections().expect("sites").is_empty());
+        assert_eq!(db.get_category_last_dir("video").expect("last dir"), None);
+    }
+}
+
+#[test]
+fn torrent_source_kind_and_v4_download_fields_round_trip() {
+    let db = Database::open_in_memory().expect("db");
+    let id = db
+        .insert_download(&NewDownload {
+            url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_string(),
+            source_kind: DownloadSourceKind::Torrent,
+            filename: "ubuntu.iso".to_string(),
+            save_path: r"C:\Downloads\HMDM\ubuntu.iso".to_string(),
+            max_connections_override: Some(8),
+            post_action: Some("shutdown".to_string()),
+            torrent_info_hash: Some("0123456789abcdef0123456789abcdef01234567".to_string()),
+            torrent_selected_files_json: Some("[0,2]".to_string()),
+            torrent_stop_seeding: false,
+            ..Default::default()
+        })
+        .expect("insert torrent");
+    let rec = db.get_download(id).unwrap().unwrap();
+    assert_eq!(rec.source_kind, DownloadSourceKind::Torrent);
+    assert_eq!(rec.max_connections_override, Some(8));
+    assert_eq!(rec.post_action.as_deref(), Some("shutdown"));
+    assert_eq!(
+        rec.torrent_info_hash.as_deref(),
+        Some("0123456789abcdef0123456789abcdef01234567")
+    );
+    assert_eq!(rec.torrent_selected_files_json.as_deref(), Some("[0,2]"));
+    assert!(!rec.torrent_stop_seeding);
+
+    // Defaults: NewDownload::default() keeps stop-seeding ON.
+    assert!(NewDownload::default().torrent_stop_seeding);
+    assert_eq!(
+        serde_json::to_value(DownloadSourceKind::Torrent).unwrap(),
+        json!("torrent")
+    );
+
+    db.update_download_torrent_meta(id, "fedcba9876543210fedcba9876543210fedcba98", None, true)
+        .expect("torrent meta");
+    let rec = db.get_download(id).unwrap().unwrap();
+    assert_eq!(
+        rec.torrent_info_hash.as_deref(),
+        Some("fedcba9876543210fedcba9876543210fedcba98")
+    );
+    assert_eq!(rec.torrent_selected_files_json, None);
+    assert!(rec.torrent_stop_seeding);
+
+    db.update_av_scan_result(id, "threat", Some("Trojan:Win32/Test"))
+        .expect("av result");
+    db.update_download_post_action(id, Some("sleep"))
+        .expect("post action");
+    let rec = db.get_download(id).unwrap().unwrap();
+    assert_eq!(rec.av_scan_status.as_deref(), Some("threat"));
+    assert_eq!(rec.av_scan_detail.as_deref(), Some("Trojan:Win32/Test"));
+    assert_eq!(rec.post_action.as_deref(), Some("sleep"));
+    db.update_download_post_action(id, None)
+        .expect("clear action");
+    assert_eq!(db.get_download(id).unwrap().unwrap().post_action, None);
+}
+
+#[test]
+fn site_connections_degrade_clamp_and_relax_after_three_successes() {
+    let db = Database::open_in_memory().expect("db");
+    assert_eq!(
+        db.get_site_max_connections("cdn.example.com").unwrap(),
+        None
+    );
+    // Unknown host: success is a no-op.
+    db.record_site_success("cdn.example.com").unwrap();
+    assert!(db.list_site_connections().unwrap().is_empty());
+
+    db.record_site_degrade("CDN.Example.com", 8).unwrap();
+    assert_eq!(
+        db.get_site_max_connections("cdn.example.com").unwrap(),
+        Some(8)
+    );
+    // Stores the minimum of existing cap and new_max.
+    db.record_site_degrade("cdn.example.com", 12).unwrap();
+    assert_eq!(
+        db.get_site_max_connections("cdn.example.com").unwrap(),
+        Some(8)
+    );
+    db.record_site_degrade("cdn.example.com", 0).unwrap();
+    assert_eq!(
+        db.get_site_max_connections("cdn.example.com").unwrap(),
+        Some(1),
+        "cap is clamped to >= 1"
+    );
+    db.record_site_degrade("big.example.com", 99).unwrap();
+    assert_eq!(
+        db.get_site_max_connections("big.example.com").unwrap(),
+        Some(32)
+    );
+
+    // Two successes do not relax; the third relaxes by one and resets the streak.
+    db.record_site_success("cdn.example.com").unwrap();
+    db.record_site_success("cdn.example.com").unwrap();
+    assert_eq!(
+        db.get_site_max_connections("cdn.example.com").unwrap(),
+        Some(1)
+    );
+    db.record_site_success("cdn.example.com").unwrap();
+    assert_eq!(
+        db.get_site_max_connections("cdn.example.com").unwrap(),
+        Some(2)
+    );
+    let rec = db
+        .list_site_connections()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.host == "cdn.example.com")
+        .unwrap();
+    assert_eq!(rec.consecutive_ok, 0);
+
+    // A degrade resets the streak.
+    db.record_site_success("cdn.example.com").unwrap();
+    db.record_site_success("cdn.example.com").unwrap();
+    db.record_site_degrade("cdn.example.com", 4).unwrap();
+    db.record_site_success("cdn.example.com").unwrap();
+    assert_eq!(
+        db.get_site_max_connections("cdn.example.com").unwrap(),
+        Some(2)
+    );
+
+    // Relaxing back to >= 16 removes the cap entirely.
+    db.record_site_degrade("near.example.com", 15).unwrap();
+    for _ in 0..3 {
+        db.record_site_success("near.example.com").unwrap();
+    }
+    assert_eq!(
+        db.get_site_max_connections("near.example.com").unwrap(),
+        None
+    );
+
+    assert!(db.clear_site_connection("BIG.example.com").unwrap());
+    assert!(!db.clear_site_connection("big.example.com").unwrap());
+    let hosts: Vec<String> = db
+        .list_site_connections()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.host)
+        .collect();
+    assert_eq!(hosts, vec!["cdn.example.com".to_string()]);
+}
+
+#[test]
+fn category_last_dir_round_trip() {
+    let db = Database::open_in_memory().expect("db");
+    assert_eq!(db.get_category_last_dir("music").unwrap(), None);
+    db.set_category_last_dir("music", r"D:\موسيقى").unwrap();
+    assert_eq!(
+        db.get_category_last_dir("music").unwrap().as_deref(),
+        Some(r"D:\موسيقى")
+    );
+    db.set_category_last_dir("music", r"E:\Music").unwrap();
+    assert_eq!(
+        db.get_category_last_dir("music").unwrap().as_deref(),
+        Some(r"E:\Music")
+    );
+}
+
+#[test]
+fn refresh_download_link_keeps_segments_and_progress() {
+    let mut db = Database::open_in_memory().expect("db");
+    let id = db
+        .insert_download(&NewDownload {
+            url: "https://old.example.com/file.bin".to_string(),
+            final_url: Some("https://cdn1.example.com/file.bin".to_string()),
+            filename: "file.bin".to_string(),
+            save_path: r"C:\file.bin".to_string(),
+            total_bytes: Some(4096),
+            supports_range: true,
+            headers_json: Some(r#"{"Cookie":"old=1"}"#.to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    db.upsert_segments(
+        id,
+        &[SegmentInput {
+            segment_index: 0,
+            start_byte: 0,
+            end_byte: Some(4095),
+            downloaded_bytes: 2048,
+            state: SegmentState::Failed,
+        }],
+    )
+    .unwrap();
+    db.update_download_status(
+        id,
+        DownloadStatus::NeedsRefresh,
+        Some("HTTP_403"),
+        Some("expired"),
+    )
+    .unwrap();
+
+    db.refresh_download_link(id, "https://new.example.com/file.bin?token=2", None)
+        .unwrap();
+    let rec = db.get_download(id).unwrap().unwrap();
+    assert_eq!(rec.url, "https://new.example.com/file.bin?token=2");
+    assert_eq!(rec.final_url, None);
+    assert_eq!(rec.status, DownloadStatus::Paused);
+    assert_eq!(rec.error_code, None);
+    assert_eq!(rec.error_message, None);
+    assert_eq!(rec.downloaded_bytes, 2048);
+    assert_eq!(db.list_segments(id).unwrap().len(), 1);
+    // Headers untouched when None.
+    assert_eq!(
+        db.decrypt_download_headers(id).unwrap().as_deref(),
+        Some(r#"{"Cookie":"old=1"}"#)
+    );
+
+    db.refresh_download_link(
+        id,
+        "https://new2.example.com/f",
+        Some(r#"{"Cookie":"new=2"}"#),
+    )
+    .unwrap();
+    assert_eq!(
+        db.decrypt_download_headers(id).unwrap().as_deref(),
+        Some(r#"{"Cookie":"new=2"}"#)
+    );
+    assert_eq!(db.get_download(id).unwrap().unwrap().downloaded_bytes, 2048);
+}
+
+#[test]
+fn dialog_options_queue_crud_and_assignment() {
+    let db = Database::open_in_memory().expect("db");
+    let id = db.insert_download(&sample_new_download(None)).unwrap();
+
+    db.upsert_queue(&QueueRecord {
+        id: "night".to_string(),
+        name: "Night Queue".to_string(),
+        max_concurrent: 2,
+        schedule_enabled: true,
+        start_time: Some("01:00".to_string()),
+        stop_time: Some("07:00".to_string()),
+        post_action: Some("shutdown".to_string()),
+        days_mask: 0b001_1111,
+        retry_count: 5,
+        move_failed_to_end: false,
+    })
+    .unwrap();
+    let night = db
+        .list_queues()
+        .unwrap()
+        .into_iter()
+        .find(|q| q.id == "night")
+        .unwrap();
+    assert_eq!(night.days_mask, 31);
+    assert_eq!(night.retry_count, 5);
+    assert!(!night.move_failed_to_end);
+    assert!(night.schedule_enabled);
+
+    db.update_download_dialog_options(
+        id,
+        &DownloadDialogUpdate {
+            filename: "renamed.mkv",
+            save_path: r"D:\Video\renamed.mkv",
+            category_id: Some("video"),
+            queue_id: Some("night"),
+            format_preset: "mkv_best",
+            format_selector: Some("299+251"),
+            max_connections_override: Some(4),
+            post_action: Some("sleep"),
+            torrent_selected_files_json: Some("[1]"),
+            torrent_stop_seeding: false,
+        },
+    )
+    .unwrap();
+    let rec = db.get_download(id).unwrap().unwrap();
+    assert_eq!(rec.filename, "renamed.mkv");
+    assert_eq!(rec.save_path, r"D:\Video\renamed.mkv");
+    assert_eq!(rec.queue_id.as_deref(), Some("night"));
+    assert_eq!(rec.format_preset, "mkv_best");
+    assert_eq!(rec.format_selector.as_deref(), Some("299+251"));
+    assert_eq!(rec.max_connections_override, Some(4));
+    assert_eq!(rec.post_action.as_deref(), Some("sleep"));
+    assert_eq!(rec.torrent_selected_files_json.as_deref(), Some("[1]"));
+    assert!(!rec.torrent_stop_seeding);
+
+    // `main` can never be deleted.
+    assert!(!db.delete_queue("main").unwrap());
+    // Deleting a queue moves its downloads to `main` first.
+    assert!(db.delete_queue("night").unwrap());
+    assert_eq!(
+        db.get_download(id).unwrap().unwrap().queue_id.as_deref(),
+        Some("main")
+    );
+    assert!(!db.delete_queue("night").unwrap());
+
+    db.upsert_queue(&QueueRecord {
+        id: "music".to_string(),
+        name: "Music".to_string(),
+        max_concurrent: 1,
+        schedule_enabled: false,
+        start_time: None,
+        stop_time: None,
+        post_action: None,
+        days_mask: 127,
+        retry_count: 3,
+        move_failed_to_end: true,
+    })
+    .unwrap();
+    db.assign_download_queue(id, "music").unwrap();
+    assert_eq!(
+        db.get_download(id).unwrap().unwrap().queue_id.as_deref(),
+        Some("music")
+    );
+    // Upsert updates existing rows.
+    let mut music = db
+        .list_queues()
+        .unwrap()
+        .into_iter()
+        .find(|q| q.id == "music")
+        .unwrap();
+    music.name = "Music Night".to_string();
+    db.upsert_queue(&music).unwrap();
+    assert!(db
+        .list_queues()
+        .unwrap()
+        .iter()
+        .any(|q| q.id == "music" && q.name == "Music Night"));
 }

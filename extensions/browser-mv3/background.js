@@ -1,11 +1,17 @@
-importScripts('media_rules.js');
+if (typeof importScripts === 'function' && !globalThis.HmdmMediaRules) {
+  importScripts('media_rules.js');
+}
 
 const HOST_NAME = 'com.hmdm.host';
 const MAX_RECONNECT_MS = 16000;
 const REQUEST_TIMEOUT_MS = 12000;
+const PROBE_TIMEOUT_MS = 30000;
 const MAX_MEDIA_PER_TAB = 25;
+const MAX_PAGE_LINKS = 2000;
+const MAX_OPEN_LINKS_FRAME_BYTES = 900000;
 const STORAGE_INTERCEPT_KEY = 'hmdmInterceptDownloads';
 const CONTEXT_MENU_ID = 'hmdm-download-target';
+const GRAB_PAGE_LINKS_MENU_ID = 'hmdm-grab-page-links';
 const ALLOWED_CAPTURED_HEADERS = new Set([
   'referer',
   'origin',
@@ -21,6 +27,7 @@ const pendingCallbacks = [];
 const requestHeadersCache = new Map();
 const tabMutationQueues = new Map();
 const inspectedManifestUrls = new Set();
+const bypassTracker = globalThis.HmdmMediaRules.createBypassTracker(15000);
 
 function updateSessionStatus(status, detail) {
   chrome.storage.session
@@ -87,7 +94,11 @@ function ensurePort() {
   }
 }
 
-function sendToNativeHost(payload) {
+function sendToNativeHost(payload, timeoutMs) {
+  const effectiveTimeout =
+    typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : REQUEST_TIMEOUT_MS;
   return new Promise((resolve) => {
     const activePort = ensurePort();
     if (!activePort) {
@@ -99,7 +110,7 @@ function sendToNativeHost(payload) {
       const idx = pendingCallbacks.indexOf(entry);
       if (idx !== -1) pendingCallbacks.splice(idx, 1);
       resolve({ ok: false, error: 'Native host timed out' });
-    }, REQUEST_TIMEOUT_MS);
+    }, effectiveTimeout);
     pendingCallbacks.push(entry);
     try {
       activePort.postMessage(payload);
@@ -300,31 +311,42 @@ function recordDetectedMedia(tabId, url, classification, headers, initiatorUrl, 
   }
 }
 
-chrome.webRequest.onBeforeSendHeaders.addListener(
-  (details) => {
-    if (details.tabId < 0) return;
-    const headers = normalizeHeaders(details.requestHeaders);
-    requestHeadersCache.set(details.requestId, headers);
-    if (requestHeadersCache.size > 500) {
-      const firstKey = requestHeadersCache.keys().next().value;
-      if (firstKey !== undefined) requestHeadersCache.delete(firstKey);
-    }
+function onBeforeSendHeadersListener(details) {
+  if (details.tabId < 0) return;
+  const headers = normalizeHeaders(details.requestHeaders);
+  requestHeadersCache.set(details.requestId, headers);
+  if (requestHeadersCache.size > 500) {
+    const firstKey = requestHeadersCache.keys().next().value;
+    if (firstKey !== undefined) requestHeadersCache.delete(firstKey);
+  }
 
-    const cls = globalThis.HmdmMediaRules.classifyMediaUrl(details.url, '');
-    if (cls) {
-      recordDetectedMedia(
-        details.tabId,
-        details.url,
-        cls,
-        headers,
-        details.initiator || details.documentUrl || null,
-        details.frameId
-      );
-    }
-  },
-  { urls: ['http://*/*', 'https://*/*'] },
-  ['requestHeaders', 'extraHeaders']
-);
+  const cls = globalThis.HmdmMediaRules.classifyMediaUrl(details.url, '');
+  if (cls) {
+    recordDetectedMedia(
+      details.tabId,
+      details.url,
+      cls,
+      headers,
+      details.initiator || details.documentUrl || null,
+      details.frameId
+    );
+  }
+}
+
+try {
+  chrome.webRequest.onBeforeSendHeaders.addListener(
+    onBeforeSendHeadersListener,
+    { urls: ['http://*/*', 'https://*/*'] },
+    ['requestHeaders', 'extraHeaders']
+  );
+} catch (_) {
+  // Firefox MV3 rejects 'extraHeaders'; fall back to standard 'requestHeaders'.
+  chrome.webRequest.onBeforeSendHeaders.addListener(
+    onBeforeSendHeadersListener,
+    { urls: ['http://*/*', 'https://*/*'] },
+    ['requestHeaders']
+  );
+}
 
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
@@ -371,10 +393,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 });
 
 async function collectCookiesForUrls(targetUrl, pageUrl) {
+  // C1: Collect cookies strictly for the media/target URL itself — never pull pageUrl session cookies!
   const candidates = [];
-  if (targetUrl && targetUrl.startsWith('http')) candidates.push(targetUrl);
-  if (pageUrl && pageUrl.startsWith('http') && pageUrl !== targetUrl) {
-    candidates.push(pageUrl);
+  if (targetUrl && targetUrl.startsWith('http')) {
+    candidates.push(targetUrl);
   }
 
   let topLevelSite = null;
@@ -450,8 +472,80 @@ function setupContextMenus() {
           void chrome.runtime.lastError;
         }
       );
+      chrome.contextMenus.create(
+        {
+          id: GRAB_PAGE_LINKS_MENU_ID,
+          title: 'Download All Links on Page with HMDM',
+          contexts: ['page', 'selection'],
+        },
+        () => {
+          void chrome.runtime.lastError;
+        }
+      );
     });
   } catch (_) {}
+}
+
+function fitLinksToFrameBudget(pageUrl, pageTitle, links) {
+  let trimmed = links.slice();
+  const encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+  const measure = (obj) => {
+    const json = JSON.stringify(obj);
+    return encoder ? encoder.encode(json).length : json.length * 2;
+  };
+  let payload = {
+    type: 'open_page_links',
+    page_url: pageUrl || null,
+    page_title: pageTitle || null,
+    links: trimmed,
+  };
+  while (trimmed.length > 0 && measure(payload) > MAX_OPEN_LINKS_FRAME_BYTES) {
+    trimmed = trimmed.slice(0, Math.floor(trimmed.length * 0.8));
+    payload = {
+      type: 'open_page_links',
+      page_url: pageUrl || null,
+      page_title: pageTitle || null,
+      links: trimmed,
+    };
+  }
+  return payload;
+}
+
+async function sendPageLinksToNativeHost(pageUrl, pageTitle, rawLinks) {
+  const rules = globalThis.HmdmMediaRules;
+  const links =
+    rules && typeof rules.filterAndDedupePageLinks === 'function'
+      ? rules.filterAndDedupePageLinks(rawLinks, pageUrl || '', MAX_PAGE_LINKS)
+      : [];
+  const payload = fitLinksToFrameBudget(pageUrl, pageTitle, links);
+  const reply = await sendToNativeHost(payload);
+  return Object.assign({}, reply, { count: payload.links.length });
+}
+
+function collectAndSendPageLinks(tabId, fallbackPageUrl, fallbackPageTitle) {
+  return new Promise((resolve) => {
+    if (typeof tabId !== 'number' || tabId < 0) {
+      resolve({ ok: false, error: 'No active tab available' });
+      return;
+    }
+    chrome.tabs.sendMessage(
+      tabId,
+      { action: 'collect_page_links' },
+      { frameId: 0 },
+      (res) => {
+        if (chrome.runtime.lastError || !res || !res.ok) {
+          const msg = chrome.runtime.lastError
+            ? chrome.runtime.lastError.message
+            : (res && res.error) || 'Failed to collect page links';
+          resolve({ ok: false, error: msg });
+          return;
+        }
+        const pageUrl = res.page_url || fallbackPageUrl || '';
+        const pageTitle = res.page_title || fallbackPageTitle || '';
+        void sendPageLinksToNativeHost(pageUrl, pageTitle, res.links || []).then(resolve);
+      }
+    );
+  });
 }
 
 chrome.runtime.onInstalled.addListener(() => {
@@ -466,6 +560,15 @@ chrome.runtime.onStartup.addListener(() => {
 
 if (chrome.contextMenus && chrome.contextMenus.onClicked) {
   chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId === GRAB_PAGE_LINKS_MENU_ID) {
+      if (tab && typeof tab.id === 'number' && tab.id >= 0) {
+        const pageUrl = info.pageUrl || tab.url || '';
+        const pageTitle = tab.title || '';
+        void collectAndSendPageLinks(tab.id, pageUrl, pageTitle);
+      }
+      return;
+    }
+
     if (info.menuItemId !== CONTEXT_MENU_ID) return;
     const rawCandidate = info.linkUrl || info.srcUrl || '';
     const pageUrl = info.pageUrl || (tab && tab.url) || null;
@@ -524,6 +627,13 @@ if (chrome.downloads && chrome.downloads.onCreated) {
     if (!downloadItem || downloadItem.byExtensionId === chrome.runtime.id) return;
     const targetUrl = downloadItem.finalUrl || downloadItem.url || '';
     if (!targetUrl) return;
+
+    if (
+      bypassTracker.shouldBypass(targetUrl) ||
+      (downloadItem.url && downloadItem.url !== targetUrl && bypassTracker.shouldBypass(downloadItem.url))
+    ) {
+      return;
+    }
 
     void (async () => {
       let interceptDownloads = true;
@@ -612,47 +722,182 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message?.action === 'bypass_next_download') {
+    const reqUrl = typeof message.url === 'string' ? message.url : '';
+    const ok = bypassTracker.markBypass(reqUrl);
+    sendResponse({ ok });
+    return false;
+  }
+
+  if (message?.action === 'download_in_browser_bypass') {
+    const reqUrl = typeof message.url === 'string' ? message.url.trim() : '';
+    if (!reqUrl || (!reqUrl.startsWith('http://') && !reqUrl.startsWith('https://'))) {
+      sendResponse({ ok: false, error: 'Unsupported URL scheme' });
+      return false;
+    }
+    bypassTracker.markBypass(reqUrl);
+    if (!chrome.downloads || typeof chrome.downloads.download !== 'function') {
+      sendResponse({ ok: false, error: 'Browser downloads API unavailable' });
+      return false;
+    }
+    try {
+      chrome.downloads.download(
+        { url: reqUrl, conflictAction: 'uniquify' },
+        (downloadId) => {
+          if (chrome.runtime.lastError) {
+            sendResponse({ ok: false, error: chrome.runtime.lastError.message });
+          } else {
+            sendResponse({ ok: true, downloadId });
+          }
+        }
+      );
+    } catch (err) {
+      sendResponse({ ok: false, error: String(err) });
+    }
+    return true;
+  }
+
+  if (message?.action === 'open_page_links') {
+    if (Array.isArray(message.links)) {
+      const pageUrl = message.page_url || sender?.tab?.url || '';
+      const pageTitle = message.page_title || sender?.tab?.title || '';
+      void sendPageLinksToNativeHost(pageUrl, pageTitle, message.links).then(sendResponse);
+      return true;
+    }
+
+    const explicitTabId =
+      typeof message.tab_id === 'number' && message.tab_id >= 0
+        ? message.tab_id
+        : typeof sender?.tab?.id === 'number' && sender.tab.id >= 0
+          ? sender.tab.id
+          : -1;
+    if (explicitTabId >= 0) {
+      void collectAndSendPageLinks(
+        explicitTabId,
+        message.page_url || sender?.tab?.url || '',
+        message.page_title || sender?.tab?.title || ''
+      ).then(sendResponse);
+      return true;
+    }
+
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tab = tabs && tabs[0] ? tabs[0] : null;
+      if (!tab || typeof tab.id !== 'number') {
+        sendResponse({ ok: false, error: 'No active tab available' });
+        return;
+      }
+      void collectAndSendPageLinks(
+        tab.id,
+        message.page_url || tab.url || '',
+        message.page_title || tab.title || ''
+      ).then(sendResponse);
+    });
+    return true;
+  }
+
+  if (message?.action === 'probe_media') {
+    const reqUrl = typeof message.url === 'string' ? message.url.trim() : '';
+    if (!reqUrl || (!reqUrl.startsWith('http://') && !reqUrl.startsWith('https://'))) {
+      sendResponse({ ok: false, error: 'Unsupported URL scheme' });
+      return false;
+    }
+    const resolveContextTab = (cb) => {
+      if (typeof sender?.tab?.id === 'number' && sender.tab.id >= 0) {
+        cb(sender.tab);
+      } else if (typeof message.tab_id === 'number' && message.tab_id >= 0) {
+        cb({ id: message.tab_id, url: message.page_url || null });
+      } else {
+        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+          cb(tabs && tabs[0] ? tabs[0] : null);
+        });
+      }
+    };
+    resolveContextTab((ctxTab) => {
+      const pageUrl = message.page_url || ctxTab?.url || null;
+      void (async () => {
+        let headers = Object.assign({}, message.headers || {});
+        if (ctxTab && typeof ctxTab.id === 'number' && ctxTab.id >= 0) {
+          const tabState = await readTabState(ctxTab.id);
+          const match = (tabState.media || []).find((m) => m.url === reqUrl);
+          if (match && match.headers) {
+            headers = Object.assign({}, match.headers, headers);
+          }
+        }
+        if (pageUrl && !headers.Referer && !headers.referer) {
+          headers.Referer = pageUrl;
+        }
+        const cookies = await collectCookiesForUrls(reqUrl, pageUrl);
+        const reply = await sendToNativeHost(
+          {
+            type: 'probe_media',
+            url: reqUrl,
+            page_url: pageUrl,
+            headers,
+            cookies,
+          },
+          PROBE_TIMEOUT_MS
+        );
+        sendResponse(reply);
+      })();
+    });
+    return true;
+  }
+
   if (message?.action === 'download_media') {
     const reqUrl = typeof message.url === 'string' ? message.url : '';
     const senderTab = sender?.tab;
     const pageUrl = message.page_url || senderTab?.url || null;
     const title = message.title || senderTab?.title || null;
 
-    void (async () => {
-      let headers = Object.assign({}, message.headers || {});
-      let subtitles = Array.isArray(message.subtitles) ? message.subtitles.slice() : [];
+    const runEnqueue = (tabIdForState) => {
+      void (async () => {
+        let headers = Object.assign({}, message.headers || {});
+        let subtitles = Array.isArray(message.subtitles) ? message.subtitles.slice() : [];
 
-      if (typeof senderTab?.id === 'number' && senderTab.id >= 0) {
-        const tabState = await readTabState(senderTab.id);
-        const match = (tabState.media || []).find((m) => m.url === reqUrl);
-        if (match && match.headers) {
-          headers = Object.assign({}, match.headers, headers);
+        if (typeof tabIdForState === 'number' && tabIdForState >= 0) {
+          const tabState = await readTabState(tabIdForState);
+          const match = (tabState.media || []).find((m) => m.url === reqUrl);
+          if (match && match.headers) {
+            headers = Object.assign({}, match.headers, headers);
+          }
+          if (subtitles.length === 0 && Array.isArray(tabState.subtitles)) {
+            subtitles = tabState.subtitles.slice(0, 10);
+          }
         }
-        if (subtitles.length === 0 && Array.isArray(tabState.subtitles)) {
-          subtitles = tabState.subtitles.slice(0, 10);
+
+        if (pageUrl && !headers.Referer && !headers.referer) {
+          headers.Referer = pageUrl;
         }
-      }
 
-      if (pageUrl && !headers.Referer && !headers.referer) {
-        headers.Referer = pageUrl;
-      }
+        const cookies = await collectCookiesForUrls(reqUrl, pageUrl);
+        const reply = await sendToNativeHost({
+          type: 'enqueue_download',
+          url: reqUrl,
+          page_url: pageUrl,
+          title,
+          filename: message.filename || null,
+          source_kind: message.source_kind || null,
+          format_preset: message.format_preset || null,
+          format_selector: message.format_selector || null,
+          headers,
+          cookies,
+          subtitles,
+          one_click: typeof message.one_click === 'boolean' ? message.one_click : null,
+        });
+        sendResponse(reply);
+      })();
+    };
 
-      const cookies = await collectCookiesForUrls(reqUrl, pageUrl);
-      const reply = await sendToNativeHost({
-        type: 'enqueue_download',
-        url: reqUrl,
-        page_url: pageUrl,
-        title,
-        filename: message.filename || null,
-        source_kind: message.source_kind || null,
-        format_preset: message.format_preset || null,
-        headers,
-        cookies,
-        subtitles,
-        one_click: typeof message.one_click === 'boolean' ? message.one_click : null,
+    if (typeof senderTab?.id === 'number' && senderTab.id >= 0) {
+      runEnqueue(senderTab.id);
+    } else if (typeof message.tab_id === 'number' && message.tab_id >= 0) {
+      runEnqueue(message.tab_id);
+    } else {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const activeId = tabs && tabs[0] ? tabs[0].id : -1;
+        runEnqueue(activeId);
       });
-      sendResponse(reply);
-    })();
+    }
     return true;
   }
 

@@ -5,16 +5,26 @@
   import { DICTIONARY, type Lang } from './lib/i18n';
   import { getFormatShortLabel, isFormatPresetId, type FormatPresetId } from './lib/formats';
   import {
+    applyDensityPreference,
     applyThemePreference,
+    isDensityPreference,
     isThemePreference,
+    loadInitialDensity,
     loadInitialTheme,
+    type DensityPreference,
     type ThemePreference,
   } from './lib/theme';
   import TitleBar from './lib/components/TitleBar.svelte';
   import SegmentProgressBar from './lib/SegmentProgressBar.svelte';
+  import BottomInspector from './lib/components/BottomInspector.svelte';
   import DownloadDialog from './lib/components/DownloadDialog.svelte';
   import DownloadDetailsModal from './lib/components/DownloadDetailsModal.svelte';
   import OptionsModal from './lib/components/OptionsModal.svelte';
+  import BatchModal from './lib/components/BatchModal.svelte';
+  import SiteGrabberModal from './lib/components/SiteGrabberModal.svelte';
+  import SchedulerModal from './lib/components/SchedulerModal.svelte';
+  import RefreshLinkModal from './lib/components/RefreshLinkModal.svelte';
+  import MediaToolsModal from './lib/components/MediaToolsModal.svelte';
   import {
     formatBytes,
     formatEta,
@@ -27,12 +37,28 @@
     type DriveSpaceInfo,
     type IpcEventPayload,
     type OpenDownloadDialogPayload,
+    type OpenPageLinksPayload,
+    type PostActionId,
+    type QueueRecord,
     type ToolStatus,
     type ToolsBootstrapState,
     type ToolsManifest,
   } from './lib/types';
 
   const LANG_STORAGE_KEY = 'hmdm.lang';
+  const VIRTUALIZE_THRESHOLD = 80;
+  const VIRTUAL_OVERSCAN = 8;
+
+  interface AvScanUpdatedPayload {
+    download_id: number;
+    status: 'pending' | 'clean' | 'threat_detected' | 'skipped' | 'error';
+    detail: string | null;
+  }
+
+  interface ShutdownCountdownPayload {
+    seconds: number;
+    reason: string;
+  }
 
   function loadInitialLang(): Lang {
     try {
@@ -46,6 +72,7 @@
 
   let lang = $state<Lang>(loadInitialLang());
   let theme = $state<ThemePreference>(loadInitialTheme());
+  let density = $state<DensityPreference>(loadInitialDensity());
   let oneClickDownload = $state(true);
   let defaultFormatPreset = $state<FormatPresetId>('mp4_720p');
   let downloadDir = $state('');
@@ -55,12 +82,27 @@
   let speedLimitKbps = $state(0);
   let autoUpdateTools = $state(true);
   let autostartEnabled = $state(false);
+  let debridTimeoutSecs = $state(120);
+  let preferH264Aac = $state(true);
+  let fallback404ToBrowser = $state(true);
+  let avScanEnabled = $state(true);
+  let torrentStopSeedingDefault = $state(true);
+  let miniWindowOpen = $state(false);
   let drives = $state<DriveSpaceInfo[]>([]);
+  let queues = $state<QueueRecord[]>([]);
 
   let selectedCategory = $state<CategoryFilter>('all');
+  let selectedQueueFilter = $state<string | null>(null);
   let selectedDownloadId = $state<number | null>(null);
   let searchQuery = $state('');
   let searchInputRef = $state<HTMLInputElement | null>(null);
+
+  let inspectorCollapsed = $state(false);
+  let speedHistoryMap = $state<Record<number, number[]>>({});
+
+  let tableScrollEl = $state<HTMLDivElement | null>(null);
+  let tableScrollTop = $state(0);
+  let tableViewportHeight = $state(360);
 
   let dialogRequest = $state<{
     mode: 'add' | 'capture';
@@ -72,6 +114,12 @@
 
   let detailsItemId = $state<number | null>(null);
   let showOptions = $state(false);
+  let showBatch = $state(false);
+  let showGrabber = $state(false);
+  let pendingPageLinks = $state<OpenPageLinksPayload | null>(null);
+  let showScheduler = $state(false);
+  let refreshTarget = $state<DownloadItem | null>(null);
+  let mediaToolsTarget = $state<DownloadItem | null>(null);
   let contextMenu = $state<{ x: number; y: number; item: DownloadItem } | null>(null);
 
   let appInfo = $state<AppInfo | null>(null);
@@ -81,6 +129,7 @@
   let downloads = $state<DownloadItem[]>([]);
   let errorMsg = $state<string | null>(null);
   let completedBanner = $state<DownloadCompletedPayload | null>(null);
+  let shutdownCountdown = $state<ShutdownCountdownPayload | null>(null);
   let toolsBootstrap = $state<ToolsBootstrapState>({
     phase: 'idle',
     current_tool: null,
@@ -97,10 +146,13 @@
     ['documents', t.catDocuments],
     ['music', t.catMusic],
     ['programs', t.catPrograms],
+    ['torrent', t.catTorrent],
   ]);
   let statusCategories = $derived<[CategoryFilter, string][]>([
     ['unfinished', t.catUnfinished],
     ['finished', t.catFinished],
+    ['queued', t.catQueued],
+    ['needs_refresh', t.catNeedsRefresh],
   ]);
 
   $effect(() => {
@@ -117,25 +169,69 @@
     applyThemePreference(theme);
   });
 
+  $effect(() => {
+    applyDensityPreference(density);
+  });
+
+  $effect(() => {
+    if (!shutdownCountdown) return;
+    const timer = setInterval(() => {
+      if (!shutdownCountdown) return;
+      if (shutdownCountdown.seconds <= 1) {
+        shutdownCountdown = null;
+      } else {
+        shutdownCountdown = {
+          ...shutdownCountdown,
+          seconds: shutdownCountdown.seconds - 1,
+        };
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  });
+
   function categoryCount(cat: CategoryFilter): number {
     if (cat === 'all') return downloads.length;
     if (cat === 'finished') return downloads.filter((d) => d.status === 'completed').length;
     if (cat === 'unfinished') return downloads.filter((d) => d.status !== 'completed').length;
+    if (cat === 'queued') return downloads.filter((d) => d.status === 'queued').length;
+    if (cat === 'needs_refresh') {
+      return downloads.filter((d) => d.status === 'needs_refresh' || d.status === 'failed').length;
+    }
+    if (cat === 'torrent') {
+      return downloads.filter(
+        (d) => d.source_kind === 'torrent' || (d.category_id ?? '').toLowerCase() === 'torrent'
+      ).length;
+    }
     return downloads.filter((d) => (d.category_id ?? '').toLowerCase() === cat).length;
+  }
+
+  function queueCount(queueId: string): number {
+    return downloads.filter((d) => (d.queue_id ?? 'main') === queueId).length;
   }
 
   let filteredDownloads = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
     return downloads.filter((item) => {
-      const catMatch =
-        selectedCategory === 'all'
-          ? true
-          : selectedCategory === 'finished'
-            ? item.status === 'completed'
-            : selectedCategory === 'unfinished'
-              ? item.status !== 'completed'
-              : (item.category_id ?? '').toLowerCase() === selectedCategory;
-      if (!catMatch) return false;
+      if (selectedQueueFilter) {
+        if ((item.queue_id ?? 'main') !== selectedQueueFilter) return false;
+      } else {
+        const catMatch =
+          selectedCategory === 'all'
+            ? true
+            : selectedCategory === 'finished'
+              ? item.status === 'completed'
+              : selectedCategory === 'unfinished'
+                ? item.status !== 'completed'
+                : selectedCategory === 'queued'
+                  ? item.status === 'queued'
+                  : selectedCategory === 'needs_refresh'
+                    ? item.status === 'needs_refresh' || item.status === 'failed'
+                    : selectedCategory === 'torrent'
+                      ? item.source_kind === 'torrent' ||
+                        (item.category_id ?? '').toLowerCase() === 'torrent'
+                      : (item.category_id ?? '').toLowerCase() === selectedCategory;
+        if (!catMatch) return false;
+      }
       if (!q) return true;
       return (
         item.filename.toLowerCase().includes(q) ||
@@ -145,8 +241,34 @@
     });
   });
 
+  let rowHeightPx = $derived(density === 'compact' ? 38 : 54);
+  let virtualWindow = $derived.by(() => {
+    const total = filteredDownloads.length;
+    if (total <= VIRTUALIZE_THRESHOLD) {
+      return {
+        items: filteredDownloads,
+        topPad: 0,
+        bottomPad: 0,
+      };
+    }
+    const startIdx = Math.max(0, Math.floor(tableScrollTop / rowHeightPx) - VIRTUAL_OVERSCAN);
+    const visibleCount = Math.ceil(tableViewportHeight / rowHeightPx) + VIRTUAL_OVERSCAN * 2;
+    const endIdx = Math.min(total, startIdx + visibleCount);
+    return {
+      items: filteredDownloads.slice(startIdx, endIdx),
+      topPad: startIdx * rowHeightPx,
+      bottomPad: Math.max(0, (total - endIdx) * rowHeightPx),
+    };
+  });
+
   let selectedDownload = $derived(
-    filteredDownloads.find((d) => d.id === selectedDownloadId) ?? null
+    filteredDownloads.find((d) => d.id === selectedDownloadId) ??
+      downloads.find((d) => d.id === selectedDownloadId) ??
+      null
+  );
+
+  let selectedSpeedHistory = $derived(
+    selectedDownload ? (speedHistoryMap[selectedDownload.id] ?? []) : []
   );
 
   let detailsItem = $derived(
@@ -157,6 +279,12 @@
   let totalActiveSpeed = $derived(
     activeDownloads.reduce((sum, d) => sum + (d.speed_bytes_per_sec ?? 0), 0)
   );
+  let selectedNeedsRefresh = $derived(
+    Boolean(
+      selectedDownload &&
+        (selectedDownload.status === 'needs_refresh' || selectedDownload.status === 'failed')
+    )
+  );
 
   function mergeIpcEvents(incoming: IpcEventPayload[]) {
     const byId = new Map<number, IpcEventPayload>();
@@ -166,6 +294,12 @@
     ipcMessages = Array.from(byId.values())
       .sort((a, b) => b.id - a.id)
       .slice(0, 12);
+  }
+
+  function appendSpeedSample(downloadId: number, speed: number) {
+    const prev = speedHistoryMap[downloadId] ?? [];
+    const next = [...prev, Math.max(0, speed)].slice(-60);
+    speedHistoryMap = { ...speedHistoryMap, [downloadId]: next };
   }
 
   function calcPercent(item: DownloadItem): number {
@@ -206,9 +340,28 @@
     void persistSetting('theme', next);
   }
 
+  function cycleTheme() {
+    const next: ThemePreference =
+      theme === 'auto' ? 'graphite' : theme === 'graphite' ? 'daylight' : 'auto';
+    selectTheme(next);
+  }
+
   function selectLang(next: Lang) {
     lang = next;
     void persistSetting('lang', next);
+  }
+
+  function toggleLang() {
+    selectLang(lang === 'ar' ? 'en' : 'ar');
+  }
+
+  function selectDensity(next: DensityPreference) {
+    density = next;
+    void persistSetting('density', next);
+  }
+
+  function toggleDensity() {
+    selectDensity(density === 'comfortable' ? 'compact' : 'comfortable');
   }
 
   function toggleOneClick(checked: boolean) {
@@ -255,6 +408,32 @@
     void persistSetting('auto_update_tools', checked);
   }
 
+  function changeDebridTimeoutSecs(secs: number) {
+    const safe = Math.max(15, Math.min(300, Math.round(secs)));
+    debridTimeoutSecs = safe;
+    void persistSetting('debrid_slow_timeout_secs', safe);
+  }
+
+  function togglePreferH264Aac(checked: boolean) {
+    preferH264Aac = checked;
+    void persistSetting('compat_h264_aac', checked);
+  }
+
+  function toggleFallback404(checked: boolean) {
+    fallback404ToBrowser = checked;
+    void persistSetting('browser_fallback_on_404_410', checked);
+  }
+
+  function toggleAvScan(checked: boolean) {
+    avScanEnabled = checked;
+    void persistSetting('av_scan_enabled', checked);
+  }
+
+  function toggleTorrentStopSeeding(checked: boolean) {
+    torrentStopSeedingDefault = checked;
+    void persistSetting('torrent_stop_seeding_default', checked);
+  }
+
   async function toggleAutostart(checked: boolean) {
     autostartEnabled = checked;
     try {
@@ -265,14 +444,33 @@
     }
   }
 
-  function openAddUrlDialog() {
+  async function handleToggleMiniWindow() {
+    errorMsg = null;
+    try {
+      miniWindowOpen = await invoke<boolean>('toggle_mini_window');
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  function openAddUrlDialog(initialUrl = '') {
     dialogRequest = {
       mode: 'add',
       downloadId: null,
-      url: '',
+      url: initialUrl,
       title: null,
       filename: null,
     };
+  }
+
+  async function openTorrentPickerOrDialog() {
+    errorMsg = null;
+    try {
+      const picked = await invoke<string | null>('pick_torrent_file');
+      openAddUrlDialog(picked ?? '');
+    } catch {
+      openAddUrlDialog('');
+    }
   }
 
   function openCaptureDialog(payload: OpenDownloadDialogPayload) {
@@ -283,6 +481,14 @@
       title: payload.title,
       filename: payload.filename,
     };
+  }
+
+  async function refreshDownloadsList() {
+    try {
+      downloads = await invoke<DownloadItem[]>('list_downloads');
+    } catch {
+      // Ignore transient refresh failures.
+    }
   }
 
   async function refreshBackendInfo() {
@@ -300,6 +506,8 @@
         driveList,
         autoStart,
         pendingDlg,
+        queueList,
+        pendingLinks,
       ] = await Promise.all([
         invoke<AppInfo>('get_app_info'),
         invoke<ToolsManifest>('get_tools_manifest'),
@@ -312,6 +520,8 @@
         invoke<DriveSpaceInfo[]>('get_drive_spaces'),
         invoke<boolean>('get_autostart_enabled'),
         invoke<OpenDownloadDialogPayload | null>('take_pending_dialog'),
+        invoke<QueueRecord[]>('list_queues').catch(() => [] as QueueRecord[]),
+        invoke<OpenPageLinksPayload | null>('take_pending_page_links').catch(() => null),
       ]);
 
       appInfo = info;
@@ -323,8 +533,10 @@
       downloadDir = effectiveDir;
       drives = driveList;
       autostartEnabled = autoStart;
+      queues = queueList;
 
       if (isThemePreference(settings.theme)) theme = settings.theme;
+      if (isDensityPreference(settings.density)) density = settings.density;
       if (settings.lang === 'en' || settings.lang === 'ar') lang = settings.lang;
       if (typeof settings.one_click_download === 'boolean') {
         oneClickDownload = settings.one_click_download;
@@ -347,9 +559,28 @@
       if (typeof settings.auto_update_tools === 'boolean') {
         autoUpdateTools = settings.auto_update_tools;
       }
+      if (typeof settings.debrid_slow_timeout_secs === 'number') {
+        debridTimeoutSecs = settings.debrid_slow_timeout_secs;
+      }
+      if (typeof settings.compat_h264_aac === 'boolean') {
+        preferH264Aac = settings.compat_h264_aac;
+      }
+      if (typeof settings.browser_fallback_on_404_410 === 'boolean') {
+        fallback404ToBrowser = settings.browser_fallback_on_404_410;
+      }
+      if (typeof settings.av_scan_enabled === 'boolean') {
+        avScanEnabled = settings.av_scan_enabled;
+      }
+      if (typeof settings.torrent_stop_seeding_default === 'boolean') {
+        torrentStopSeedingDefault = settings.torrent_stop_seeding_default;
+      }
 
       if (pendingDlg) {
         openCaptureDialog(pendingDlg);
+      }
+      if (pendingLinks && pendingLinks.links.length > 0) {
+        pendingPageLinks = pendingLinks;
+        showGrabber = true;
       }
     } catch (err) {
       errorMsg = String(err);
@@ -431,6 +662,45 @@
     }
   }
 
+  async function handleStartQueue(queueId: string) {
+    errorMsg = null;
+    try {
+      await invoke('start_queue', { queueId });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleStopQueue(queueId: string) {
+    errorMsg = null;
+    try {
+      await invoke('stop_queue', { queueId });
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleChangePostAction(id: number, action: PostActionId) {
+    errorMsg = null;
+    const raw = action === 'none' ? null : action;
+    try {
+      await invoke('set_download_post_action', { id, action: raw });
+      downloads = downloads.map((d) => (d.id === id ? { ...d, post_action: raw } : d));
+    } catch (err) {
+      errorMsg = String(err);
+    }
+  }
+
+  async function handleAbortShutdown() {
+    try {
+      await invoke('abort_scheduled_shutdown');
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      shutdownCountdown = null;
+    }
+  }
+
   function handleDialogClosed(cancelledDownloadId?: number | null) {
     dialogRequest = null;
     if (cancelledDownloadId !== null && cancelledDownloadId !== undefined) {
@@ -450,8 +720,8 @@
   function openRowContextMenu(e: MouseEvent, item: DownloadItem) {
     e.preventDefault();
     selectedDownloadId = item.id;
-    const x = Math.min(e.clientX, window.innerWidth - 210);
-    const y = Math.min(e.clientY, window.innerHeight - 260);
+    const x = Math.min(e.clientX, window.innerWidth - 220);
+    const y = Math.min(e.clientY, window.innerHeight - 310);
     contextMenu = { x: Math.max(8, x), y: Math.max(8, y), item };
   }
 
@@ -459,8 +729,15 @@
     if (item.status === 'completed') {
       void handleOpenFile(item.id);
     } else {
-      detailsItemId = item.id;
+      selectedDownloadId = item.id;
+      inspectorCollapsed = false;
     }
+  }
+
+  function handleTableScroll() {
+    if (!tableScrollEl) return;
+    tableScrollTop = tableScrollEl.scrollTop;
+    tableViewportHeight = tableScrollEl.clientHeight || 360;
   }
 
   function handleWindowClick() {
@@ -476,6 +753,27 @@
     if (event.key === 'Escape') {
       if (contextMenu) {
         contextMenu = null;
+        return;
+      }
+      if (refreshTarget) {
+        refreshTarget = null;
+        return;
+      }
+      if (mediaToolsTarget) {
+        mediaToolsTarget = null;
+        return;
+      }
+      if (showBatch) {
+        showBatch = false;
+        return;
+      }
+      if (showGrabber) {
+        showGrabber = false;
+        pendingPageLinks = null;
+        return;
+      }
+      if (showScheduler) {
+        showScheduler = false;
         return;
       }
       if (dialogRequest) {
@@ -501,15 +799,18 @@
       listen<OpenDownloadDialogPayload>('hmdm://open-download-dialog', (event) => {
         openCaptureDialog(event.payload);
       }),
+      listen<OpenPageLinksPayload>('hmdm://open-page-links', (event) => {
+        pendingPageLinks = event.payload;
+        showGrabber = true;
+      }),
       listen<number>('hmdm://downloads-changed', () => {
-        void invoke<DownloadItem[]>('list_downloads')
-          .then((list) => {
-            downloads = list;
-          })
-          .catch(() => {});
+        void refreshDownloadsList();
       }),
       listen<DownloadProgressPayload>('hmdm://download-progress', (event) => {
         const p = event.payload;
+        if (typeof p.speed_bytes_per_sec === 'number' && p.status === 'downloading') {
+          appendSpeedSample(p.download_id, p.speed_bytes_per_sec);
+        }
         let found = false;
         downloads = downloads.map((item) => {
           if (item.id !== p.download_id) return item;
@@ -526,23 +827,28 @@
             phase: p.phase ?? null,
             error_code: p.error_code,
             error_message: p.error_message,
+            peers_live: p.peers_live ?? item.peers_live,
+            upload_speed_bps: p.upload_speed_bps ?? item.upload_speed_bps,
           };
         });
         if (!found) {
-          void invoke<DownloadItem[]>('list_downloads')
-            .then((list) => {
-              downloads = list;
-            })
-            .catch(() => {});
+          void refreshDownloadsList();
         }
+      }),
+      listen<AvScanUpdatedPayload>('hmdm://av-scan-updated', (event) => {
+        const p = event.payload;
+        downloads = downloads.map((item) =>
+          item.id === p.download_id
+            ? { ...item, av_scan_status: p.status, av_scan_detail: p.detail }
+            : item
+        );
+      }),
+      listen<ShutdownCountdownPayload>('hmdm://shutdown-countdown', (event) => {
+        shutdownCountdown = event.payload;
       }),
       listen<DownloadCompletedPayload>('hmdm://download-completed', (event) => {
         completedBanner = event.payload;
-        void invoke<DownloadItem[]>('list_downloads')
-          .then((list) => {
-            downloads = list;
-          })
-          .catch(() => {});
+        void refreshDownloadsList();
       }),
       listen<ToolsBootstrapState>('hmdm://tools-bootstrap', (event) => {
         toolsBootstrap = event.payload;
@@ -566,54 +872,103 @@
 >
   <TitleBar
     appName={appInfo?.name ?? 'HMDM'}
-    version={appInfo?.version ?? '0.2.0'}
+    version={appInfo?.version ?? '0.3.0'}
     minimizeLabel={t.winMinimize}
     maximizeLabel={t.winMaximize}
     restoreLabel={t.winRestore}
     closeLabel={t.winClose}
+    {density}
+    onToggleDensity={toggleDensity}
+    {miniWindowOpen}
+    onToggleMiniWindow={() => void handleToggleMiniWindow()}
+    {oneClickDownload}
+    onToggleOneClick={() => toggleOneClick(!oneClickDownload)}
+    {theme}
+    onCycleTheme={cycleTheme}
+    {lang}
+    onToggleLang={toggleLang}
+    densityLabel={t.tbDensityToggle}
+    miniWindowLabel={t.tbMiniWindow}
+    oneClickLabel={t.tbOneClickToggle}
+    themeLabel={t.tbThemeCycle}
+    langLabel={t.tbLangToggle}
   />
 
-  <!-- IDM Classic Toolbar -->
+  <!-- Prism-Inspired Semantic Toolbar -->
   <nav
-    class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-3 py-2"
+    class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-3 py-1.5"
     aria-label="Toolbar"
   >
-    <div class="flex flex-wrap items-center gap-1.5">
+    <div class="flex flex-wrap items-center gap-1">
       <button
         type="button"
-        class="flex min-w-[66px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
-        onclick={openAddUrlDialog}
+        class="flex min-w-[60px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+        onclick={() => openAddUrlDialog()}
       >
-        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle
-            cx="12"
-            cy="12"
-            r="9"
-            fill="var(--hmdm-accent-soft)"
-            stroke="var(--hmdm-accent)"
-            stroke-width="1.6"
-          />
-          <path d="M12 8v8M8 12h8" stroke="var(--hmdm-accent)" stroke-width="1.8" stroke-linecap="round" />
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" fill="var(--hmdm-accent-soft)" stroke="var(--hmdm-accent)" stroke-width="1.7" />
+          <path d="M12 8v8M8 12h8" stroke="var(--hmdm-accent)" stroke-width="1.9" stroke-linecap="round" />
         </svg>
         <span>{t.tbAddUrl}</span>
       </button>
 
       <button
         type="button"
+        class="flex min-w-[58px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+        onclick={() => (showBatch = true)}
+      >
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="4" y="5" width="16" height="4" rx="1.2" fill="var(--hmdm-accent-soft)" stroke="#6366f1" stroke-width="1.6" />
+          <rect x="4" y="11" width="16" height="4" rx="1.2" stroke="#6366f1" stroke-width="1.6" />
+          <path d="M7 19h10" stroke="#6366f1" stroke-width="1.7" stroke-linecap="round" />
+        </svg>
+        <span>{t.tbBatch}</span>
+      </button>
+
+      <button
+        type="button"
+        class="flex min-w-[60px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+        onclick={() => {
+          pendingPageLinks = null;
+          showGrabber = true;
+        }}
+      >
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="8.5" stroke="#14b8a6" stroke-width="1.6" />
+          <path d="M3.8 12h16.4M12 3.5c2.6 2.5 4 5.3 4 8.5s-1.4 6-4 8.5c-2.6-2.5-4-5.3-4-8.5s1.4-6 4-8.5z" stroke="#14b8a6" stroke-width="1.4" />
+        </svg>
+        <span>{t.tbGrabber}</span>
+      </button>
+
+      <button
+        type="button"
+        class="flex min-w-[58px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+        onclick={() => void openTorrentPickerOrDialog()}
+      >
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M7 4v8a5 5 0 0 0 10 0V4M7 7h3M14 7h3"
+            stroke="var(--hmdm-purple)"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span>{t.catTorrent}</span>
+      </button>
+
+      <div class="mx-0.5 h-7 w-px bg-[var(--hmdm-border)]"></div>
+
+      <button
+        type="button"
         disabled={!selectedDownload ||
           selectedDownload.status === 'completed' ||
           selectedDownload.status === 'downloading'}
-        class="flex min-w-[66px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-45"
+        class="flex min-w-[56px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-40"
         onclick={() => selectedDownload && void handleResumeId(selectedDownload.id)}
       >
-        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <polygon
-            points="7,5 19,12 7,19"
-            fill="var(--hmdm-seg-done-soft)"
-            stroke="var(--hmdm-seg-done)"
-            stroke-width="1.6"
-            stroke-linejoin="round"
-          />
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <polygon points="7,5 19,12 7,19" fill="var(--hmdm-seg-done-soft)" stroke="var(--hmdm-seg-done)" stroke-width="1.7" stroke-linejoin="round" />
         </svg>
         <span>{t.tbResume}</span>
       </button>
@@ -621,20 +976,12 @@
       <button
         type="button"
         disabled={!selectedDownload || selectedDownload.status !== 'downloading'}
-        class="flex min-w-[66px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-45"
+        class="flex min-w-[54px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-40"
         onclick={() => selectedDownload && void handlePauseId(selectedDownload.id)}
       >
-        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect
-            x="6"
-            y="6"
-            width="12"
-            height="12"
-            rx="2"
-            fill="var(--hmdm-surface-subtle)"
-            stroke="var(--hmdm-warning)"
-            stroke-width="1.6"
-          />
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="6" y="5" width="4.5" height="14" rx="1.2" stroke="var(--hmdm-warning)" stroke-width="1.7" />
+          <rect x="13.5" y="5" width="4.5" height="14" rx="1.2" stroke="var(--hmdm-warning)" stroke-width="1.7" />
         </svg>
         <span>{t.tbStop}</span>
       </button>
@@ -642,55 +989,65 @@
       <button
         type="button"
         disabled={activeDownloads.length === 0}
-        class="flex min-w-[66px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-45"
+        class="flex min-w-[58px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-40"
         onclick={() => void handleStopAll()}
       >
-        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="5" y="7" width="10" height="10" rx="1.8" stroke="var(--hmdm-warning)" stroke-width="1.6" />
-          <path d="M9 5h9a1 1 0 0 1 1 1v9" stroke="var(--hmdm-warning)" stroke-width="1.6" stroke-linecap="round" />
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="5" y="7" width="10" height="10" rx="1.8" stroke="var(--hmdm-danger)" stroke-width="1.7" />
+          <path d="M9 5h9a1 1 0 0 1 1 1v9" stroke="var(--hmdm-danger)" stroke-width="1.7" stroke-linecap="round" />
         </svg>
         <span>{t.tbStopAll}</span>
       </button>
 
       <button
         type="button"
-        disabled={!selectedDownload}
-        class="flex min-w-[66px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-45"
-        onclick={() => selectedDownload && void handleDeleteId(selectedDownload.id, false)}
+        disabled={!selectedDownload || selectedDownload.status === 'completed' || selectedDownload.source_kind === 'torrent'}
+        class="flex min-w-[62px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border px-2 py-1 text-[10.5px] font-semibold transition disabled:pointer-events-none disabled:opacity-40 {selectedNeedsRefresh
+          ? 'border-[var(--hmdm-cyan)] bg-[var(--hmdm-accent-soft)] text-[var(--hmdm-cyan)] ring-1 ring-[var(--hmdm-cyan)]/40'
+          : 'border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]'}"
+        onclick={() => selectedDownload && (refreshTarget = selectedDownload)}
       >
-        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12"
-            fill="var(--hmdm-danger-soft)"
-            stroke="var(--hmdm-danger)"
-            stroke-width="1.6"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M20 12a8 8 0 1 1-2.3-5.6L20 8.5M20 4v4.5h-4.5" stroke="var(--hmdm-cyan)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
         </svg>
-        <span>{t.tbDelete}</span>
+        <span>{t.tbRefreshLink}</span>
       </button>
 
       <button
         type="button"
-        class="flex min-w-[66px] flex-col items-center gap-1 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+        disabled={!selectedDownload}
+        class="flex min-w-[54px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-40"
+        onclick={() => selectedDownload && void handleDeleteId(selectedDownload.id, false)}
+      >
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" fill="var(--hmdm-danger-soft)" stroke="var(--hmdm-danger)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span>{t.tbDelete}</span>
+      </button>
+
+      <div class="mx-0.5 h-7 w-px bg-[var(--hmdm-border)]"></div>
+
+      <button
+        type="button"
+        class="flex min-w-[60px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+        onclick={() => (showScheduler = true)}
+      >
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="8.5" stroke="#8b5cf6" stroke-width="1.7" />
+          <path d="M12 7.5V12l3 2" stroke="#8b5cf6" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <span>{t.tbScheduler}</span>
+      </button>
+
+      <button
+        type="button"
+        class="flex min-w-[58px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
         onclick={() => (showOptions = true)}
       >
-        <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle
-            cx="12"
-            cy="12"
-            r="3"
-            fill="var(--hmdm-accent-soft)"
-            stroke="var(--hmdm-accent)"
-            stroke-width="1.6"
-          />
-          <path
-            d="M12 4v2.2M12 17.8V20M4 12h2.2M17.8 12H20M6.3 6.3l1.6 1.6M16.1 16.1l1.6 1.6M17.7 6.3l-1.6 1.6M7.9 16.1l-1.6 1.6"
-            stroke="var(--hmdm-text-muted)"
-            stroke-width="1.6"
-            stroke-linecap="round"
-          />
+        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4 7h10M18 7h2M4 17h4M12 17h8M14 5v4M8 15v4" stroke="var(--hmdm-text-muted)" stroke-width="1.7" stroke-linecap="round" />
+          <circle cx="16" cy="7" r="2" fill="var(--hmdm-accent-soft)" stroke="var(--hmdm-accent)" stroke-width="1.6" />
+          <circle cx="10" cy="17" r="2" fill="var(--hmdm-accent-soft)" stroke="var(--hmdm-accent)" stroke-width="1.6" />
         </svg>
         <span>{t.tbOptions}</span>
       </button>
@@ -702,14 +1059,13 @@
         type="search"
         bind:value={searchQuery}
         placeholder={t.searchPlaceholder}
-        class="w-44 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+        class="w-40 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
       />
 
-      <!-- Direct 1-Click Instant Toggle Pill -->
       <button
         type="button"
         title={t.instantPillTip}
-        class="inline-flex items-center gap-2 rounded-[var(--hmdm-radius)] border px-3 py-1.5 text-xs font-semibold transition {oneClickDownload
+        class="inline-flex items-center gap-1.5 rounded-[var(--hmdm-radius)] border px-2.5 py-1.5 text-xs font-semibold transition {oneClickDownload
           ? 'border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] text-[var(--hmdm-seg-done)]'
           : 'border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]'}"
         onclick={() => toggleOneClick(!oneClickDownload)}
@@ -719,12 +1075,31 @@
           style:background-color={oneClickDownload ? 'var(--hmdm-seg-done)' : 'var(--hmdm-text-muted)'}
         ></span>
         <span>{oneClickDownload ? t.instantPillOn : t.instantPillOff}</span>
-        <span class="rounded-[var(--hmdm-radius-sm)] border border-current/25 px-1.5 py-0.5 text-[10px]">
+        <span class="rounded-[var(--hmdm-radius-sm)] border border-current/25 px-1 py-0.5 text-[10px]">
           <bdi dir="ltr">{getFormatShortLabel(defaultFormatPreset)}</bdi>
         </span>
       </button>
     </div>
   </nav>
+
+  {#if shutdownCountdown}
+    <div
+      class="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--hmdm-danger)]"
+    >
+      <span>
+        {lang === 'ar'
+          ? `سيتم إيقاف تشغيل الجهاز خلال ${shutdownCountdown.seconds} ثانية (${shutdownCountdown.reason})`
+          : `PC will shut down in ${shutdownCountdown.seconds}s (${shutdownCountdown.reason})`}
+      </span>
+      <button
+        type="button"
+        class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-danger)] px-2.5 py-0.5 text-[11px] font-bold text-white hover:opacity-90"
+        onclick={() => void handleAbortShutdown()}
+      >
+        {t.cancelBtn}
+      </button>
+    </div>
+  {/if}
 
   {#if errorMsg}
     <div
@@ -769,15 +1144,15 @@
     </div>
   {/if}
 
-  <!-- Main IDM Split Workspace -->
+  <!-- Main Split Workspace -->
   <div
-    class="mx-3 mt-2.5 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] md:flex-row"
+    class="mx-3 mt-2 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] md:flex-row"
   >
-    <!-- Categories Sidebar -->
+    <!-- Categories & Queues Sidebar -->
     <aside
-      class="w-full shrink-0 overflow-y-auto border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5 md:w-48 md:border-b-0 md:border-e"
+      class="w-full shrink-0 overflow-y-auto border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2 md:w-48 md:border-b-0 md:border-e"
     >
-      <div class="mb-2 px-2 text-[11px] font-bold uppercase tracking-wide text-[var(--hmdm-text-muted)]">
+      <div class="mb-1.5 px-2 text-[10.5px] font-bold uppercase tracking-wide text-[var(--hmdm-text-muted)]">
         {t.categoriesHeading}
       </div>
       <ul class="space-y-0.5 text-xs">
@@ -786,19 +1161,23 @@
           <li>
             <button
               type="button"
-              class="flex w-full items-center justify-between rounded-[var(--hmdm-radius-sm)] px-2.5 py-1.5 text-start font-medium transition {selectedCategory === id
+              class="flex w-full items-center justify-between rounded-[var(--hmdm-radius-sm)] px-2.5 py-1.5 text-start font-medium transition {!selectedQueueFilter && selectedCategory === id
                 ? 'bg-[var(--hmdm-accent-soft)] font-bold text-[var(--hmdm-accent)]'
                 : 'text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]'}"
-              onclick={() => (selectedCategory = id)}
+              onclick={() => {
+                selectedQueueFilter = null;
+                selectedCategory = id;
+              }}
             >
-              <span>{label}</span>
+              <span class="truncate">{label}</span>
               {#if count > 0}
-                <span class="text-[10px] opacity-75"><bdi dir="ltr">{count}</bdi></span>
+                <span class="rounded-full bg-[var(--hmdm-surface)] px-1.5 py-0.2 text-[10px] opacity-80"><bdi dir="ltr">{count}</bdi></span>
               {/if}
             </button>
           </li>
         {/each}
       </ul>
+
       <div class="my-2 border-t border-[var(--hmdm-border)]"></div>
       <ul class="space-y-0.5 text-xs">
         {#each statusCategories as [id, label]}
@@ -806,38 +1185,110 @@
           <li>
             <button
               type="button"
-              class="flex w-full items-center justify-between rounded-[var(--hmdm-radius-sm)] px-2.5 py-1.5 text-start font-medium transition {selectedCategory === id
+              class="flex w-full items-center justify-between rounded-[var(--hmdm-radius-sm)] px-2.5 py-1.5 text-start font-medium transition {!selectedQueueFilter && selectedCategory === id
                 ? 'bg-[var(--hmdm-accent-soft)] font-bold text-[var(--hmdm-accent)]'
                 : 'text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]'}"
-              onclick={() => (selectedCategory = id)}
+              onclick={() => {
+                selectedQueueFilter = null;
+                selectedCategory = id;
+              }}
             >
-              <span>{label}</span>
+              <span class="truncate">{label}</span>
               {#if count > 0}
-                <span class="text-[10px] opacity-75"><bdi dir="ltr">{count}</bdi></span>
+                <span class="rounded-full bg-[var(--hmdm-surface)] px-1.5 py-0.2 text-[10px] opacity-80"><bdi dir="ltr">{count}</bdi></span>
               {/if}
             </button>
           </li>
         {/each}
       </ul>
+
+      {#if queues.length > 0}
+        <div class="my-2 border-t border-[var(--hmdm-border)]"></div>
+        <div class="mb-1 flex items-center justify-between px-2">
+          <span class="text-[10.5px] font-bold uppercase tracking-wide text-[var(--hmdm-text-muted)]">
+            {t.tbScheduler}
+          </span>
+          <button
+            type="button"
+            class="text-[10px] font-semibold text-[var(--hmdm-accent)] hover:underline"
+            onclick={() => (showScheduler = true)}
+          >
+            +
+          </button>
+        </div>
+        <ul class="space-y-0.5 text-xs">
+          {#each queues as q (q.id)}
+            {@const qCount = queueCount(q.id)}
+            <li class="flex items-center gap-0.5">
+              <button
+                type="button"
+                class="flex min-w-0 flex-1 items-center justify-between rounded-[var(--hmdm-radius-sm)] px-2 py-1 text-start font-medium transition {selectedQueueFilter === q.id
+                  ? 'bg-[var(--hmdm-accent-soft)] font-bold text-[var(--hmdm-accent)]'
+                  : 'text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]'}"
+                onclick={() => (selectedQueueFilter = selectedQueueFilter === q.id ? null : q.id)}
+              >
+                <span class="truncate">{q.name}</span>
+                {#if qCount > 0}
+                  <span class="text-[10px] opacity-75"><bdi dir="ltr">{qCount}</bdi></span>
+                {/if}
+              </button>
+              <button
+                type="button"
+                title={t.ctxResume}
+                class="rounded-[var(--hmdm-radius-sm)] px-1 py-0.5 text-[10px] text-[var(--hmdm-seg-done)] hover:bg-[var(--hmdm-surface-hover)]"
+                onclick={() => void handleStartQueue(q.id)}
+              >
+                ▶
+              </button>
+              <button
+                type="button"
+                title={t.tbStop}
+                class="rounded-[var(--hmdm-radius-sm)] px-1 py-0.5 text-[10px] text-[var(--hmdm-warning)] hover:bg-[var(--hmdm-surface-hover)]"
+                onclick={() => void handleStopQueue(q.id)}
+              >
+                ■
+              </button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
     </aside>
 
-    <!-- Downloads Table Area -->
-    <div class="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div class="flex-1 overflow-auto">
-        <table class="w-full border-collapse text-xs">
+    <!-- Downloads Table + Collapsible Bottom Inspector -->
+    <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <div
+        bind:this={tableScrollEl}
+        onscroll={handleTableScroll}
+        class="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+      >
+        <table class="w-full table-fixed border-collapse text-xs">
+          <colgroup>
+            <col class="w-[40%]" />
+            <col class="w-[11%]" />
+            <col class="w-[27%]" />
+            <col class="w-[12%]" />
+            <col class="w-[10%]" />
+          </colgroup>
           <thead class="sticky top-0 z-10">
             <tr class="border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] text-[var(--hmdm-text-muted)]">
               <th class="px-3 py-2 text-start font-semibold">{t.colFileName}</th>
-              <th class="px-3 py-2 text-start font-semibold">{t.colSize}</th>
-              <th class="min-w-[190px] px-3 py-2 text-start font-semibold">{t.colProgress}</th>
-              <th class="px-3 py-2 text-start font-semibold">{t.colSpeed}</th>
-              <th class="px-3 py-2 text-start font-semibold">{t.colTimeLeft}</th>
+              <th class="px-2 py-2 text-start font-semibold">{t.colSize}</th>
+              <th class="px-2 py-2 text-start font-semibold">{t.colProgress}</th>
+              <th class="px-2 py-2 text-start font-semibold">{t.colSpeed}</th>
+              <th class="px-2 py-2 text-start font-semibold">{t.colTimeLeft}</th>
             </tr>
           </thead>
           <tbody>
-            {#each filteredDownloads as item (item.id)}
+            {#if virtualWindow.topPad > 0}
+              <tr aria-hidden="true">
+                <td colspan="5" style={`height: ${virtualWindow.topPad}px; padding: 0; border: 0;`}></td>
+              </tr>
+            {/if}
+
+            {#each virtualWindow.items as item (item.id)}
               {@const pct = calcPercent(item)}
               <tr
+                style={`height: var(--hmdm-row-h, 46px);`}
                 class="cursor-pointer border-b border-[var(--hmdm-border-subtle)] transition {selectedDownloadId === item.id
                   ? 'bg-[var(--hmdm-accent-soft)]'
                   : 'hover:bg-[var(--hmdm-surface-subtle)]'}"
@@ -845,36 +1296,49 @@
                 ondblclick={() => handleRowDoubleClick(item)}
                 oncontextmenu={(e) => openRowContextMenu(e, item)}
               >
-                <td class="max-w-[290px] px-3 py-2 font-semibold">
-                  <div class="flex items-center gap-2">
-                    <span class="truncate" title={item.filename}><bdi dir="ltr">{item.filename}</bdi></span>
-                    <span
-                      class="shrink-0 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--hmdm-text-muted)]"
-                    >
-                      <bdi dir="ltr">{getFormatShortLabel(item.format_preset)}</bdi>
+                <td class="px-3 font-semibold" style="padding-top: var(--hmdm-cell-py, 6px); padding-bottom: var(--hmdm-cell-py, 6px);">
+                  <div class="flex min-w-0 items-center gap-1.5">
+                    <span class="min-w-0 flex-1 truncate" title={item.filename}>
+                      <bdi dir="ltr">{item.filename}</bdi>
                     </span>
+                    {#if item.source_kind === 'torrent'}
+                      <span class="shrink-0 rounded-[4px] border border-[var(--hmdm-purple)]/40 bg-[var(--hmdm-purple)]/15 px-1 py-0.2 text-[9.5px] font-bold text-[var(--hmdm-purple)]">
+                        BT
+                      </span>
+                    {:else}
+                      <span class="shrink-0 rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-1 py-0.2 text-[9.5px] font-semibold text-[var(--hmdm-text-muted)]">
+                        <bdi dir="ltr">{getFormatShortLabel(item.format_preset)}</bdi>
+                      </span>
+                    {/if}
+                    {#if item.av_scan_status === 'clean'}
+                      <span title={t.inspectorAvClean} class="shrink-0 text-[10px] font-bold text-[var(--hmdm-seg-done)]">✓</span>
+                    {:else if item.av_scan_status === 'pending'}
+                      <span title={t.inspectorAvPending} class="shrink-0 text-[10px] text-[var(--hmdm-accent)]">…</span>
+                    {:else if item.av_scan_status === 'threat_detected'}
+                      <span title={item.av_scan_detail || t.inspectorAvThreat} class="shrink-0 rounded-[4px] bg-[var(--hmdm-danger)] px-1 text-[9.5px] font-bold text-white">!</span>
+                    {/if}
                   </div>
                 </td>
-                <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">
+                <td class="truncate whitespace-nowrap px-2 text-[var(--hmdm-text-muted)]" style="padding-top: var(--hmdm-cell-py, 6px); padding-bottom: var(--hmdm-cell-py, 6px);">
                   <bdi dir="ltr">{formatBytes(item.total_bytes)}</bdi>
                 </td>
-                <td class="px-3 py-2">
-                  <div class="flex flex-col gap-1">
+                <td class="px-2" style="padding-top: var(--hmdm-cell-py, 6px); padding-bottom: var(--hmdm-cell-py, 6px);">
+                  <div class="flex flex-col gap-0.5">
                     <SegmentProgressBar
                       segments={item.segments}
                       percent={pct}
                       status={item.status}
                       phase={item.phase}
                     />
-                    <div class="flex flex-wrap items-center justify-between gap-2">
-                      <span class="text-[11px] font-medium text-[var(--hmdm-text-muted)]">
+                    <div class="flex items-center justify-between gap-1.5">
+                      <span class="truncate text-[10.5px] font-medium text-[var(--hmdm-text-muted)]">
                         {formatStatusLabel(item)} (<bdi dir="ltr">{pct.toFixed(0)}%</bdi>)
                       </span>
                       {#if item.status === 'completed'}
-                        <div class="flex items-center gap-1">
+                        <div class="flex shrink-0 items-center gap-1">
                           <button
                             type="button"
-                            class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-seg-done)] px-2 py-0.5 text-[10px] font-semibold text-white hover:opacity-90"
+                            class="rounded-[4px] bg-[var(--hmdm-seg-done)] px-1.5 py-0.2 text-[10px] font-semibold text-white hover:opacity-90"
                             onclick={(e) => {
                               e.stopPropagation();
                               void handleOpenFile(item.id);
@@ -884,7 +1348,7 @@
                           </button>
                           <button
                             type="button"
-                            class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[10px] font-semibold text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]"
+                            class="rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]"
                             onclick={(e) => {
                               e.stopPropagation();
                               void handleOpenFolder(item.id);
@@ -893,34 +1357,40 @@
                             {t.openFolderBtn}
                           </button>
                         </div>
-                      {:else if item.status === 'downloading' || item.status === 'paused'}
+                      {:else if item.status === 'needs_refresh' || item.status === 'failed'}
                         <button
                           type="button"
-                          class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)] hover:text-[var(--hmdm-text)]"
+                          class="shrink-0 rounded-[4px] border border-[var(--hmdm-cyan)]/50 bg-[var(--hmdm-accent-soft)] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--hmdm-cyan)] hover:opacity-90"
                           onclick={(e) => {
                             e.stopPropagation();
-                            detailsItemId = item.id;
+                            refreshTarget = item;
                           }}
                         >
-                          {t.ctxDetails}
+                          {t.tbRefreshLink}
                         </button>
                       {/if}
                     </div>
                     {#if (item.status === 'failed' || item.status === 'needs_refresh') && (item.error_message || item.error_code)}
-                      <span class="truncate text-[10px] text-[var(--hmdm-danger)]">
+                      <span class="truncate text-[9.5px] text-[var(--hmdm-danger)]" title={item.error_message || item.error_code || ''}>
                         {item.error_message || item.error_code}
                       </span>
                     {/if}
                   </div>
                 </td>
-                <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">
+                <td class="truncate whitespace-nowrap px-2 text-[var(--hmdm-text-muted)]" style="padding-top: var(--hmdm-cell-py, 6px); padding-bottom: var(--hmdm-cell-py, 6px);">
                   <bdi dir="ltr">{formatSpeed(item.speed_bytes_per_sec)}</bdi>
                 </td>
-                <td class="whitespace-nowrap px-3 py-2 text-[var(--hmdm-text-muted)]">
+                <td class="truncate whitespace-nowrap px-2 text-[var(--hmdm-text-muted)]" style="padding-top: var(--hmdm-cell-py, 6px); padding-bottom: var(--hmdm-cell-py, 6px);">
                   <bdi dir="ltr">{formatEta(item.eta_seconds)}</bdi>
                 </td>
               </tr>
             {/each}
+
+            {#if virtualWindow.bottomPad > 0}
+              <tr aria-hidden="true">
+                <td colspan="5" style={`height: ${virtualWindow.bottomPad}px; padding: 0; border: 0;`}></td>
+              </tr>
+            {/if}
           </tbody>
         </table>
 
@@ -963,12 +1433,25 @@
           </div>
         {/if}
       </div>
+
+      <!-- Collapsible Bottom Details Inspector -->
+      <BottomInspector
+        item={selectedDownload}
+        speedHistory={selectedSpeedHistory}
+        collapsed={inspectorCollapsed}
+        {t}
+        onToggleCollapse={() => (inspectorCollapsed = !inspectorCollapsed)}
+        onOpenFolder={(id) => void handleOpenFolder(id)}
+        onRefreshLink={(item) => (refreshTarget = item)}
+        onOpenMediaTools={(item) => (mediaToolsTarget = item)}
+        onChangePostAction={(id, action) => void handleChangePostAction(id, action)}
+      />
     </div>
   </div>
 
-  <!-- Sleek 28px Status Bar -->
+  <!-- Sleek Status Bar -->
   <footer
-    class="mt-2 flex h-7 shrink-0 items-center justify-between gap-3 border-t border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-3 text-[11px] text-[var(--hmdm-text-muted)]"
+    class="mt-1.5 flex h-7 shrink-0 items-center justify-between gap-3 border-t border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-3 text-[11px] text-[var(--hmdm-text-muted)]"
   >
     <div class="flex min-w-0 items-center gap-3">
       <span>
@@ -1003,7 +1486,7 @@
   {#if contextMenu}
     {@const ctxItem = contextMenu.item}
     <div
-      class="fixed z-50 w-48 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] py-1 text-xs shadow-lg"
+      class="fixed z-50 w-52 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] py-1 text-xs shadow-xl"
       style={`left: ${contextMenu.x}px; top: ${contextMenu.y}px;`}
       role="menu"
     >
@@ -1039,6 +1522,24 @@
           onclick={() => void handlePauseId(ctxItem.id)}
         >
           {t.ctxPause}
+        </button>
+      {/if}
+      {#if ctxItem.status !== 'completed' && ctxItem.source_kind !== 'torrent'}
+        <button
+          type="button"
+          class="block w-full px-3 py-1.5 text-start text-[var(--hmdm-cyan)] hover:bg-[var(--hmdm-surface-hover)]"
+          onclick={() => (refreshTarget = ctxItem)}
+        >
+          {t.ctxRefreshLink}
+        </button>
+      {/if}
+      {#if ctxItem.status === 'completed'}
+        <button
+          type="button"
+          class="block w-full px-3 py-1.5 text-start hover:bg-[var(--hmdm-surface-hover)]"
+          onclick={() => (mediaToolsTarget = ctxItem)}
+        >
+          {t.ctxMediaTools}
         </button>
       {/if}
       <button
@@ -1085,6 +1586,9 @@
       {drives}
       {lang}
       {t}
+      {queues}
+      defaultMaxConnections={maxConnections}
+      defaultStopSeeding={torrentStopSeedingDefault}
       onClose={handleDialogClosed}
       onConfirmed={handleDialogConfirmed}
     />
@@ -1099,10 +1603,60 @@
     />
   {/if}
 
+  {#if showBatch}
+    <BatchModal
+      defaultSaveDir={downloadDir}
+      {queues}
+      {t}
+      onClose={() => (showBatch = false)}
+      onEnqueued={() => void refreshDownloadsList()}
+    />
+  {/if}
+
+  {#if showGrabber}
+    <SiteGrabberModal
+      defaultSaveDir={downloadDir}
+      {queues}
+      initialLinks={pendingPageLinks}
+      {t}
+      onClose={() => {
+        showGrabber = false;
+        pendingPageLinks = null;
+      }}
+      onEnqueued={() => void refreshDownloadsList()}
+    />
+  {/if}
+
+  {#if showScheduler}
+    <SchedulerModal
+      {t}
+      onClose={() => (showScheduler = false)}
+      onQueuesChanged={(nextQueues) => (queues = nextQueues)}
+    />
+  {/if}
+
+  {#if refreshTarget}
+    <RefreshLinkModal
+      item={refreshTarget}
+      {t}
+      onClose={() => (refreshTarget = null)}
+      onRefreshed={() => void refreshDownloadsList()}
+    />
+  {/if}
+
+  {#if mediaToolsTarget}
+    <MediaToolsModal
+      item={mediaToolsTarget}
+      {t}
+      onClose={() => (mediaToolsTarget = null)}
+    />
+  {/if}
+
   {#if showOptions}
     <OptionsModal
       {lang}
       {theme}
+      {density}
       {oneClickDownload}
       {defaultFormatPreset}
       {downloadDir}
@@ -1112,6 +1666,11 @@
       {speedLimitKbps}
       {autoUpdateTools}
       {autostartEnabled}
+      {debridTimeoutSecs}
+      {preferH264Aac}
+      {fallback404ToBrowser}
+      {avScanEnabled}
+      {torrentStopSeedingDefault}
       {drives}
       {appInfo}
       {ipcMessages}
@@ -1122,6 +1681,7 @@
       onClose={() => (showOptions = false)}
       onSelectLang={selectLang}
       onSelectTheme={selectTheme}
+      onSelectDensity={selectDensity}
       onToggleOneClick={toggleOneClick}
       onSelectDefaultFormat={selectDefaultFormat}
       onChangeDownloadDir={changeDownloadDir}
@@ -1131,6 +1691,11 @@
       onChangeSpeedLimitKbps={changeSpeedLimitKbps}
       onToggleAutoUpdateTools={toggleAutoUpdateTools}
       onToggleAutostart={(checked) => void toggleAutostart(checked)}
+      onChangeDebridTimeoutSecs={changeDebridTimeoutSecs}
+      onTogglePreferH264Aac={togglePreferH264Aac}
+      onToggleFallback404ToBrowser={toggleFallback404}
+      onToggleAvScan={toggleAvScan}
+      onToggleTorrentStopSeedingDefault={toggleTorrentStopSeeding}
       onSyncTools={() => void handleSyncTools()}
       onRefreshBackend={() => void refreshBackendInfo()}
     />

@@ -437,13 +437,104 @@
 
     .media-item {
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
+      flex-direction: column;
+      gap: 6px;
       padding: 6px 8px;
       border: 1px solid var(--hmdm-border-subtle);
       border-radius: var(--hmdm-radius-sm);
       background: var(--hmdm-surface);
+    }
+
+    .media-item-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .media-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .media-qual-btn {
+      flex-shrink: 0;
+      padding: 4px 7px;
+      border-radius: var(--hmdm-radius-sm);
+      border: 1px solid var(--hmdm-border);
+      background: var(--hmdm-surface-subtle);
+      color: var(--hmdm-text);
+      font-size: 11px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .media-qual-btn:hover {
+      background: var(--hmdm-surface-hover);
+      border-color: var(--hmdm-accent);
+    }
+
+    .media-qual-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding-top: 6px;
+      border-top: 1px solid var(--hmdm-border-subtle);
+      max-height: 170px;
+      overflow-y: auto;
+    }
+
+    .media-qual-option {
+      width: 100%;
+      text-align: start;
+      padding: 5px 7px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius-sm);
+      background: var(--hmdm-surface-subtle);
+      color: var(--hmdm-text);
+      font-size: 11px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .media-qual-option:hover {
+      background: var(--hmdm-surface-hover);
+      border-color: var(--hmdm-accent);
+    }
+
+    .media-qual-note {
+      font-size: 11px;
+      color: var(--hmdm-text-muted);
+      padding: 3px 2px;
+    }
+
+    .media-qual-note.err {
+      color: var(--hmdm-danger);
+    }
+
+    .media-page-actions {
+      display: flex;
+      align-items: stretch;
+      gap: 6px;
+    }
+
+    .media-page-actions .btn {
+      flex: 1;
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+
+    .btn-compact {
+      padding: 6px 10px;
+      font-size: 12px;
     }
 
     .media-meta {
@@ -639,6 +730,7 @@
     </button>
 
     <div class="actions">
+      <button id="grabLinksBtn" class="btn btn-secondary btn-compact" type="button">Grab all links on page</button>
       <button id="testBtn" class="btn btn-primary" type="button">Connect to HMDM</button>
       <button id="pingBtn" class="btn btn-secondary" type="button">Quick Ping</button>
     </div>

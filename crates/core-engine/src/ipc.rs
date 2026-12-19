@@ -38,6 +38,39 @@ pub struct IpcSubtitle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcMediaFormat {
+    pub id: String,
+    pub label: String,
+    pub container: String,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub vcodec: Option<String>,
+    #[serde(default)]
+    pub acodec: Option<String>,
+    #[serde(default)]
+    pub filesize_bytes: Option<u64>,
+    #[serde(default)]
+    pub is_audio_only: bool,
+    pub yt_dlp_selector: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcPageLink {
+    pub url: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub ext: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
     Ping,
@@ -59,6 +92,8 @@ pub enum IpcRequest {
         #[serde(default)]
         format_preset: Option<String>,
         #[serde(default)]
+        format_selector: Option<String>,
+        #[serde(default)]
         headers: BTreeMap<String, String>,
         #[serde(default)]
         cookies: Vec<IpcCookie>,
@@ -66,6 +101,22 @@ pub enum IpcRequest {
         subtitles: Vec<IpcSubtitle>,
         #[serde(default)]
         one_click: Option<bool>,
+    },
+    ProbeMedia {
+        url: String,
+        #[serde(default)]
+        page_url: Option<String>,
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+        #[serde(default)]
+        cookies: Vec<IpcCookie>,
+    },
+    OpenPageLinks {
+        page_url: String,
+        #[serde(default)]
+        page_title: Option<String>,
+        #[serde(default)]
+        links: Vec<IpcPageLink>,
     },
 }
 
@@ -82,6 +133,21 @@ pub enum IpcResponse {
         download_id: i64,
         filename: String,
         source_kind: DownloadSourceKind,
+    },
+    ProbeResult {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        is_drm: bool,
+        #[serde(default)]
+        formats: Vec<IpcMediaFormat>,
+        #[serde(default)]
+        direct_size: Option<u64>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    PageLinksAccepted {
+        count: usize,
     },
     Error {
         message: String,
@@ -340,5 +406,80 @@ mod tests {
 
         let fallback = resolve_pipe_name().expect("fallback resolve_pipe_name");
         assert!(fallback.starts_with(r"\\.\pipe\hmdm-ipc-S-1-"));
+    }
+
+    #[test]
+    fn round_trip_probe_media_and_page_links_ipc_variants() {
+        let probe_req = IpcRequest::ProbeMedia {
+            url: "https://www.youtube.com/watch?v=abc".to_string(),
+            page_url: Some("https://www.youtube.com/watch?v=abc".to_string()),
+            headers: BTreeMap::from([("Referer".to_string(), "https://youtube.com".to_string())]),
+            cookies: vec![],
+        };
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &probe_req).expect("write probe_req");
+        let decoded: Option<IpcRequest> = read_frame(&mut Cursor::new(buf)).expect("read probe");
+        assert_eq!(decoded, Some(probe_req));
+
+        let probe_resp = IpcResponse::ProbeResult {
+            title: Some("فيلم تجريبي".to_string()),
+            is_drm: false,
+            formats: vec![IpcMediaFormat {
+                id: "299+140".to_string(),
+                label: "1080p 60fps MP4 (H.264)".to_string(),
+                container: "mp4".to_string(),
+                height: Some(1080),
+                fps: Some(60),
+                vcodec: Some("avc1".to_string()),
+                acodec: Some("mp4a".to_string()),
+                filesize_bytes: Some(128_000_000),
+                is_audio_only: false,
+                yt_dlp_selector: "299+140/best".to_string(),
+            }],
+            direct_size: None,
+            error: None,
+        };
+        let mut rbuf = Vec::new();
+        write_frame(&mut rbuf, &probe_resp).expect("write probe_resp");
+        let rdecoded: Option<IpcResponse> =
+            read_frame(&mut Cursor::new(rbuf)).expect("read probe_resp");
+        assert_eq!(rdecoded, Some(probe_resp));
+
+        let links_req = IpcRequest::OpenPageLinks {
+            page_url: "https://example.com/gallery".to_string(),
+            page_title: Some("Gallery".to_string()),
+            links: vec![IpcPageLink {
+                url: "https://example.com/file.pdf".to_string(),
+                filename: Some("file.pdf".to_string()),
+                text: Some("Download PDF".to_string()),
+                tag: Some("a".to_string()),
+                ext: Some("pdf".to_string()),
+            }],
+        };
+        let mut lbuf = Vec::new();
+        write_frame(&mut lbuf, &links_req).expect("write links_req");
+        let ldecoded: Option<IpcRequest> =
+            read_frame(&mut Cursor::new(lbuf)).expect("read links_req");
+        assert_eq!(ldecoded, Some(links_req));
+
+        let links_resp = IpcResponse::PageLinksAccepted { count: 1 };
+        let mut lrbuf = Vec::new();
+        write_frame(&mut lrbuf, &links_resp).expect("write links_resp");
+        let lrdecoded: Option<IpcResponse> =
+            read_frame(&mut Cursor::new(lrbuf)).expect("read links_resp");
+        assert_eq!(lrdecoded, Some(links_resp));
+
+        // Legacy EnqueueDownload JSON without `format_selector` still deserializes.
+        let legacy: IpcRequest = serde_json::from_str(
+            r#"{"type":"enqueue_download","url":"https://cdn.example.com/a.zip"}"#,
+        )
+        .expect("legacy enqueue json");
+        assert!(matches!(
+            legacy,
+            IpcRequest::EnqueueDownload {
+                format_selector: None,
+                ..
+            }
+        ));
     }
 }

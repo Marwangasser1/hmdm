@@ -9,7 +9,11 @@ use core_engine::sanitize::{
 use core_engine::secrets::{
     protect_secret, redact_headers_for_log, redact_log_line, unprotect_secret,
 };
-use core_engine::security::{build_sidecar_args, validate_download_url, SecurityError};
+use core_engine::security::{
+    build_sidecar_args, cookie_matches_url, is_account_lock_site, should_strip_cookies_for_yt_dlp,
+    validate_download_or_magnet_url, validate_download_url, validate_magnet_uri, SecurityError,
+    ACCOUNT_LOCK_SITES,
+};
 use serde::Deserialize;
 use tempfile::tempdir;
 
@@ -218,4 +222,165 @@ fn mark_of_the_web_persists_zone_identifier_and_strips_userinfo() {
     assert!(ads.contains("HostUrl=https://cdn.example.com/media/movie.mp4?token=1"));
     assert!(!ads.contains("secret_pass"));
     assert!(!ads.contains("ZoneId=0"));
+}
+
+#[test]
+fn magnet_uri_validation_and_download_or_magnet_filter() {
+    // 40-char hex BTIH
+    let valid_hex = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Ubuntu";
+    assert_eq!(
+        validate_magnet_uri(valid_hex).expect("valid 40-hex magnet"),
+        valid_hex
+    );
+    assert_eq!(
+        validate_download_or_magnet_url(valid_hex).expect("or_magnet accepts hex magnet"),
+        valid_hex
+    );
+    // Strict HTTP validator must still reject magnet URIs
+    assert!(validate_download_url(valid_hex).is_err());
+
+    // 32-char base32 BTIH
+    let valid_b32 = "magnet:?dn=Debian&xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    assert_eq!(
+        validate_magnet_uri(valid_b32).expect("valid 32-base32 magnet"),
+        valid_b32
+    );
+
+    // HTTP/HTTPS accepted by combined validator
+    let http_url = "https://cdn.example.com/release.iso";
+    assert_eq!(
+        validate_download_or_magnet_url(http_url).expect("https accepted"),
+        http_url
+    );
+
+    // Rejected magnets: bad hash length, invalid base32 digits (0/1/8/9), whitespace, control chars, non-btih, leading dash
+    let bad_magnets = [
+        "",
+        "magnet:?",
+        "magnet:?dn=NoHash",
+        "magnet:?xt=urn:btih:short",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef0123456g",
+        "magnet:?xt=urn:btih:ABCDEFGHIJKLMNOPQRSTUVWXYZ0189AB",
+        "magnet:?xt=urn:sha1:0123456789abcdef0123456789abcdef01234567",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=has space",
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567\n--exec=calc",
+        "-magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        "https://example.com/file.torrent",
+    ];
+    for bad in bad_magnets {
+        assert!(
+            validate_magnet_uri(bad).is_err(),
+            "magnet validator must reject: {bad:?}"
+        );
+    }
+
+    // Combined validator still rejects file://, javascript:, bad magnet
+    for bad in [
+        "file:///C:/Windows/System32/cmd.exe",
+        "javascript:alert(1)",
+        "magnet:?xt=urn:btih:invalid",
+    ] {
+        assert!(
+            validate_download_or_magnet_url(bad).is_err(),
+            "combined validator must reject: {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn account_lock_sites_match_exact_and_subdomains_case_insensitively() {
+    assert_eq!(ACCOUNT_LOCK_SITES.len(), 14);
+
+    let locked_urls = [
+        "https://instagram.com/reel/abc",
+        "https://www.instagram.com/p/xyz/",
+        "https://WWW.INSTAGRAM.COM/stories/test",
+        "https://instagr.am/p/xyz/",
+        "https://scontent.cdninstagram.com/v/t50.mp4",
+        "https://facebook.com/watch/?v=123",
+        "https://m.facebook.com/reel/456",
+        "https://fb.watch/abc123/",
+        "https://fb.com/video",
+        "https://video.fbcdn.net/v/file.mp4",
+        "https://messenger.com/t/123",
+        "https://m.me/page",
+        "https://www.linkedin.com/posts/abc",
+        "https://linkedin.com/feed/update/1",
+        "https://lnkd.in/abc",
+        "https://media.licdn.com/dms/video.mp4",
+        "https://threads.net/@user/post/1",
+        "https://www.threads.net/@user/post/2",
+        "https://www.threads.com/@user/post/3",
+    ];
+    for url in locked_urls {
+        assert!(is_account_lock_site(url), "expected locked site: {url}");
+        assert!(should_strip_cookies_for_yt_dlp(url, false));
+        assert!(!should_strip_cookies_for_yt_dlp(url, true));
+    }
+
+    let safe_urls = [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://youtu.be/dQw4w9WgXcQ",
+        "https://notinstagram.com/reel/1",
+        "https://fakefacebook.com/watch",
+        "https://vimeo.com/12345",
+        "not-a-valid-url",
+    ];
+    for url in safe_urls {
+        assert!(!is_account_lock_site(url), "must NOT lock site: {url}");
+        assert!(!should_strip_cookies_for_yt_dlp(url, false));
+    }
+}
+
+#[test]
+fn cookie_matches_url_enforces_rfc6265_and_blocks_lock_sites() {
+    assert!(cookie_matches_url(
+        ".example.com",
+        "/media",
+        true,
+        true,
+        "https://cdn.example.com/media/video.mp4"
+    ));
+    assert!(!cookie_matches_url(
+        ".example.com",
+        "/media",
+        true,
+        true,
+        "http://cdn.example.com/media/video.mp4"
+    ));
+    assert!(!cookie_matches_url(
+        ".example.com",
+        "/media",
+        false,
+        true,
+        "https://cdn.example.com/media2/video.mp4"
+    ));
+    assert!(!cookie_matches_url(
+        "example.com",
+        "/",
+        false,
+        false,
+        "https://sub.example.com/file.zip"
+    ));
+    assert!(!cookie_matches_url(
+        ".facebook.com",
+        "/",
+        true,
+        true,
+        "https://evil-cdn.com/video.mp4"
+    ));
+    assert!(!cookie_matches_url(
+        ".instagram.com",
+        "/",
+        true,
+        true,
+        "https://www.instagram.com/reel/abc"
+    ));
+    assert!(!cookie_matches_url(
+        "mail.google.com",
+        "/",
+        true,
+        false,
+        "https://cdn.other.example/video.mp4"
+    ));
 }

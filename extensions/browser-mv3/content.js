@@ -16,8 +16,15 @@
       queued: 'Started in HMDM ✓',
       savedLocal: 'Saved video ✓',
       encryptedFallback: 'Play video fully and retry',
+      encryptedInTabHint: 'Encrypted web video — click Download to save directly in tab.',
       drmBlocked: 'DRM Protected (Cannot Download)',
       failed: 'Open HMDM desktop app first',
+      qualitiesTip: 'Choose quality',
+      qualitiesTitle: 'Available Qualities',
+      loadingQualities: 'Checking available qualities...',
+      noQualitiesFound: 'No separate qualities found. Use More options.',
+      probeFailed: 'Could not probe qualities. Is HMDM open?',
+      moreOptions: 'More options in HMDM...',
       helpTitle: 'Quick capture bar for HMDM',
       helpDesc: 'Download this video at maximum multi-connection speed or pick its quality in HMDM.',
       hideOnSite: 'Hide on this site',
@@ -32,8 +39,15 @@
       queued: 'بدأ التحميل ✓',
       savedLocal: 'تم حفظ الفيديو ✓',
       encryptedFallback: 'شغّل الفيديو بالكامل وحاول تاني',
+      encryptedInTabHint: 'فيديو ويب مشفّر — اضغط تحميل لحفظه مباشرة من التبويب.',
       drmBlocked: 'محمي DRM (غير مدعوم)',
       failed: 'شغّل برنامج HMDM أولاً',
+      qualitiesTip: 'اختيار الجودة',
+      qualitiesTitle: 'الجودات المتاحة',
+      loadingQualities: 'جاري فحص الجودات المتاحة...',
+      noQualitiesFound: 'لم يتم العثور على جودات إضافية. استخدم خيارات أكثر.',
+      probeFailed: 'تعذر فحص الجودات. تأكد أن برنامج HMDM يعمل.',
+      moreOptions: 'خيارات أكثر في HMDM...',
       helpTitle: 'شريط الالتقاط السريع — HMDM',
       helpDesc: 'حمّل الفيديو بأقصى سرعة عبر تعدد الاتصالات أو اختر الجودة المناسبة من البرنامج.',
       hideOnSite: 'إخفاء في هذا الموقع',
@@ -54,8 +68,13 @@
   let pillWrap = null;
   let capsuleEl = null;
   let pillBtn = null;
+  let qualityBtn = null;
   let helpBtn = null;
   let closeBtn = null;
+  let qualityPanel = null;
+  let qualityTitleEl = null;
+  let qualityListEl = null;
+  let moreOptionsBtn = null;
   let helpPanel = null;
   let helpTitleEl = null;
   let helpDescEl = null;
@@ -70,6 +89,9 @@
   let resetStatusTimeout = null;
   let busy = false;
   let helpOpen = false;
+  let qualityOpen = false;
+  let qualityProbeSeq = 0;
+  let lastProbeContext = null;
   let pointerInsidePill = false;
   let repositionRaf = null;
   let pointerRaf = null;
@@ -98,13 +120,21 @@
     return `${location.href}|${src}`;
   }
 
+  function closeFloatingPanels() {
+    helpOpen = false;
+    qualityOpen = false;
+    if (helpPanel) helpPanel.style.display = 'none';
+    if (qualityPanel) qualityPanel.style.display = 'none';
+  }
+
   function syncSpaNavigation() {
     if (location.href !== lastPageHref) {
       lastPageHref = location.href;
       dismissedForKey = null;
       downloadedForKey = null;
-      helpOpen = false;
-      if (helpPanel) helpPanel.style.display = 'none';
+      lastProbeContext = null;
+      qualityProbeSeq += 1;
+      closeFloatingPanels();
       hidePopoverSafe();
     }
   }
@@ -152,6 +182,13 @@
     capsuleEl.style.color = p.text;
 
     pillBtn.style.color = p.text;
+    if (qualityBtn) {
+      qualityBtn.style.color = p.muted;
+      qualityBtn.style.borderInlineStartColor = p.divider;
+      qualityBtn.title = dict.qualitiesTip;
+      qualityBtn.setAttribute('aria-label', dict.qualitiesTip);
+      qualityBtn.setAttribute('aria-expanded', qualityOpen ? 'true' : 'false');
+    }
     helpBtn.style.color = p.muted;
     helpBtn.style.borderInlineStartColor = p.divider;
     helpBtn.title = dict.helpTip;
@@ -166,6 +203,22 @@
     if (dot && !busy) dot.style.background = p.accent;
     const label = pillBtn.querySelector('[data-hmdm-label]');
     if (label && !busy) label.textContent = dict.download;
+
+    if (qualityPanel) {
+      qualityPanel.style.background = p.bg;
+      qualityPanel.style.borderColor = p.border;
+      qualityPanel.style.color = p.text;
+    }
+    if (qualityTitleEl) {
+      qualityTitleEl.textContent = dict.qualitiesTitle;
+      qualityTitleEl.style.color = p.muted;
+    }
+    if (moreOptionsBtn) {
+      moreOptionsBtn.textContent = dict.moreOptions;
+      moreOptionsBtn.style.background = p.bgSubtle;
+      moreOptionsBtn.style.borderColor = p.border;
+      moreOptionsBtn.style.color = p.text;
+    }
 
     if (helpPanel) {
       helpPanel.style.background = p.bg;
@@ -211,10 +264,10 @@
 
   function scheduleInactivityAutoHide(delayMs) {
     if (playHideTimeout) clearTimeout(playHideTimeout);
-    if (!autoHidePlaying || helpOpen || pointerInsidePill || busy) return;
+    if (!autoHidePlaying || helpOpen || qualityOpen || pointerInsidePill || busy) return;
     playHideTimeout = setTimeout(() => {
       playHideTimeout = null;
-      if (!helpOpen && !pointerInsidePill && !busy && activeVideo && !activeVideo.paused) {
+      if (!helpOpen && !qualityOpen && !pointerInsidePill && !busy && activeVideo && !activeVideo.paused) {
         hidePopoverSafe();
       }
     }, delayMs);
@@ -297,6 +350,12 @@
       'line-height: 1',
     ].join(';');
 
+    qualityBtn = document.createElement('button');
+    qualityBtn.type = 'button';
+    qualityBtn.textContent = '▾';
+    qualityBtn.setAttribute('aria-expanded', 'false');
+    qualityBtn.style.cssText = iconBtnCss + '; font-size: 11px;';
+
     helpBtn = document.createElement('button');
     helpBtn.type = 'button';
     helpBtn.textContent = '?';
@@ -308,9 +367,40 @@
     closeBtn.style.cssText = iconBtnCss + '; font-size: 15px;';
 
     capsuleEl.appendChild(pillBtn);
+    capsuleEl.appendChild(qualityBtn);
     capsuleEl.appendChild(helpBtn);
     capsuleEl.appendChild(closeBtn);
     pillWrap.appendChild(capsuleEl);
+
+    qualityPanel = document.createElement('div');
+    qualityPanel.style.cssText = [
+      'display: none',
+      'margin-top: 6px',
+      'width: 270px',
+      'padding: 8px',
+      'border: 1px solid #d6d0c4',
+      'border-radius: 7px',
+      'box-shadow: 0 10px 26px rgba(0, 0, 0, 0.32)',
+      'font-size: 11px',
+      'line-height: 1.4',
+    ].join(';');
+
+    qualityTitleEl = document.createElement('div');
+    qualityTitleEl.style.cssText = 'font-weight: 700; font-size: 11px; margin-bottom: 6px;';
+
+    qualityListEl = document.createElement('div');
+    qualityListEl.style.cssText =
+      'display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; margin-bottom: 6px;';
+
+    moreOptionsBtn = document.createElement('button');
+    moreOptionsBtn.type = 'button';
+    moreOptionsBtn.style.cssText =
+      'width: 100%; padding: 6px 8px; border: 1px solid #d6d0c4; border-radius: 5px; font-family: inherit; font-size: 11px; font-weight: 600; cursor: pointer;';
+
+    qualityPanel.appendChild(qualityTitleEl);
+    qualityPanel.appendChild(qualityListEl);
+    qualityPanel.appendChild(moreOptionsBtn);
+    pillWrap.appendChild(qualityPanel);
 
     helpPanel = document.createElement('div');
     helpPanel.style.cssText = [
@@ -370,7 +460,7 @@
     });
     pillWrap.addEventListener('mouseleave', () => {
       pointerInsidePill = false;
-      if (!helpOpen && activeVideo) {
+      if (!helpOpen && !qualityOpen && activeVideo) {
         if (!activeVideo.paused) scheduleInactivityAutoHide(1800);
       }
     });
@@ -378,15 +468,52 @@
     pillBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      helpOpen = false;
-      if (helpPanel) helpPanel.style.display = 'none';
+      closeFloatingPanels();
       void handleTriggerDownload();
+    });
+
+    qualityBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const willOpen = !qualityOpen;
+      closeFloatingPanels();
+      if (willOpen) {
+        qualityOpen = true;
+        if (qualityPanel) qualityPanel.style.display = 'block';
+        qualityBtn.setAttribute('aria-expanded', 'true');
+        clearHideTimers();
+        void loadQualityDropdown();
+      } else {
+        qualityBtn.setAttribute('aria-expanded', 'false');
+        scheduleInactivityAutoHide(2200);
+      }
+    });
+
+    moreOptionsBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const ctx = lastProbeContext;
+      closeFloatingPanels();
+      void handleTriggerDownload(
+        ctx
+          ? {
+              url: ctx.url,
+              sourceKind: ctx.sourceKind,
+              headers: ctx.headers,
+              subtitles: ctx.subtitles,
+              oneClick: false,
+            }
+          : { oneClick: false }
+      );
     });
 
     helpBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      helpOpen = !helpOpen;
+      const willOpen = !helpOpen;
+      closeFloatingPanels();
+      helpOpen = willOpen;
+      if (qualityBtn) qualityBtn.setAttribute('aria-expanded', 'false');
       if (helpPanel) {
         helpPanel.style.display = helpOpen ? 'block' : 'none';
       }
@@ -405,8 +532,7 @@
       } else {
         dismissedForKey = location.href;
       }
-      helpOpen = false;
-      if (helpPanel) helpPanel.style.display = 'none';
+      closeFloatingPanels();
       hidePopoverSafe();
     });
 
@@ -467,8 +593,8 @@
 
   function hidePopoverSafe() {
     if (!pillWrap) return;
-    helpOpen = false;
-    if (helpPanel) helpPanel.style.display = 'none';
+    closeFloatingPanels();
+    if (qualityBtn) qualityBtn.setAttribute('aria-expanded', 'false');
     if (typeof pillWrap.hidePopover === 'function') {
       try {
         if (pillWrap.matches(':popover-open')) {
@@ -511,7 +637,7 @@
     }
 
     const rect = video.getBoundingClientRect();
-    const barWidth = capsuleEl ? Math.max(capsuleEl.offsetWidth || 210, 200) : 210;
+    const barWidth = capsuleEl ? Math.max(capsuleEl.offsetWidth || 240, 226) : 240;
     const top = Math.max(8, Math.min(window.innerHeight - 44, rect.top + 10));
     const left = Math.max(8, Math.min(window.innerWidth - barWidth - 10, rect.right - barWidth - 10));
     pillWrap.style.top = `${Math.round(top)}px`;
@@ -695,7 +821,198 @@
     return { ok: false };
   }
 
-  async function handleTriggerDownload() {
+  function renderQualityNotice(message, tone) {
+    if (!qualityListEl) return;
+    const p = resolveThemePalette();
+    qualityListEl.innerHTML = '';
+    const note = document.createElement('div');
+    note.style.cssText = 'padding: 6px 8px; border-radius: 5px; font-size: 11px;';
+    note.style.color = tone === 'error' ? p.danger : p.muted;
+    note.style.background = tone === 'error' ? 'rgba(220, 38, 38, 0.12)' : p.bgSubtle;
+    note.textContent = message;
+    qualityListEl.appendChild(note);
+  }
+
+  async function resolveMediaTarget(targetVideo) {
+    const rules = globalThis.HmdmMediaRules;
+    const videoSrc = resolveVideoSourceUrl(targetVideo);
+    const isSwUrl = (u) =>
+      Boolean(u && rules && typeof rules.isEncryptedSwMediaUrl === 'function' && rules.isEncryptedSwMediaUrl(u));
+
+    if (videoSrc.startsWith('blob:')) {
+      return { kind: 'blob', videoSrc };
+    }
+
+    const tabInfo = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ action: 'get_tab_media' }, (res) => {
+        if (chrome.runtime.lastError) resolve({ ok: false });
+        else resolve(res || { ok: false });
+      });
+    });
+
+    if (tabInfo && tabInfo.topDrm && (!tabInfo.media || tabInfo.media.every((m) => m.isDrm))) {
+      return { kind: 'drm', tabInfo };
+    }
+
+    const playable = (tabInfo?.media || []).find((m) => !m.isDrm) || null;
+    const swUrl = isSwUrl(videoSrc) ? videoSrc : isSwUrl(playable?.url) ? playable.url : '';
+    if (swUrl) {
+      return { kind: 'sw', swUrl, tabInfo };
+    }
+
+    const isEncryptedHost = Boolean(
+      rules && typeof rules.isEncryptedWebAppHost === 'function' && rules.isEncryptedWebAppHost(location.hostname)
+    );
+    const videoHttpSrc =
+      videoSrc && (videoSrc.startsWith('http://') || videoSrc.startsWith('https://')) && !isSwUrl(videoSrc)
+        ? videoSrc
+        : '';
+    const playableExternal = playable && !isSwUrl(playable.url) ? playable : null;
+
+    if (isEncryptedHost && !playableExternal && !videoHttpSrc) {
+      return { kind: 'encrypted_empty', tabInfo };
+    }
+
+    let targetUrl = '';
+    let sourceKind = null;
+    if (videoHttpSrc && (!playableExternal || !playableExternal.isManifest)) {
+      targetUrl = videoHttpSrc;
+      sourceKind = 'direct';
+    } else if (playableExternal) {
+      targetUrl = playableExternal.url;
+      sourceKind = playableExternal.kind;
+    } else if (videoHttpSrc) {
+      targetUrl = videoHttpSrc;
+      sourceKind = 'direct';
+    } else {
+      targetUrl = window.location.href;
+      sourceKind = null;
+    }
+
+    return {
+      kind: 'http',
+      url: targetUrl,
+      sourceKind,
+      headers: playableExternal?.headers || playable?.headers || {},
+      subtitles: playableExternal?.subtitles || playable?.subtitles || tabInfo?.subtitles || [],
+      tabInfo,
+    };
+  }
+
+  async function loadQualityDropdown() {
+    if (!qualityListEl) return;
+    const dict = STRINGS[uiLang] || STRINGS.en;
+    const p = resolveThemePalette();
+    const rules = globalThis.HmdmMediaRules;
+    const seq = ++qualityProbeSeq;
+
+    renderQualityNotice(dict.loadingQualities, 'info');
+
+    const target = await resolveMediaTarget(activeVideo);
+    if (seq !== qualityProbeSeq) return;
+
+    if (target.kind === 'blob' || target.kind === 'sw' || target.kind === 'encrypted_empty') {
+      lastProbeContext = null;
+      renderQualityNotice(dict.encryptedInTabHint, 'info');
+      return;
+    }
+    if (target.kind === 'drm') {
+      lastProbeContext = null;
+      renderQualityNotice(dict.drmBlocked, 'error');
+      return;
+    }
+
+    lastProbeContext = target;
+    const res = await new Promise((resolve) => {
+      chrome.runtime.sendMessage(
+        {
+          action: 'probe_media',
+          url: target.url,
+          page_url: window.location.href,
+          headers: target.headers || {},
+        },
+        (reply) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, error: chrome.runtime.lastError.message });
+          } else {
+            resolve(reply || { ok: false });
+          }
+        }
+      );
+    });
+    if (seq !== qualityProbeSeq) return;
+
+    const payload = res && res.ok ? res.response : null;
+    const info = payload && payload.info ? payload.info : payload;
+    if (!res || !res.ok || !payload || payload.type === 'error') {
+      renderQualityNotice(dict.probeFailed, 'error');
+      return;
+    }
+    if (info && info.is_drm) {
+      renderQualityNotice(dict.drmBlocked, 'error');
+      return;
+    }
+
+    const formats = Array.isArray(info?.formats) ? info.formats : [];
+    if (formats.length === 0) {
+      renderQualityNotice(dict.noQualitiesFound, 'info');
+      return;
+    }
+
+    qualityListEl.innerHTML = '';
+    for (const fmt of formats) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.dir = 'ltr';
+      btn.textContent =
+        rules && typeof rules.formatQualityOptionLabel === 'function'
+          ? rules.formatQualityOptionLabel(fmt)
+          : String(fmt?.label || fmt?.yt_dlp_selector || 'Best Available');
+      btn.style.cssText = [
+        'width: 100%',
+        'text-align: start',
+        'padding: 6px 8px',
+        `border: 1px solid ${p.border}`,
+        'border-radius: 5px',
+        `background: ${p.bgSubtle}`,
+        `color: ${p.text}`,
+        'font-family: inherit',
+        'font-size: 11px',
+        'font-weight: 600',
+        'cursor: pointer',
+        'white-space: nowrap',
+        'overflow: hidden',
+        'text-overflow: ellipsis',
+      ].join(';');
+      btn.addEventListener('mouseenter', () => {
+        btn.style.background = p.hover;
+      });
+      btn.addEventListener('mouseleave', () => {
+        btn.style.background = p.bgSubtle;
+      });
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const preset =
+          rules && typeof rules.mapFormatToPreset === 'function'
+            ? rules.mapFormatToPreset(fmt)
+            : 'mp4_best';
+        closeFloatingPanels();
+        void handleTriggerDownload({
+          url: target.url,
+          sourceKind: target.sourceKind,
+          headers: target.headers,
+          subtitles: target.subtitles,
+          formatSelector: fmt?.yt_dlp_selector || null,
+          formatPreset: preset,
+          oneClick: true,
+        });
+      });
+      qualityListEl.appendChild(btn);
+    }
+  }
+
+  async function handleTriggerDownload(options) {
     if (busy) return;
     busy = true;
     clearHideTimers();
@@ -704,97 +1021,87 @@
       resetStatusTimeout = null;
     }
 
+    const opts = options && typeof options === 'object' ? options : {};
     const dict = STRINGS[uiLang] || STRINGS.en;
     const targetVideo = activeVideo;
     setStatusMessage(dict.sending, 'info');
 
     let succeeded = false;
     try {
-      const rules = globalThis.HmdmMediaRules;
-      const videoSrc = resolveVideoSourceUrl(targetVideo);
+      let targetUrl = opts.url || '';
+      let sourceKind = opts.sourceKind !== undefined ? opts.sourceKind : null;
+      let headers = opts.headers || {};
+      let subtitles = opts.subtitles || [];
 
-      if (videoSrc.startsWith('blob:')) {
-        const savedBlob = await tryInTabDirectSave(videoSrc);
-        if (savedBlob.ok) {
-          succeeded = true;
-          downloadedForKey = videoIdentityKey(targetVideo);
-          setStatusMessage(dict.savedLocal, 'done');
+      if (!targetUrl) {
+        const resolved = await resolveMediaTarget(targetVideo);
+
+        if (resolved.kind === 'blob') {
+          const savedBlob = await tryInTabDirectSave(resolved.videoSrc);
+          if (savedBlob.ok) {
+            succeeded = true;
+            downloadedForKey = videoIdentityKey(targetVideo);
+            setStatusMessage(dict.savedLocal, 'done');
+            resetStatusTimeout = setTimeout(() => {
+              busy = false;
+              applyPillThemeAndText();
+              if (!helpOpen && !qualityOpen) hidePopoverSafe();
+            }, 1400);
+            return;
+          }
+          // Fall through only if blob fetch failed and HTTP media exists.
+          const fallbackTarget = await resolveMediaTarget(null);
+          if (fallbackTarget.kind !== 'http') {
+            setStatusMessage(dict.encryptedFallback, 'error');
+            resetStatusTimeout = setTimeout(() => {
+              busy = false;
+              applyPillThemeAndText();
+            }, 2800);
+            return;
+          }
+          targetUrl = fallbackTarget.url;
+          sourceKind = fallbackTarget.sourceKind;
+          headers = fallbackTarget.headers;
+          subtitles = fallbackTarget.subtitles;
+        } else if (resolved.kind === 'drm') {
+          setStatusMessage(dict.drmBlocked, 'error');
           resetStatusTimeout = setTimeout(() => {
             busy = false;
             applyPillThemeAndText();
-            if (!helpOpen) hidePopoverSafe();
-          }, 1400);
+          }, 3000);
           return;
-        }
-      }
-
-      const tabInfo = await new Promise((resolve) => {
-        chrome.runtime.sendMessage({ action: 'get_tab_media' }, (res) => {
-          if (chrome.runtime.lastError) resolve({ ok: false });
-          else resolve(res || { ok: false });
-        });
-      });
-
-      if (tabInfo && tabInfo.topDrm && (!tabInfo.media || tabInfo.media.every((m) => m.isDrm))) {
-        setStatusMessage(dict.drmBlocked, 'error');
-        resetStatusTimeout = setTimeout(() => {
-          busy = false;
-          applyPillThemeAndText();
-        }, 3000);
-        return;
-      }
-
-      const playable = (tabInfo?.media || []).find((m) => !m.isDrm) || null;
-      const isSwUrl = (u) => Boolean(u && rules && typeof rules.isEncryptedSwMediaUrl === 'function' && rules.isEncryptedSwMediaUrl(u));
-      const swUrl = isSwUrl(videoSrc) ? videoSrc : isSwUrl(playable?.url) ? playable.url : '';
-
-      if (swUrl) {
-        const savedSw = await saveVideoFromTabContext(targetVideo, swUrl);
-        if (savedSw.ok) {
-          succeeded = true;
-          downloadedForKey = videoIdentityKey(targetVideo);
-          setStatusMessage(dict.savedLocal, 'done');
+        } else if (resolved.kind === 'sw') {
+          const savedSw = await saveVideoFromTabContext(targetVideo, resolved.swUrl);
+          if (savedSw.ok) {
+            succeeded = true;
+            downloadedForKey = videoIdentityKey(targetVideo);
+            setStatusMessage(dict.savedLocal, 'done');
+            resetStatusTimeout = setTimeout(() => {
+              busy = false;
+              applyPillThemeAndText();
+              if (!helpOpen && !qualityOpen) hidePopoverSafe();
+            }, 1400);
+            return;
+          }
+          setStatusMessage(dict.encryptedFallback, 'error');
           resetStatusTimeout = setTimeout(() => {
             busy = false;
             applyPillThemeAndText();
-            if (!helpOpen) hidePopoverSafe();
-          }, 1400);
+          }, 2800);
           return;
+        } else if (resolved.kind === 'encrypted_empty') {
+          setStatusMessage(dict.encryptedFallback, 'error');
+          resetStatusTimeout = setTimeout(() => {
+            busy = false;
+            applyPillThemeAndText();
+          }, 2800);
+          return;
+        } else {
+          targetUrl = resolved.url;
+          sourceKind = resolved.sourceKind;
+          headers = resolved.headers;
+          subtitles = resolved.subtitles;
         }
-      }
-
-      const isEncryptedHost = Boolean(
-        rules && typeof rules.isEncryptedWebAppHost === 'function' && rules.isEncryptedWebAppHost(location.hostname)
-      );
-      const videoHttpSrc =
-        videoSrc && (videoSrc.startsWith('http://') || videoSrc.startsWith('https://')) && !isSwUrl(videoSrc)
-          ? videoSrc
-          : '';
-      const playableExternal = playable && !isSwUrl(playable.url) ? playable : null;
-
-      if (isEncryptedHost && !playableExternal && !videoHttpSrc) {
-        setStatusMessage(dict.encryptedFallback, 'error');
-        resetStatusTimeout = setTimeout(() => {
-          busy = false;
-          applyPillThemeAndText();
-        }, 2800);
-        return;
-      }
-
-      let targetUrl = '';
-      let sourceKind = null;
-      if (videoHttpSrc && (!playableExternal || !playableExternal.isManifest)) {
-        targetUrl = videoHttpSrc;
-        sourceKind = 'direct';
-      } else if (playableExternal) {
-        targetUrl = playableExternal.url;
-        sourceKind = playableExternal.kind;
-      } else if (videoHttpSrc) {
-        targetUrl = videoHttpSrc;
-        sourceKind = 'direct';
-      } else {
-        targetUrl = window.location.href;
-        sourceKind = null;
       }
 
       const res = await new Promise((resolve) => {
@@ -805,8 +1112,11 @@
             page_url: window.location.href,
             title: document.title || '',
             source_kind: sourceKind,
-            headers: playable?.headers || {},
-            subtitles: playable?.subtitles || tabInfo?.subtitles || [],
+            format_preset: opts.formatPreset || null,
+            format_selector: opts.formatSelector || null,
+            headers: headers || {},
+            subtitles: subtitles || [],
+            one_click: typeof opts.oneClick === 'boolean' ? opts.oneClick : null,
           },
           (reply) => {
             if (chrome.runtime.lastError) {
@@ -832,7 +1142,7 @@
     resetStatusTimeout = setTimeout(() => {
       busy = false;
       applyPillThemeAndText();
-      if (succeeded && !helpOpen) {
+      if (succeeded && !helpOpen && !qualityOpen) {
         hidePopoverSafe();
       }
     }, succeeded ? 1400 : 2800);
@@ -877,7 +1187,7 @@
       }
     }
     pointerInsidePill = false;
-    if (helpOpen || busy) return;
+    if (helpOpen || qualityOpen || busy) return;
 
     let hitVideo = null;
     const videos = document.querySelectorAll('video');
@@ -911,7 +1221,7 @@
       if (!hideTimeout) {
         hideTimeout = setTimeout(() => {
           hideTimeout = null;
-          if (!pointerInsidePill && !helpOpen && !busy) {
+          if (!pointerInsidePill && !helpOpen && !qualityOpen && !busy) {
             hidePopoverSafe();
           }
         }, 1200);
@@ -996,15 +1306,102 @@
   document.addEventListener(
     'pointerdown',
     (e) => {
-      if (!helpOpen || !pillWrap) return;
+      if ((!helpOpen && !qualityOpen) || !pillWrap) return;
       const pRect = pillWrap.getBoundingClientRect();
       if (!isPointInRect(e.clientX, e.clientY, pRect)) {
-        helpOpen = false;
-        if (helpPanel) helpPanel.style.display = 'none';
+        closeFloatingPanels();
+        if (qualityBtn) qualityBtn.setAttribute('aria-expanded', 'false');
       }
     },
     { passive: true, capture: true }
   );
+
+  function findClosestAnchorFromEvent(event) {
+    if (event && typeof event.composedPath === 'function') {
+      const path = event.composedPath();
+      for (const node of path) {
+        if (node && node.tagName && String(node.tagName).toLowerCase() === 'a' && node.getAttribute('href')) {
+          return node;
+        }
+      }
+    }
+    const target = event && event.target && typeof event.target.closest === 'function' ? event.target : null;
+    return target ? target.closest('a[href]') : null;
+  }
+
+  function handleAltClickBypass(event) {
+    if (!event || !event.altKey) return;
+    const anchor = findClosestAnchorFromEvent(event);
+    if (!anchor) return;
+    const rawHref = anchor.getAttribute('href') || anchor.href || '';
+    if (!rawHref) return;
+    let resolved = '';
+    try {
+      const parsed = new URL(rawHref, location.href);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+      resolved = parsed.href;
+    } catch (_) {
+      return;
+    }
+    try {
+      chrome.runtime.sendMessage({ action: 'bypass_next_download', url: resolved }, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch (_) {}
+  }
+
+  document.addEventListener('click', handleAltClickBypass, { capture: true, passive: true });
+  document.addEventListener('auxclick', handleAltClickBypass, { capture: true, passive: true });
+
+  function collectRenderedPageLinks() {
+    const raw = [];
+    const anchors = document.querySelectorAll('a[href]');
+    for (const a of anchors) {
+      raw.push({
+        url: a.getAttribute('href') || a.href || '',
+        text: a.innerText || a.textContent || a.title || '',
+        tag: 'a',
+      });
+    }
+    const images = document.querySelectorAll('img[src]');
+    for (const img of images) {
+      raw.push({
+        url: img.currentSrc || img.getAttribute('src') || img.src || '',
+        text: img.alt || img.title || '',
+        tag: 'img',
+      });
+    }
+    const videos = document.querySelectorAll('video[src]');
+    for (const v of videos) {
+      raw.push({
+        url: v.currentSrc || v.getAttribute('src') || v.src || '',
+        text: v.title || document.title || '',
+        tag: 'video',
+      });
+    }
+    const audios = document.querySelectorAll('audio[src]');
+    for (const au of audios) {
+      raw.push({
+        url: au.currentSrc || au.getAttribute('src') || au.src || '',
+        text: au.title || '',
+        tag: 'audio',
+      });
+    }
+    const sources = document.querySelectorAll('source[src]');
+    for (const s of sources) {
+      raw.push({
+        url: s.getAttribute('src') || s.src || '',
+        text: (s.parentElement && s.parentElement.title) || '',
+        tag: 'source',
+      });
+    }
+
+    const rules = globalThis.HmdmMediaRules;
+    if (rules && typeof rules.filterAndDedupePageLinks === 'function') {
+      return rules.filterAndDedupePageLinks(raw, location.href, 2000);
+    }
+    return raw;
+  }
 
   const observer = new MutationObserver(() => {
     scanVideos();
@@ -1026,6 +1423,17 @@
 
   if (chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (message?.action === 'collect_page_links') {
+        if (window !== window.top) return false;
+        sendResponse({
+          ok: true,
+          page_url: location.href,
+          page_title: document.title || '',
+          links: collectRenderedPageLinks(),
+        });
+        return false;
+      }
+
       if (message?.action !== 'save_in_tab_video') return false;
       const candidate = findSaveCandidateVideo();
       if (!candidate && window !== window.top) {
