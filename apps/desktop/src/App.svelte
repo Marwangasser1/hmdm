@@ -93,6 +93,7 @@
 
   let selectedCategory = $state<CategoryFilter>('all');
   let selectedQueueFilter = $state<string | null>(null);
+  let statusFilter = $state<'all' | 'active' | 'paused' | 'completed' | 'failed'>('all');
   let selectedDownloadId = $state<number | null>(null);
   let searchQuery = $state('');
   let searchInputRef = $state<HTMLInputElement | null>(null);
@@ -232,6 +233,16 @@
                       : (item.category_id ?? '').toLowerCase() === selectedCategory;
         if (!catMatch) return false;
       }
+      if (statusFilter === 'active' && item.status !== 'downloading') return false;
+      if (statusFilter === 'paused' && item.status !== 'paused' && item.status !== 'queued') return false;
+      if (statusFilter === 'completed' && item.status !== 'completed') return false;
+      if (
+        statusFilter === 'failed' &&
+        item.status !== 'failed' &&
+        item.status !== 'needs_refresh'
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         item.filename.toLowerCase().includes(q) ||
@@ -241,7 +252,24 @@
     });
   });
 
-  let rowHeightPx = $derived(density === 'compact' ? 38 : 54);
+  let rowHeightPx = $derived(density === 'compact' ? 40 : 54);
+  let filteredTotalBytes = $derived(
+    filteredDownloads.reduce((sum, item) => sum + (item.total_bytes ?? item.downloaded_bytes ?? 0), 0)
+  );
+  let activeViewTitle = $derived.by(() => {
+    if (selectedQueueFilter) {
+      return queues.find((q) => q.id === selectedQueueFilter)?.name ?? selectedQueueFilter;
+    }
+    const allCats = [...primaryCategories, ...statusCategories];
+    return allCats.find(([id]) => id === selectedCategory)?.[1] ?? t.catAll;
+  });
+  let statusFilterChips = $derived<[typeof statusFilter, string][]>([
+    ['all', lang === 'ar' ? 'الكل' : 'All'],
+    ['active', t.statusDownloading],
+    ['paused', t.statusPaused],
+    ['completed', t.statusCompleted],
+    ['failed', t.statusFailed],
+  ]);
   let virtualWindow = $derived.by(() => {
     const total = filteredDownloads.length;
     if (total <= VIRTUALIZE_THRESHOLD) {
@@ -306,6 +334,71 @@
     if (item.status === 'completed') return 100;
     if (!item.total_bytes || item.total_bytes <= 0) return 0;
     return Math.min(100, (item.downloaded_bytes / item.total_bytes) * 100);
+  }
+
+  function extractHost(url: string): string {
+    try {
+      return new URL(url).hostname.replace(/^www\./, '');
+    } catch {
+      return '';
+    }
+  }
+
+  function fileBadgeInfo(item: DownloadItem): { bg: string; color: string; kind: string } {
+    if (item.source_kind === 'torrent' || (item.category_id ?? '').toLowerCase() === 'torrent') {
+      return { bg: 'var(--hmdm-purple-soft)', color: 'var(--hmdm-purple)', kind: 'torrent' };
+    }
+    switch ((item.category_id ?? '').toLowerCase()) {
+      case 'video':
+        return { bg: 'rgba(91, 110, 245, 0.14)', color: 'var(--hmdm-accent)', kind: 'video' };
+      case 'music':
+        return { bg: 'var(--hmdm-cyan-soft)', color: 'var(--hmdm-cyan)', kind: 'music' };
+      case 'compressed':
+        return { bg: 'var(--hmdm-warning-soft)', color: 'var(--hmdm-warning)', kind: 'compressed' };
+      case 'documents':
+        return { bg: 'var(--hmdm-seg-done-soft)', color: 'var(--hmdm-seg-done)', kind: 'documents' };
+      case 'programs':
+        return { bg: 'var(--hmdm-danger-soft)', color: 'var(--hmdm-danger)', kind: 'programs' };
+      default:
+        return { bg: 'var(--hmdm-surface-subtle)', color: 'var(--hmdm-text-muted)', kind: 'file' };
+    }
+  }
+
+  function statusDotColor(item: DownloadItem): string {
+    if (item.status === 'completed') return 'var(--hmdm-seg-done)';
+    if (item.status === 'downloading') return 'var(--hmdm-seg-active)';
+    if (item.status === 'failed' || item.status === 'needs_refresh') return 'var(--hmdm-danger)';
+    if (item.status === 'paused') return 'var(--hmdm-warning)';
+    return 'var(--hmdm-text-muted)';
+  }
+
+  function categoryIconColor(id: CategoryFilter): string {
+    switch (id) {
+      case 'all':
+        return 'var(--hmdm-accent)';
+      case 'video':
+        return '#5b6ef5';
+      case 'compressed':
+        return '#f59e0b';
+      case 'documents':
+        return '#10b981';
+      case 'music':
+        return '#06b6d4';
+      case 'programs':
+        return '#f43f5e';
+      case 'torrent':
+        return '#a855f7';
+      case 'finished':
+        return 'var(--hmdm-seg-done)';
+      case 'unfinished':
+        return 'var(--hmdm-seg-active)';
+      case 'queued':
+        return 'var(--hmdm-text-muted)';
+      case 'needs_refresh':
+        return 'var(--hmdm-danger)';
+      default:
+        return 'var(--hmdm-text-muted)';
+    }
   }
 
   function formatStatusLabel(item: DownloadItem): string {
@@ -856,6 +949,9 @@
       listen<Record<string, ToolStatus>>('hmdm://tools-status', (event) => {
         toolStatuses = event.payload;
       }),
+      listen<boolean>('hmdm://mini-window-changed', (event) => {
+        miniWindowOpen = Boolean(event.payload);
+      }),
     ];
     return () => {
       for (const p of unlisteners) {
@@ -883,6 +979,7 @@
     onToggleMiniWindow={() => void handleToggleMiniWindow()}
     {oneClickDownload}
     onToggleOneClick={() => toggleOneClick(!oneClickDownload)}
+    formatPresetLabel={getFormatShortLabel(defaultFormatPreset)}
     {theme}
     onCycleTheme={cycleTheme}
     {lang}
@@ -894,191 +991,183 @@
     langLabel={t.tbLangToggle}
   />
 
-  <!-- Prism-Inspired Semantic Toolbar -->
+  <!-- Single-Row Prism-Inspired Action Bar -->
   <nav
-    class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-3 py-1.5"
+    class="flex h-12 shrink-0 flex-nowrap items-center gap-1.5 overflow-x-hidden border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-3"
     aria-label="Toolbar"
   >
-    <div class="flex flex-wrap items-center gap-1">
-      <button
-        type="button"
-        class="flex min-w-[60px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
-        onclick={() => openAddUrlDialog()}
+    <button
+      type="button"
+      class="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[var(--hmdm-radius)] bg-[var(--hmdm-accent)] px-3 text-xs font-semibold text-[var(--hmdm-accent-text)] shadow-xs transition hover:bg-[var(--hmdm-accent-hover)]"
+      onclick={() => openAddUrlDialog()}
+    >
+      <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      </svg>
+      <span>{t.tbAddUrl}</span>
+    </button>
+
+    <button
+      type="button"
+      title={t.tbBatch}
+      class="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[var(--hmdm-radius-sm)] px-2 text-xs font-medium text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+      onclick={() => (showBatch = true)}
+    >
+      <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="4" y="5" width="16" height="4" rx="1.2" stroke="#6366f1" stroke-width="1.8" />
+        <rect x="4" y="11" width="16" height="4" rx="1.2" stroke="#6366f1" stroke-width="1.8" />
+        <path d="M7 19h10" stroke="#6366f1" stroke-width="1.8" stroke-linecap="round" />
+      </svg>
+      <span>{t.tbBatch}</span>
+    </button>
+
+    <button
+      type="button"
+      title={t.tbGrabber}
+      class="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[var(--hmdm-radius-sm)] px-2 text-xs font-medium text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+      onclick={() => {
+        pendingPageLinks = null;
+        showGrabber = true;
+      }}
+    >
+      <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="8.5" stroke="#14b8a6" stroke-width="1.7" />
+        <path d="M3.8 12h16.4M12 3.5c2.6 2.5 4 5.3 4 8.5s-1.4 6-4 8.5c-2.6-2.5-4-5.3-4-8.5s1.4-6 4-8.5z" stroke="#14b8a6" stroke-width="1.4" />
+      </svg>
+      <span>{t.tbGrabber}</span>
+    </button>
+
+    <button
+      type="button"
+      title={t.catTorrent}
+      class="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[var(--hmdm-radius-sm)] px-2 text-xs font-medium text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+      onclick={() => void openTorrentPickerOrDialog()}
+    >
+      <svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M7 4v8a5 5 0 0 0 10 0V4M7 7h3M14 7h3" stroke="var(--hmdm-purple)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <span>{t.catTorrent}</span>
+    </button>
+
+    <div class="mx-0.5 h-5 w-px shrink-0 bg-[var(--hmdm-border)]"></div>
+
+    <button
+      type="button"
+      title={t.tbResume}
+      aria-label={t.tbResume}
+      disabled={!selectedDownload ||
+        selectedDownload.status === 'completed' ||
+        selectedDownload.status === 'downloading'}
+      class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--hmdm-radius-sm)] text-[var(--hmdm-seg-done)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-35"
+      onclick={() => selectedDownload && void handleResumeId(selectedDownload.id)}
+    >
+      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <polygon points="7,5 19,12 7,19" fill="currentColor" opacity="0.22" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      title={t.tbStop}
+      aria-label={t.tbStop}
+      disabled={!selectedDownload || selectedDownload.status !== 'downloading'}
+      class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--hmdm-radius-sm)] text-[var(--hmdm-warning)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-35"
+      onclick={() => selectedDownload && void handlePauseId(selectedDownload.id)}
+    >
+      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="6" y="5" width="4.5" height="14" rx="1.2" stroke="currentColor" stroke-width="1.8" />
+        <rect x="13.5" y="5" width="4.5" height="14" rx="1.2" stroke="currentColor" stroke-width="1.8" />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      title={t.tbStopAll}
+      aria-label={t.tbStopAll}
+      disabled={activeDownloads.length === 0}
+      class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--hmdm-radius-sm)] text-[var(--hmdm-danger)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-35"
+      onclick={() => void handleStopAll()}
+    >
+      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="5" y="7" width="10" height="10" rx="1.8" stroke="currentColor" stroke-width="1.8" />
+        <path d="M9 5h9a1 1 0 0 1 1 1v9" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      title={t.tbRefreshLink}
+      aria-label={t.tbRefreshLink}
+      disabled={!selectedDownload || selectedDownload.status === 'completed' || selectedDownload.source_kind === 'torrent'}
+      class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--hmdm-radius-sm)] transition disabled:pointer-events-none disabled:opacity-35 {selectedNeedsRefresh
+        ? 'bg-[var(--hmdm-cyan-soft)] text-[var(--hmdm-cyan)] ring-1 ring-[var(--hmdm-cyan)]/40'
+        : 'text-[var(--hmdm-cyan)] hover:bg-[var(--hmdm-surface-hover)]'}"
+      onclick={() => selectedDownload && (refreshTarget = selectedDownload)}
+    >
+      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M20 12a8 8 0 1 1-2.3-5.6L20 8.5M20 4v4.5h-4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      title={t.tbDelete}
+      aria-label={t.tbDelete}
+      disabled={!selectedDownload}
+      class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--hmdm-radius-sm)] text-[var(--hmdm-danger)] transition hover:bg-[var(--hmdm-danger-soft)] disabled:pointer-events-none disabled:opacity-35"
+      onclick={() => selectedDownload && void handleDeleteId(selectedDownload.id, false)}
+    >
+      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+
+    <div class="mx-0.5 h-5 w-px shrink-0 bg-[var(--hmdm-border)]"></div>
+
+    <button
+      type="button"
+      title={t.tbScheduler}
+      aria-label={t.tbScheduler}
+      class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[var(--hmdm-radius-sm)] text-[var(--hmdm-purple)] transition hover:bg-[var(--hmdm-surface-hover)]"
+      onclick={() => (showScheduler = true)}
+    >
+      <svg class="h-4 w-4" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" />
+        <path d="M12 7.5V12l3 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+    </button>
+
+    <button
+      type="button"
+      title={t.tbOptions}
+      class="inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[var(--hmdm-radius-sm)] px-2 text-xs font-medium text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
+      onclick={() => (showOptions = true)}
+    >
+      <svg class="h-4 w-4 shrink-0 text-[var(--hmdm-accent)]" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M4 7h10M18 7h2M4 17h4M12 17h8M14 5v4M8 15v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+        <circle cx="16" cy="7" r="2" stroke="currentColor" stroke-width="1.7" />
+        <circle cx="10" cy="17" r="2" stroke="currentColor" stroke-width="1.7" />
+      </svg>
+      <span>{t.tbOptions}</span>
+    </button>
+
+    <div class="ms-auto flex min-w-[140px] w-48 shrink items-center relative">
+      <svg
+        class="pointer-events-none absolute start-2.5 h-3.5 w-3.5 text-[var(--hmdm-text-muted)]"
+        viewBox="0 0 16 16"
+        fill="none"
+        aria-hidden="true"
       >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle cx="12" cy="12" r="9" fill="var(--hmdm-accent-soft)" stroke="var(--hmdm-accent)" stroke-width="1.7" />
-          <path d="M12 8v8M8 12h8" stroke="var(--hmdm-accent)" stroke-width="1.9" stroke-linecap="round" />
-        </svg>
-        <span>{t.tbAddUrl}</span>
-      </button>
-
-      <button
-        type="button"
-        class="flex min-w-[58px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
-        onclick={() => (showBatch = true)}
-      >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="4" y="5" width="16" height="4" rx="1.2" fill="var(--hmdm-accent-soft)" stroke="#6366f1" stroke-width="1.6" />
-          <rect x="4" y="11" width="16" height="4" rx="1.2" stroke="#6366f1" stroke-width="1.6" />
-          <path d="M7 19h10" stroke="#6366f1" stroke-width="1.7" stroke-linecap="round" />
-        </svg>
-        <span>{t.tbBatch}</span>
-      </button>
-
-      <button
-        type="button"
-        class="flex min-w-[60px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
-        onclick={() => {
-          pendingPageLinks = null;
-          showGrabber = true;
-        }}
-      >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle cx="12" cy="12" r="8.5" stroke="#14b8a6" stroke-width="1.6" />
-          <path d="M3.8 12h16.4M12 3.5c2.6 2.5 4 5.3 4 8.5s-1.4 6-4 8.5c-2.6-2.5-4-5.3-4-8.5s1.4-6 4-8.5z" stroke="#14b8a6" stroke-width="1.4" />
-        </svg>
-        <span>{t.tbGrabber}</span>
-      </button>
-
-      <button
-        type="button"
-        class="flex min-w-[58px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
-        onclick={() => void openTorrentPickerOrDialog()}
-      >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path
-            d="M7 4v8a5 5 0 0 0 10 0V4M7 7h3M14 7h3"
-            stroke="var(--hmdm-purple)"
-            stroke-width="1.8"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </svg>
-        <span>{t.catTorrent}</span>
-      </button>
-
-      <div class="mx-0.5 h-7 w-px bg-[var(--hmdm-border)]"></div>
-
-      <button
-        type="button"
-        disabled={!selectedDownload ||
-          selectedDownload.status === 'completed' ||
-          selectedDownload.status === 'downloading'}
-        class="flex min-w-[56px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-40"
-        onclick={() => selectedDownload && void handleResumeId(selectedDownload.id)}
-      >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <polygon points="7,5 19,12 7,19" fill="var(--hmdm-seg-done-soft)" stroke="var(--hmdm-seg-done)" stroke-width="1.7" stroke-linejoin="round" />
-        </svg>
-        <span>{t.tbResume}</span>
-      </button>
-
-      <button
-        type="button"
-        disabled={!selectedDownload || selectedDownload.status !== 'downloading'}
-        class="flex min-w-[54px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-40"
-        onclick={() => selectedDownload && void handlePauseId(selectedDownload.id)}
-      >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="6" y="5" width="4.5" height="14" rx="1.2" stroke="var(--hmdm-warning)" stroke-width="1.7" />
-          <rect x="13.5" y="5" width="4.5" height="14" rx="1.2" stroke="var(--hmdm-warning)" stroke-width="1.7" />
-        </svg>
-        <span>{t.tbStop}</span>
-      </button>
-
-      <button
-        type="button"
-        disabled={activeDownloads.length === 0}
-        class="flex min-w-[58px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-40"
-        onclick={() => void handleStopAll()}
-      >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="5" y="7" width="10" height="10" rx="1.8" stroke="var(--hmdm-danger)" stroke-width="1.7" />
-          <path d="M9 5h9a1 1 0 0 1 1 1v9" stroke="var(--hmdm-danger)" stroke-width="1.7" stroke-linecap="round" />
-        </svg>
-        <span>{t.tbStopAll}</span>
-      </button>
-
-      <button
-        type="button"
-        disabled={!selectedDownload || selectedDownload.status === 'completed' || selectedDownload.source_kind === 'torrent'}
-        class="flex min-w-[62px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border px-2 py-1 text-[10.5px] font-semibold transition disabled:pointer-events-none disabled:opacity-40 {selectedNeedsRefresh
-          ? 'border-[var(--hmdm-cyan)] bg-[var(--hmdm-accent-soft)] text-[var(--hmdm-cyan)] ring-1 ring-[var(--hmdm-cyan)]/40'
-          : 'border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]'}"
-        onclick={() => selectedDownload && (refreshTarget = selectedDownload)}
-      >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M20 12a8 8 0 1 1-2.3-5.6L20 8.5M20 4v4.5h-4.5" stroke="var(--hmdm-cyan)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-        <span>{t.tbRefreshLink}</span>
-      </button>
-
-      <button
-        type="button"
-        disabled={!selectedDownload}
-        class="flex min-w-[54px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:pointer-events-none disabled:opacity-40"
-        onclick={() => selectedDownload && void handleDeleteId(selectedDownload.id, false)}
-      >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M5 7h14M9 7V5h6v2M8 7l1 12h6l1-12" fill="var(--hmdm-danger-soft)" stroke="var(--hmdm-danger)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-        <span>{t.tbDelete}</span>
-      </button>
-
-      <div class="mx-0.5 h-7 w-px bg-[var(--hmdm-border)]"></div>
-
-      <button
-        type="button"
-        class="flex min-w-[60px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
-        onclick={() => (showScheduler = true)}
-      >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <circle cx="12" cy="12" r="8.5" stroke="#8b5cf6" stroke-width="1.7" />
-          <path d="M12 7.5V12l3 2" stroke="#8b5cf6" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-        <span>{t.tbScheduler}</span>
-      </button>
-
-      <button
-        type="button"
-        class="flex min-w-[58px] flex-col items-center gap-0.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)]"
-        onclick={() => (showOptions = true)}
-      >
-        <svg class="h-4.5 w-4.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <path d="M4 7h10M18 7h2M4 17h4M12 17h8M14 5v4M8 15v4" stroke="var(--hmdm-text-muted)" stroke-width="1.7" stroke-linecap="round" />
-          <circle cx="16" cy="7" r="2" fill="var(--hmdm-accent-soft)" stroke="var(--hmdm-accent)" stroke-width="1.6" />
-          <circle cx="10" cy="17" r="2" fill="var(--hmdm-accent-soft)" stroke="var(--hmdm-accent)" stroke-width="1.6" />
-        </svg>
-        <span>{t.tbOptions}</span>
-      </button>
-    </div>
-
-    <div class="flex flex-wrap items-center gap-2">
+        <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.4" />
+        <path d="M10.5 10.5L13.5 13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+      </svg>
       <input
         bind:this={searchInputRef}
         type="search"
         bind:value={searchQuery}
         placeholder={t.searchPlaceholder}
-        class="w-40 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+        class="h-8 w-full rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] ps-8 pe-2.5 text-xs text-[var(--hmdm-text)] placeholder:text-[var(--hmdm-text-muted)]/75 focus:border-[var(--hmdm-accent)] focus:outline-none"
       />
-
-      <button
-        type="button"
-        title={t.instantPillTip}
-        class="inline-flex items-center gap-1.5 rounded-[var(--hmdm-radius)] border px-2.5 py-1.5 text-xs font-semibold transition {oneClickDownload
-          ? 'border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] text-[var(--hmdm-seg-done)]'
-          : 'border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]'}"
-        onclick={() => toggleOneClick(!oneClickDownload)}
-      >
-        <span
-          class="h-2 w-2 rounded-full"
-          style:background-color={oneClickDownload ? 'var(--hmdm-seg-done)' : 'var(--hmdm-text-muted)'}
-        ></span>
-        <span>{oneClickDownload ? t.instantPillOn : t.instantPillOff}</span>
-        <span class="rounded-[var(--hmdm-radius-sm)] border border-current/25 px-1 py-0.5 text-[10px]">
-          <bdi dir="ltr">{getFormatShortLabel(defaultFormatPreset)}</bdi>
-        </span>
-      </button>
     </div>
   </nav>
 
@@ -1144,58 +1233,84 @@
     </div>
   {/if}
 
-  <!-- Main Split Workspace -->
-  <div
-    class="mx-3 mt-2 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] md:flex-row"
-  >
+  <!-- Edge-to-Edge Split Workspace -->
+  <div class="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--hmdm-surface)] md:flex-row">
     <!-- Categories & Queues Sidebar -->
     <aside
-      class="w-full shrink-0 overflow-y-auto border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2 md:w-48 md:border-b-0 md:border-e"
+      class="w-full shrink-0 overflow-y-auto border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] p-2.5 md:w-52 md:border-b-0 md:border-e"
     >
-      <div class="mb-1.5 px-2 text-[10.5px] font-bold uppercase tracking-wide text-[var(--hmdm-text-muted)]">
+      <div class="mb-1.5 px-2 text-[10px] font-bold uppercase tracking-wider text-[var(--hmdm-text-muted)]">
         {t.categoriesHeading}
       </div>
       <ul class="space-y-0.5 text-xs">
         {#each primaryCategories as [id, label]}
           {@const count = categoryCount(id)}
+          {@const iconColor = categoryIconColor(id)}
           <li>
             <button
               type="button"
-              class="flex w-full items-center justify-between rounded-[var(--hmdm-radius-sm)] px-2.5 py-1.5 text-start font-medium transition {!selectedQueueFilter && selectedCategory === id
-                ? 'bg-[var(--hmdm-accent-soft)] font-bold text-[var(--hmdm-accent)]'
+              class="flex w-full items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] px-2.5 py-1.5 text-start font-medium transition {!selectedQueueFilter && selectedCategory === id
+                ? 'bg-[var(--hmdm-accent-soft)] font-semibold text-[var(--hmdm-accent)]'
                 : 'text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]'}"
               onclick={() => {
                 selectedQueueFilter = null;
                 selectedCategory = id;
               }}
             >
-              <span class="truncate">{label}</span>
+              <span class="flex min-w-0 items-center gap-2">
+                <svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true" style:color={iconColor}>
+                  {#if id === 'video'}
+                    <rect x="1.5" y="3" width="10" height="10" rx="1.8" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M11.5 6.5l3-2v7l-3-2V6.5z" fill="currentColor" />
+                  {:else if id === 'music'}
+                    <path d="M6 12V4l7-1.5v8M6 12a1.8 1.8 0 1 1-3.6 0 1.8 1.8 0 0 1 3.6 0zm7-1.5a1.8 1.8 0 1 1-3.6 0 1.8 1.8 0 0 1 3.6 0z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+                  {:else if id === 'compressed'}
+                    <rect x="2.5" y="2" width="11" height="12" rx="1.6" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M8 2v9M6.5 4h3M6.5 6.5h3M6.5 9h3" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" />
+                  {:else if id === 'documents'}
+                    <path d="M4 2h5.5L13 5.5V14H4V2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                    <path d="M6 8.5h4.5M6 11h3.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
+                  {:else if id === 'programs'}
+                    <rect x="2" y="2.5" width="12" height="11" rx="1.6" stroke="currentColor" stroke-width="1.4" />
+                    <path d="M2 6h12M5 9.5l1.5 1.5L9.5 8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
+                  {:else if id === 'torrent'}
+                    <path d="M4.5 2.5v5.5a3.5 3.5 0 0 0 7 0V2.5M4.5 5h2M9.5 5h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                  {:else}
+                    <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                  {/if}
+                </svg>
+                <span class="truncate">{label}</span>
+              </span>
               {#if count > 0}
-                <span class="rounded-full bg-[var(--hmdm-surface)] px-1.5 py-0.2 text-[10px] opacity-80"><bdi dir="ltr">{count}</bdi></span>
+                <span class="rounded-full bg-[var(--hmdm-surface-subtle)] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--hmdm-text-muted)]"><bdi dir="ltr">{count}</bdi></span>
               {/if}
             </button>
           </li>
         {/each}
       </ul>
 
-      <div class="my-2 border-t border-[var(--hmdm-border)]"></div>
+      <div class="my-2.5 border-t border-[var(--hmdm-border-subtle)]"></div>
       <ul class="space-y-0.5 text-xs">
         {#each statusCategories as [id, label]}
           {@const count = categoryCount(id)}
+          {@const iconColor = categoryIconColor(id)}
           <li>
             <button
               type="button"
-              class="flex w-full items-center justify-between rounded-[var(--hmdm-radius-sm)] px-2.5 py-1.5 text-start font-medium transition {!selectedQueueFilter && selectedCategory === id
-                ? 'bg-[var(--hmdm-accent-soft)] font-bold text-[var(--hmdm-accent)]'
+              class="flex w-full items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] px-2.5 py-1.5 text-start font-medium transition {!selectedQueueFilter && selectedCategory === id
+                ? 'bg-[var(--hmdm-accent-soft)] font-semibold text-[var(--hmdm-accent)]'
                 : 'text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]'}"
               onclick={() => {
                 selectedQueueFilter = null;
                 selectedCategory = id;
               }}
             >
-              <span class="truncate">{label}</span>
+              <span class="flex min-w-0 items-center gap-2">
+                <span class="h-2 w-2 shrink-0 rounded-full" style:background-color={iconColor}></span>
+                <span class="truncate">{label}</span>
+              </span>
               {#if count > 0}
-                <span class="rounded-full bg-[var(--hmdm-surface)] px-1.5 py-0.2 text-[10px] opacity-80"><bdi dir="ltr">{count}</bdi></span>
+                <span class="rounded-full bg-[var(--hmdm-surface-subtle)] px-1.5 py-0.2 text-[10px] font-semibold text-[var(--hmdm-text-muted)]"><bdi dir="ltr">{count}</bdi></span>
               {/if}
             </button>
           </li>
@@ -1256,6 +1371,33 @@
 
     <!-- Downloads Table + Collapsible Bottom Inspector -->
     <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+      <!-- Prism View Header + Status Filter Chips -->
+      <div class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] px-3.5 py-2">
+        <div class="flex min-w-0 items-baseline gap-2.5">
+          <h1 class="truncate text-sm font-bold text-[var(--hmdm-text)]">{activeViewTitle}</h1>
+          <span class="shrink-0 text-[11px] text-[var(--hmdm-text-muted)]">
+            <bdi dir="ltr">{filteredDownloads.length}</bdi> {lang === 'ar' ? 'ملف' : 'items'}
+            {#if filteredTotalBytes > 0}
+              · <bdi dir="ltr">{formatBytes(filteredTotalBytes)}</bdi>
+            {/if}
+          </span>
+        </div>
+
+        <div class="flex shrink-0 items-center gap-1 rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-frame)] p-0.5 text-[11px]">
+          {#each statusFilterChips as [chipId, chipLabel]}
+            <button
+              type="button"
+              class="rounded-[5px] px-2 py-0.5 font-medium transition {statusFilter === chipId
+                ? 'bg-[var(--hmdm-surface)] font-semibold text-[var(--hmdm-accent)] shadow-xs'
+                : 'text-[var(--hmdm-text-muted)] hover:text-[var(--hmdm-text)]'}"
+              onclick={() => (statusFilter = chipId)}
+            >
+              {chipLabel}
+            </button>
+          {/each}
+        </div>
+      </div>
+
       <div
         bind:this={tableScrollEl}
         onscroll={handleTableScroll}
@@ -1287,43 +1429,77 @@
 
             {#each virtualWindow.items as item (item.id)}
               {@const pct = calcPercent(item)}
+              {@const badge = fileBadgeInfo(item)}
+              {@const host = extractHost(item.url)}
               <tr
-                style={`height: var(--hmdm-row-h, 46px);`}
+                style={`height: var(--hmdm-row-h, 54px);`}
                 class="cursor-pointer border-b border-[var(--hmdm-border-subtle)] transition {selectedDownloadId === item.id
                   ? 'bg-[var(--hmdm-accent-soft)]'
-                  : 'hover:bg-[var(--hmdm-surface-subtle)]'}"
+                  : 'hover:bg-[var(--hmdm-surface-subtle)]/70'}"
                 onclick={() => (selectedDownloadId = item.id)}
                 ondblclick={() => handleRowDoubleClick(item)}
                 oncontextmenu={(e) => openRowContextMenu(e, item)}
               >
                 <td class="px-3 font-semibold" style="padding-top: var(--hmdm-cell-py, 6px); padding-bottom: var(--hmdm-cell-py, 6px);">
-                  <div class="flex min-w-0 items-center gap-1.5">
-                    <span class="min-w-0 flex-1 truncate" title={item.filename}>
-                      <bdi dir="ltr">{item.filename}</bdi>
-                    </span>
-                    {#if item.source_kind === 'torrent'}
-                      <span class="shrink-0 rounded-[4px] border border-[var(--hmdm-purple)]/40 bg-[var(--hmdm-purple)]/15 px-1 py-0.2 text-[9.5px] font-bold text-[var(--hmdm-purple)]">
-                        BT
-                      </span>
-                    {:else}
-                      <span class="shrink-0 rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-1 py-0.2 text-[9.5px] font-semibold text-[var(--hmdm-text-muted)]">
-                        <bdi dir="ltr">{getFormatShortLabel(item.format_preset)}</bdi>
-                      </span>
-                    {/if}
-                    {#if item.av_scan_status === 'clean'}
-                      <span title={t.inspectorAvClean} class="shrink-0 text-[10px] font-bold text-[var(--hmdm-seg-done)]">✓</span>
-                    {:else if item.av_scan_status === 'pending'}
-                      <span title={t.inspectorAvPending} class="shrink-0 text-[10px] text-[var(--hmdm-accent)]">…</span>
-                    {:else if item.av_scan_status === 'threat_detected'}
-                      <span title={item.av_scan_detail || t.inspectorAvThreat} class="shrink-0 rounded-[4px] bg-[var(--hmdm-danger)] px-1 text-[9.5px] font-bold text-white">!</span>
-                    {/if}
+                  <div class="flex min-w-0 items-center gap-2.5">
+                    <div
+                      class="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px]"
+                      style:background-color={badge.bg}
+                      style:color={badge.color}
+                      aria-hidden="true"
+                    >
+                      <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none">
+                        {#if badge.kind === 'video'}
+                          <polygon points="5.5,3.5 13,8 5.5,12.5" fill="currentColor" />
+                        {:else if badge.kind === 'music'}
+                          <path d="M6 12V4l6-1.2V11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                          <circle cx="4.5" cy="12" r="1.5" fill="currentColor" />
+                          <circle cx="10.5" cy="11" r="1.5" fill="currentColor" />
+                        {:else if badge.kind === 'compressed'}
+                          <rect x="3" y="2.5" width="10" height="11" rx="1.4" stroke="currentColor" stroke-width="1.4" />
+                          <path d="M8 2.5v8M6.5 5h3M6.5 8h3" stroke="currentColor" stroke-width="1.2" />
+                        {:else if badge.kind === 'torrent'}
+                          <path d="M4.5 2.5v5.5a3.5 3.5 0 0 0 7 0V2.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                        {:else if badge.kind === 'programs'}
+                          <rect x="2.5" y="3" width="11" height="10" rx="1.4" stroke="currentColor" stroke-width="1.4" />
+                          <path d="M2.5 6h11" stroke="currentColor" stroke-width="1.3" />
+                        {:else}
+                          <path d="M4 2h5.5L13 5.5V14H4V2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                        {/if}
+                      </svg>
+                    </div>
+                    <div class="min-w-0 flex-1">
+                      <div class="flex min-w-0 items-center gap-1.5">
+                        <span class="min-w-0 truncate text-[12px] font-semibold text-[var(--hmdm-text)]" title={item.filename}>
+                          <bdi dir="ltr">{item.filename}</bdi>
+                        </span>
+                        {#if item.av_scan_status === 'clean'}
+                          <span title={t.inspectorAvClean} class="shrink-0 text-[10px] font-bold text-[var(--hmdm-seg-done)]">✓</span>
+                        {:else if item.av_scan_status === 'pending'}
+                          <span title={t.inspectorAvPending} class="shrink-0 text-[10px] text-[var(--hmdm-accent)]">…</span>
+                        {:else if item.av_scan_status === 'threat_detected'}
+                          <span title={item.av_scan_detail || t.inspectorAvThreat} class="shrink-0 rounded-[4px] bg-[var(--hmdm-danger)] px-1 text-[9.5px] font-bold text-white">!</span>
+                        {/if}
+                      </div>
+                      {#if density !== 'compact'}
+                        <div class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[10.5px] font-normal text-[var(--hmdm-text-muted)]">
+                          {#if host}
+                            <span class="truncate"><bdi dir="ltr">{host}</bdi></span>
+                            <span>·</span>
+                          {/if}
+                          <span class="shrink-0">
+                            <bdi dir="ltr">{item.source_kind === 'torrent' ? 'BitTorrent' : getFormatShortLabel(item.format_preset)}</bdi>
+                          </span>
+                        </div>
+                      {/if}
+                    </div>
                   </div>
                 </td>
                 <td class="truncate whitespace-nowrap px-2 text-[var(--hmdm-text-muted)]" style="padding-top: var(--hmdm-cell-py, 6px); padding-bottom: var(--hmdm-cell-py, 6px);">
                   <bdi dir="ltr">{formatBytes(item.total_bytes)}</bdi>
                 </td>
                 <td class="px-2" style="padding-top: var(--hmdm-cell-py, 6px); padding-bottom: var(--hmdm-cell-py, 6px);">
-                  <div class="flex flex-col gap-0.5">
+                  <div class="flex flex-col gap-1">
                     <SegmentProgressBar
                       segments={item.segments}
                       percent={pct}
@@ -1331,8 +1507,9 @@
                       phase={item.phase}
                     />
                     <div class="flex items-center justify-between gap-1.5">
-                      <span class="truncate text-[10.5px] font-medium text-[var(--hmdm-text-muted)]">
-                        {formatStatusLabel(item)} (<bdi dir="ltr">{pct.toFixed(0)}%</bdi>)
+                      <span class="inline-flex min-w-0 items-center gap-1.5 truncate text-[10.5px] font-medium text-[var(--hmdm-text-muted)]">
+                        <span class="h-1.5 w-1.5 shrink-0 rounded-full" style:background-color={statusDotColor(item)}></span>
+                        <span class="truncate">{formatStatusLabel(item)} (<bdi dir="ltr">{pct.toFixed(0)}%</bdi>)</span>
                       </span>
                       {#if item.status === 'completed'}
                         <div class="flex shrink-0 items-center gap-1">
@@ -1451,7 +1628,7 @@
 
   <!-- Sleek Status Bar -->
   <footer
-    class="mt-1.5 flex h-7 shrink-0 items-center justify-between gap-3 border-t border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-3 text-[11px] text-[var(--hmdm-text-muted)]"
+    class="flex h-7 shrink-0 items-center justify-between gap-3 border-t border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-3 text-[11px] text-[var(--hmdm-text-muted)]"
   >
     <div class="flex min-w-0 items-center gap-3">
       <span>

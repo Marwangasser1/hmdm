@@ -692,19 +692,25 @@ fn parse_media_tool_spec(
 }
 
 #[tauri::command]
-fn pick_download_folder(initial_dir: Option<String>) -> Result<Option<String>, String> {
-    let init = initial_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let picked = pick_folder_native(init.as_deref(), "HMDM — Select Download Folder")?;
-    Ok(picked.map(|p| p.display().to_string()))
+async fn pick_download_folder(initial_dir: Option<String>) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let init = initial_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let picked = pick_folder_native(init.as_deref(), "HMDM — Select Download Folder")?;
+        Ok(picked.map(|p| p.display().to_string()))
+    })
+    .await
+    .map_err(|e| format!("Folder picker task failed: {e}"))?
 }
 
 #[tauri::command]
-fn get_drive_spaces() -> Vec<DriveSpaceInfo> {
-    list_drive_spaces()
+async fn get_drive_spaces() -> Result<Vec<DriveSpaceInfo>, String> {
+    tokio::task::spawn_blocking(list_drive_spaces)
+        .await
+        .map_err(|e| format!("Drive scan task failed: {e}"))
 }
 
 #[tauri::command]
@@ -719,24 +725,34 @@ fn get_default_download_dir(state: tauri::State<'_, AppState>) -> String {
 }
 
 #[tauri::command]
-fn open_default_download_folder(state: tauri::State<'_, AppState>) -> Result<(), String> {
+async fn open_default_download_folder(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let dir = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         resolve_effective_download_dir(&db, None)
     };
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    toast::open_folder_in_explorer(&dir)
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        toast::open_folder_in_explorer(&dir)
+    })
+    .await
+    .map_err(|e| format!("Open folder task failed: {e}"))?
 }
 
 #[tauri::command]
-fn get_autostart_enabled() -> bool {
-    read_autostart_enabled()
+async fn get_autostart_enabled() -> Result<bool, String> {
+    tokio::task::spawn_blocking(read_autostart_enabled)
+        .await
+        .map_err(|e| format!("Autostart read task failed: {e}"))
 }
 
 #[tauri::command]
-fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    write_autostart_enabled(enabled, &exe)
+async fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        write_autostart_enabled(enabled, &exe)
+    })
+    .await
+    .map_err(|e| format!("Autostart write task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1668,7 +1684,7 @@ async fn pause_download(
 }
 
 #[tauri::command]
-fn open_download_file(state: tauri::State<'_, AppState>, id: i64) -> Result<(), String> {
+async fn open_download_file(state: tauri::State<'_, AppState>, id: i64) -> Result<(), String> {
     let save_path = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let rec = db
@@ -1677,11 +1693,13 @@ fn open_download_file(state: tauri::State<'_, AppState>, id: i64) -> Result<(), 
             .ok_or_else(|| "Download entry not found".to_string())?;
         PathBuf::from(rec.save_path)
     };
-    toast::open_file_default_app(&save_path)
+    tokio::task::spawn_blocking(move || toast::open_file_default_app(&save_path))
+        .await
+        .map_err(|e| format!("Open file task failed: {e}"))?
 }
 
 #[tauri::command]
-fn open_download_folder(state: tauri::State<'_, AppState>, id: i64) -> Result<(), String> {
+async fn open_download_folder(state: tauri::State<'_, AppState>, id: i64) -> Result<(), String> {
     let save_path = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         let rec = db
@@ -1690,7 +1708,9 @@ fn open_download_folder(state: tauri::State<'_, AppState>, id: i64) -> Result<()
             .ok_or_else(|| "Download entry not found".to_string())?;
         PathBuf::from(rec.save_path)
     };
-    toast::reveal_in_explorer(&save_path)
+    tokio::task::spawn_blocking(move || toast::reveal_in_explorer(&save_path))
+        .await
+        .map_err(|e| format!("Reveal folder task failed: {e}"))?
 }
 
 // ---------------------------------------------------------------------------
@@ -1737,25 +1757,33 @@ fn clear_site_connection(state: tauri::State<'_, AppState>, host: String) -> Res
 }
 
 #[tauri::command]
-fn diagnose_browsers() -> Vec<browser_repair::BrowserDiagnostic> {
-    browser_repair::diagnose_browsers()
+async fn diagnose_browsers() -> Result<Vec<browser_repair::BrowserDiagnostic>, String> {
+    tokio::task::spawn_blocking(browser_repair::diagnose_browsers)
+        .await
+        .map_err(|e| format!("Browser diagnostics task failed: {e}"))
 }
 
 #[tauri::command]
-fn repair_browser_integration(
+async fn repair_browser_integration(
     browser_id: Option<String>,
 ) -> Result<Vec<browser_repair::BrowserDiagnostic>, String> {
-    browser_repair::repair_browser_integration(browser_id)
+    tokio::task::spawn_blocking(move || browser_repair::repair_browser_integration(browser_id))
+        .await
+        .map_err(|e| format!("Browser repair task failed: {e}"))?
 }
 
 #[tauri::command]
-fn repair_all_browsers() -> Result<Vec<browser_repair::BrowserDiagnostic>, String> {
-    browser_repair::repair_browser_integration(None)
+async fn repair_all_browsers() -> Result<Vec<browser_repair::BrowserDiagnostic>, String> {
+    tokio::task::spawn_blocking(move || browser_repair::repair_browser_integration(None))
+        .await
+        .map_err(|e| format!("Browser repair task failed: {e}"))?
 }
 
 #[tauri::command]
-fn open_extension_folder() -> Result<String, String> {
-    browser_repair::open_extension_folder()
+async fn open_extension_folder() -> Result<String, String> {
+    tokio::task::spawn_blocking(browser_repair::open_extension_folder)
+        .await
+        .map_err(|e| format!("Open extension folder task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1771,9 +1799,13 @@ async fn probe_torrent(
 }
 
 #[tauri::command]
-fn pick_torrent_file() -> Result<Option<String>, String> {
-    let picked = pick_torrent_file_native(None, "HMDM — Select BitTorrent File")?;
-    Ok(picked.map(|p| p.display().to_string()))
+async fn pick_torrent_file() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        let picked = pick_torrent_file_native(None, "HMDM — Select BitTorrent File")?;
+        Ok(picked.map(|p| p.display().to_string()))
+    })
+    .await
+    .map_err(|e| format!("Torrent picker task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2126,13 +2158,17 @@ fn abort_scheduled_shutdown() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    toast::open_external_url(&url)
+async fn open_external_url(url: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || toast::open_external_url(&url))
+        .await
+        .map_err(|e| format!("Open URL task failed: {e}"))?
 }
 
 #[tauri::command]
-fn open_path_in_explorer(path: String) -> Result<(), String> {
-    toast::reveal_in_explorer(Path::new(path.trim()))
+async fn open_path_in_explorer(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || toast::reveal_in_explorer(Path::new(path.trim())))
+        .await
+        .map_err(|e| format!("Reveal path task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -2243,31 +2279,101 @@ async fn run_media_tool(
     Ok(job_id)
 }
 
-#[tauri::command]
-fn show_main_window(app: AppHandle) {
-    show_or_create_main_window(&app);
+fn compute_mini_window_position(
+    work_x: f64,
+    work_y: f64,
+    work_w: f64,
+    work_h: f64,
+    win_w: f64,
+    win_h: f64,
+    margin: f64,
+) -> (f64, f64) {
+    let min_x = work_x + margin;
+    let min_y = work_y + margin;
+    let x = (work_x + work_w - win_w - margin).max(min_x);
+    let y = (work_y + work_h - win_h - margin).max(min_y);
+    (x, y)
 }
 
 #[tauri::command]
-fn toggle_mini_window(app: AppHandle) -> Result<bool, String> {
+async fn show_main_window(app: AppHandle) {
+    let _ = tokio::task::spawn_blocking(move || {
+        show_or_create_main_window(&app);
+    })
+    .await;
+}
+
+#[tauri::command]
+async fn toggle_mini_window(app: AppHandle) -> Result<bool, String> {
     if let Some(mini) = app.get_webview_window("mini") {
         let _ = mini.close();
+        let _ = app.emit("hmdm://mini-window-changed", false);
         return Ok(false);
     }
 
-    WebviewWindowBuilder::new(
-        &app,
-        "mini",
-        tauri::WebviewUrl::App("index.html?view=mini".into()),
-    )
-    .title("HMDM Mini")
-    .inner_size(340.0, 126.0)
-    .resizable(false)
-    .decorations(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .build()
-    .map_err(|e| e.to_string())?;
+    let win_w = 360.0;
+    let win_h = 134.0;
+    let margin = 18.0;
+
+    let app_for_build = app.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let (pos_x, pos_y) = app_for_build
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| {
+                let scale = if m.scale_factor() > 0.0 {
+                    m.scale_factor()
+                } else {
+                    1.0
+                };
+                let wa = m.work_area();
+                compute_mini_window_position(
+                    f64::from(wa.position.x) / scale,
+                    f64::from(wa.position.y) / scale,
+                    f64::from(wa.size.width) / scale,
+                    f64::from(wa.size.height) / scale,
+                    win_w,
+                    win_h,
+                    margin,
+                )
+            })
+            .unwrap_or((900.0, 580.0));
+
+        WebviewWindowBuilder::new(
+            &app_for_build,
+            "mini",
+            tauri::WebviewUrl::App("index.html?view=mini".into()),
+        )
+        .title("HMDM Mini")
+        .inner_size(win_w, win_h)
+        .position(pos_x, pos_y)
+        .resizable(false)
+        .decorations(false)
+        .shadow(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .background_color(tauri::window::Color(20, 21, 26, 255))
+        .build()
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Mini window task failed: {e}"))??;
+
+    // Fallback reveal in case frontend mount callback is delayed.
+    let app_for_reveal = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        if let Some(mini) = app_for_reveal.get_webview_window("mini") {
+            if !mini.is_visible().unwrap_or(true) {
+                let _ = mini.show();
+            }
+        }
+    });
+
+    let _ = app.emit("hmdm://mini-window-changed", true);
     Ok(true)
 }
 
@@ -4156,7 +4262,7 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
         IpcRequest::Ping => IpcResponse::Pong,
         IpcRequest::ShowMain => {
             let h = app_handle.clone();
-            let _ = app_handle.run_on_main_thread(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 show_or_create_main_window(&h);
             });
             IpcResponse::Pong
@@ -4175,7 +4281,7 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
             }
             let _ = app_handle.emit("hmdm://ipc-message", payload);
             let h = app_handle.clone();
-            let _ = app_handle.run_on_main_thread(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 show_or_create_main_window(&h);
             });
             IpcResponse::Ack {
@@ -4244,7 +4350,7 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
                             *pending = Some(dialog_payload.clone());
                         }
                         let h = app_handle.clone();
-                        let _ = app_handle.run_on_main_thread(move || {
+                        tauri::async_runtime::spawn_blocking(move || {
                             show_or_create_main_window(&h);
                             let _ = h.emit("hmdm://open-download-dialog", &dialog_payload);
                         });
@@ -4462,7 +4568,7 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
                 *pending = Some(payload.clone());
             }
             let h = app_handle.clone();
-            let _ = app_handle.run_on_main_thread(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 show_or_create_main_window(&h);
                 let _ = h.emit("hmdm://open-page-links", &payload);
             });
@@ -4722,7 +4828,12 @@ pub fn run() {
                 .menu(&menu)
                 .tooltip("HMDM — Hany Mansi Download Manager")
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => show_or_create_main_window(app),
+                    "show" => {
+                        let h = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            show_or_create_main_window(&h);
+                        });
+                    }
                     "quit" => {
                         let state = app.state::<AppState>();
                         state.quitting.store(true, Ordering::SeqCst);
@@ -4747,7 +4858,10 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        show_or_create_main_window(tray.app_handle());
+                        let h = tray.app_handle().clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            show_or_create_main_window(&h);
+                        });
                     }
                 });
 
@@ -4809,6 +4923,12 @@ pub fn run() {
                             }
                         }
                     });
+                }
+            } else if window.label() == "mini" {
+                if let WindowEvent::Destroyed = event {
+                    let _ = window
+                        .app_handle()
+                        .emit("hmdm://mini-window-changed", false);
                 }
             }
         })
@@ -5049,9 +5169,16 @@ mod tests {
 
     #[test]
     fn open_external_url_command_rejects_unsafe_schemes() {
-        assert!(open_external_url("javascript:alert(1)".to_string()).is_err());
-        assert!(open_external_url("file:///C:/Windows/win.ini".to_string()).is_err());
-        assert!(open_external_url("cmd.exe".to_string()).is_err());
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        assert!(rt
+            .block_on(open_external_url("javascript:alert(1)".to_string()))
+            .is_err());
+        assert!(rt
+            .block_on(open_external_url("file:///C:/Windows/win.ini".to_string()))
+            .is_err());
+        assert!(rt
+            .block_on(open_external_url("cmd.exe".to_string()))
+            .is_err());
     }
 
     #[test]
@@ -5151,5 +5278,19 @@ mod tests {
 
         assert!(parse_media_tool_spec("convert", "unknown", &input).is_err());
         assert!(parse_media_tool_spec("invalid", "mp4_h264", &input).is_err());
+    }
+
+    #[test]
+    fn compute_mini_window_position_places_bottom_right_and_clamps_small_screens() {
+        let (x1, y1) = compute_mini_window_position(0.0, 0.0, 1920.0, 1040.0, 360.0, 134.0, 18.0);
+        assert_eq!((x1, y1), (1542.0, 888.0));
+
+        // Scaled HiDPI monitor work area with non-zero origin (secondary display)
+        let (x2, y2) = compute_mini_window_position(100.0, 40.0, 1280.0, 720.0, 360.0, 134.0, 18.0);
+        assert_eq!((x2, y2), (1002.0, 608.0));
+
+        // Tiny screen clamps cleanly to origin + margin
+        let (x3, y3) = compute_mini_window_position(0.0, 0.0, 300.0, 120.0, 360.0, 134.0, 18.0);
+        assert_eq!((x3, y3), (18.0, 18.0));
     }
 }

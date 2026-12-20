@@ -25,7 +25,9 @@ $edgeZipPath = Join-Path $distDir "hmdm-edge-extension-v$extVersion.zip"
 $operaZipPath = Join-Path $distDir "hmdm-opera-extension-v$extVersion.zip"
 $firefoxZipPath = Join-Path $distDir "hmdm-firefox-extension-v$extVersion.zip"
 $logo300Path = Join-Path $distDir 'edge-store-logo-300x300.png'
+$highResLogoPath = Join-Path $repoRoot 'apps\desktop\src-tauri\icons\icon.png'
 $icon128Path = Join-Path $mv3Dir 'icons\128x128.png'
+$logoSourcePath = if (Test-Path -LiteralPath $highResLogoPath) { $highResLogoPath } else { $icon128Path }
 
 Push-Location -LiteralPath $repoRoot
 $firefoxStageDir = $null
@@ -114,10 +116,10 @@ try {
     New-PosixZipFromDir -SourceDir $firefoxStageDir -DestZip $firefoxZipPath
     Write-Host "[PASS] Firefox extension ZIP created: $firefoxZipPath" -ForegroundColor Green
 
-    # 6. Generate required 300x300 PNG store logo from icons/128x128.png
-    if (Test-Path -LiteralPath $icon128Path) {
+    # 6. Generate required 300x300 PNG store logo from high-res desktop icon (fallback to icons/128x128.png)
+    if (Test-Path -LiteralPath $logoSourcePath) {
         Add-Type -AssemblyName System.Drawing
-        $src = [System.Drawing.Image]::FromFile($icon128Path)
+        $src = [System.Drawing.Image]::FromFile($logoSourcePath)
         $bmp = New-Object System.Drawing.Bitmap 300, 300
         $graphics = [System.Drawing.Graphics]::FromImage($bmp)
         $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic

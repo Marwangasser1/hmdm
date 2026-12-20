@@ -40,6 +40,20 @@
   const SPECTRAL_HEIGHT = 24;
   const GRAPH_WIDTH = 560;
   const GRAPH_HEIGHT = 110;
+  const SPECTRAL_VARS = [
+    'var(--hmdm-spec-0)',
+    'var(--hmdm-spec-1)',
+    'var(--hmdm-spec-2)',
+    'var(--hmdm-spec-3)',
+    'var(--hmdm-spec-4)',
+    'var(--hmdm-spec-5)',
+    'var(--hmdm-spec-6)',
+    'var(--hmdm-spec-7)',
+  ];
+
+  function spectralColorFor(idx: number): string {
+    return SPECTRAL_VARS[Math.abs(idx) % SPECTRAL_VARS.length];
+  }
 
   let pct = $derived.by(() => {
     if (!item) return 0;
@@ -64,12 +78,27 @@
               ? 'active'
               : 'pending';
       return [
-        { key: 'bg', x: 0, w: SVG_WIDTH, kind: 'pending' as const },
-        ...(doneWidth > 0 ? [{ key: 'fg', x: 0, w: doneWidth, kind: state as 'completed' | 'active' | 'pending' | 'failed' }] : []),
+        { key: 'bg', x: 0, w: SVG_WIDTH, kind: 'pending' as const, color: 'var(--hmdm-seg-track)' },
+        ...(doneWidth > 0
+          ? [
+              {
+                key: 'fg',
+                x: 0,
+                w: doneWidth,
+                kind: state as 'completed' | 'active' | 'pending' | 'failed',
+                color:
+                  state === 'completed'
+                    ? 'var(--hmdm-seg-done)'
+                    : state === 'failed'
+                      ? 'var(--hmdm-danger)'
+                      : 'var(--hmdm-accent)',
+              },
+            ]
+          : []),
       ];
     }
 
-    const rects: { key: string; x: number; w: number; kind: 'completed' | 'active' | 'pending' | 'failed' }[] = [];
+    const rects: { key: string; x: number; w: number; kind: 'completed' | 'active' | 'pending' | 'failed'; color: string }[] = [];
     for (const seg of item.segments) {
       const sStart = Math.max(0, seg.start_byte ?? 0);
       const sEnd = Math.min(total, (seg.end_byte ?? total - 1) + 1);
@@ -78,7 +107,7 @@
       const segW = Math.max(1.5, (span / total) * SVG_WIDTH);
 
       // Pending track for this segment
-      rects.push({ key: `t-${seg.segment_index}`, x: segX, w: segW, kind: 'pending' });
+      rects.push({ key: `t-${seg.segment_index}`, x: segX, w: segW, kind: 'pending', color: 'var(--hmdm-seg-track)' });
 
       const dl = Math.min(span, Math.max(0, seg.downloaded_bytes ?? 0));
       const fillRatio =
@@ -92,11 +121,18 @@
             : seg.state === 'failed'
               ? 'failed'
               : 'active';
+        const color =
+          kind === 'failed'
+            ? 'var(--hmdm-danger)'
+            : item.status === 'completed'
+              ? 'var(--hmdm-seg-done)'
+              : spectralColorFor(seg.segment_index);
         rects.push({
           key: `f-${seg.segment_index}`,
           x: segX,
           w: seg.state === 'failed' ? Math.max(fillW, segW * 0.25) : fillW,
           kind,
+          color,
         });
       }
     }
@@ -356,13 +392,7 @@
                   height={SPECTRAL_HEIGHT}
                   rx="1"
                   class={r.kind === 'active' ? 'hmdm-seg-pulse' : ''}
-                  fill={r.kind === 'completed'
-                    ? 'var(--hmdm-seg-done)'
-                    : r.kind === 'active'
-                      ? 'var(--hmdm-seg-active)'
-                      : r.kind === 'failed'
-                        ? 'var(--hmdm-danger)'
-                        : 'var(--hmdm-seg-track)'}
+                  fill={r.color}
                 />
               {/each}
             </svg>
@@ -388,7 +418,19 @@
                 <tbody>
                   {#each item.segments as seg, i (seg.segment_index)}
                     <tr class="border-b border-[var(--hmdm-border-subtle)] last:border-b-0">
-                      <td class="px-2 py-1 font-semibold"><bdi dir="ltr">#{seg.segment_index + 1}</bdi></td>
+                      <td class="px-2 py-1 font-semibold">
+                        <span class="inline-flex items-center gap-1.5">
+                          <span
+                            class="h-2 w-2 rounded-full"
+                            style:background-color={seg.state === 'failed'
+                              ? 'var(--hmdm-danger)'
+                              : item.status === 'completed'
+                                ? 'var(--hmdm-seg-done)'
+                                : spectralColorFor(seg.segment_index)}
+                          ></span>
+                          <bdi dir="ltr">#{seg.segment_index + 1}</bdi>
+                        </span>
+                      </td>
                       <td class="px-2 py-1 text-[var(--hmdm-text-muted)]">
                         <bdi dir="ltr">{formatRange(seg.start_byte, seg.end_byte)}</bdi>
                       </td>

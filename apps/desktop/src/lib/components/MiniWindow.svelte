@@ -100,6 +100,10 @@
     document.documentElement.dir = effectiveLang === 'ar' ? 'rtl' : 'ltr';
     applyThemePreference(loadInitialTheme());
 
+    requestAnimationFrame(() => {
+      void getCurrentWindow().show().catch(() => {});
+    });
+
     void refreshDownloads();
 
     const unlisteners = [
@@ -141,24 +145,24 @@
 </script>
 
 <div
-  class="flex h-screen w-screen flex-col overflow-hidden border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] text-[var(--hmdm-text)] select-none"
+  class="flex h-screen w-screen flex-col overflow-hidden rounded-[8px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] text-[var(--hmdm-text)] shadow-2xl select-none"
 >
   <!-- Draggable Header -->
-  <header class="flex h-8 shrink-0 items-center justify-between border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-2">
+  <header class="flex h-9 shrink-0 items-center justify-between border-b border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-frame)] px-2.5">
     <div
-      class="flex h-full min-w-0 flex-1 items-center gap-1.5"
+      class="flex h-full min-w-0 flex-1 items-center gap-2"
       data-tauri-drag-region
     >
-      <span
-        class="pointer-events-none flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] bg-[var(--hmdm-accent)] text-[10px] font-bold text-[var(--hmdm-accent-text)]"
-      >
-        <bdi dir="ltr">H</bdi>
-      </span>
+      <img
+        src="/hmdm-logo.png"
+        alt="HMDM"
+        class="pointer-events-none h-4.5 w-4.5 shrink-0 object-contain"
+      />
       <span class="pointer-events-none truncate text-[11px] font-bold">
         {dict.miniTitle}
       </span>
       <span
-        class="pointer-events-none rounded-[4px] px-1.5 py-0.5 text-[10px] font-bold {activeDownloads.length > 0
+        class="pointer-events-none rounded-full px-1.5 py-0.5 text-[10px] font-bold {activeDownloads.length > 0
           ? 'bg-[var(--hmdm-accent-soft)] text-[var(--hmdm-accent)]'
           : 'bg-[var(--hmdm-surface-subtle)] text-[var(--hmdm-text-muted)]'}"
       >
@@ -169,7 +173,7 @@
         {/if}
       </span>
       {#if totalSpeed > 0}
-        <span class="pointer-events-none truncate text-[10px] font-bold text-[var(--hmdm-seg-active)]">
+        <span class="pointer-events-none truncate rounded-full bg-[var(--hmdm-seg-done-soft)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--hmdm-seg-active)]">
           <bdi dir="ltr">{formatSpeed(totalSpeed)}</bdi>
         </span>
       {/if}

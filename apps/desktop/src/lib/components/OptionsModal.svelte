@@ -122,7 +122,22 @@
 
   const USDT_BEP20_ADDRESS = '0x8ae68fa5c840e90503f6b8c1f81ad4a45db91cfc';
   const INSTAPAY_ADDRESS = 'marwangassermohamed@instapay';
-  const PROTECTED_SOCIAL_SITES = ['Instagram', 'Facebook', 'Messenger', 'LinkedIn', 'Threads'];
+  const PROTECTED_SOCIAL_SITES = [
+    'instagram.com',
+    'instagr.am',
+    'cdninstagram.com',
+    'facebook.com',
+    'fb.watch',
+    'fb.com',
+    'fbcdn.net',
+    'messenger.com',
+    'm.me',
+    'linkedin.com',
+    'lnkd.in',
+    'licdn.com',
+    'threads.net',
+    'threads.com',
+  ];
   const FREE_STORES = [
     { name: 'Microsoft Edge Add-ons', tag: 'Edge', color: 'var(--hmdm-accent)' },
     { name: 'Firefox Add-ons (AMO)', tag: 'Firefox', color: 'var(--hmdm-warning)' },
@@ -198,7 +213,7 @@
     if (onChangeDebridTimeoutSecs) {
       onChangeDebridTimeoutSecs(clamped);
     } else {
-      void persistFallbackSetting('debrid_timeout_secs', clamped);
+      void persistFallbackSetting('debrid_slow_timeout_secs', clamped);
     }
   }
 
@@ -207,7 +222,7 @@
     if (onTogglePreferH264Aac) {
       onTogglePreferH264Aac(checked);
     } else {
-      void persistFallbackSetting('prefer_h264_aac', checked);
+      void persistFallbackSetting('compat_h264_aac', checked);
     }
   }
 
@@ -216,7 +231,7 @@
     if (onToggleFallback404ToBrowser) {
       onToggleFallback404ToBrowser(checked);
     } else {
-      void persistFallbackSetting('fallback_404_to_browser', checked);
+      void persistFallbackSetting('browser_fallback_on_404_410', checked);
     }
   }
 
@@ -382,9 +397,9 @@
     ) {
       void invoke<Record<string, unknown>>('get_settings')
         .then((s) => {
-          if (typeof s.debrid_timeout_secs === 'number') localDebridTimeout = s.debrid_timeout_secs;
-          if (typeof s.prefer_h264_aac === 'boolean') localPreferH264 = s.prefer_h264_aac;
-          if (typeof s.fallback_404_to_browser === 'boolean') localFallback404 = s.fallback_404_to_browser;
+          if (typeof s.debrid_slow_timeout_secs === 'number') localDebridTimeout = s.debrid_slow_timeout_secs;
+          if (typeof s.compat_h264_aac === 'boolean') localPreferH264 = s.compat_h264_aac;
+          if (typeof s.browser_fallback_on_404_410 === 'boolean') localFallback404 = s.browser_fallback_on_404_410;
           if (typeof s.av_scan_enabled === 'boolean') localAvScan = s.av_scan_enabled;
           if (typeof s.torrent_stop_seeding_default === 'boolean') {
             localStopSeeding = s.torrent_stop_seeding_default;
@@ -1134,9 +1149,11 @@
         <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2.5">
-              <div class="flex h-9 w-9 items-center justify-center rounded-[7px] bg-[var(--hmdm-accent)] text-base font-bold text-[var(--hmdm-accent-text)]">
-                <bdi dir="ltr">H</bdi>
-              </div>
+              <img
+                src="/hmdm-logo.png"
+                alt="HMDM"
+                class="h-12 w-12 shrink-0 object-contain"
+              />
               <div>
                 <div class="text-sm font-bold">
                   <bdi dir="ltr">HMDM — {appInfo?.full_name ?? 'Hany Mansi Download Manager'}</bdi>

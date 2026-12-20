@@ -17,6 +17,7 @@
     onToggleMiniWindow?: () => void;
     oneClickDownload?: boolean;
     onToggleOneClick?: () => void;
+    formatPresetLabel?: string;
     theme?: ThemePreference;
     onCycleTheme?: () => void;
     lang?: Lang;
@@ -41,6 +42,7 @@
     onToggleMiniWindow,
     oneClickDownload = true,
     onToggleOneClick,
+    formatPresetLabel,
     theme = 'auto',
     onCycleTheme,
     lang = 'en',
@@ -60,7 +62,11 @@
   );
   let resolvedMiniTip = $derived(miniWindowLabel ?? 'Mini Status Window');
   let resolvedOneClickTip = $derived(
-    oneClickLabel ?? (oneClickDownload ? '1-Click Instant: ON' : '1-Click Instant: OFF')
+    oneClickLabel
+      ? `${oneClickLabel} (${oneClickDownload ? 'ON' : 'OFF'}${formatPresetLabel ? ` · ${formatPresetLabel}` : ''})`
+      : oneClickDownload
+        ? `1-Click Instant: ON${formatPresetLabel ? ` · ${formatPresetLabel}` : ''}`
+        : '1-Click Instant: OFF'
   );
   let resolvedThemeTip = $derived(
     themeLabel ?? `Theme: ${theme === 'graphite' ? 'Graphite' : theme === 'daylight' ? 'Daylight' : 'Auto'}`
@@ -96,11 +102,11 @@
     class="flex h-full min-w-0 flex-1 items-center gap-2 px-3"
     data-tauri-drag-region
   >
-    <div
-      class="pointer-events-none flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] bg-[var(--hmdm-accent)] text-[11px] font-bold text-[var(--hmdm-accent-text)] shadow-xs"
-    >
-      <bdi dir="ltr">H</bdi>
-    </div>
+    <img
+      src="/hmdm-logo.png"
+      alt="HMDM"
+      class="pointer-events-none h-5 w-5 shrink-0 object-contain"
+    />
     <span class="pointer-events-none truncate text-xs font-bold tracking-tight text-[var(--hmdm-text)]">
       <bdi dir="ltr">{appName}</bdi>
     </span>
@@ -126,7 +132,9 @@
           <svg class="h-3 w-3 shrink-0" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M9.2 1.8L3.8 8.7h4l-1 5.5 5.4-6.9h-4l1-5.5Z" fill="currentColor" />
           </svg>
-          <span class="hidden sm:inline"><bdi dir="ltr">1-Click</bdi></span>
+          <span class="hidden sm:inline">
+            <bdi dir="ltr">{oneClickDownload && formatPresetLabel ? `1-Click · ${formatPresetLabel}` : '1-Click'}</bdi>
+          </span>
         </button>
       {/if}
 
