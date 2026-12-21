@@ -96,7 +96,7 @@
 </script>
 
 <div
-  class="flex h-9 shrink-0 select-none items-center justify-between border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]"
+  class="flex h-10 shrink-0 select-none items-center justify-between border-b border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]"
 >
   <div
     class="flex h-full min-w-0 flex-1 items-center gap-2 px-3"
@@ -105,7 +105,7 @@
     <img
       src="/hmdm-logo.png"
       alt="HMDM"
-      class="pointer-events-none h-5 w-5 shrink-0 object-contain"
+      class="pointer-events-none h-7 w-7 shrink-0 rounded-full object-cover ring-1 ring-[var(--hmdm-accent)]/35"
     />
     <span class="pointer-events-none truncate text-xs font-bold tracking-tight text-[var(--hmdm-text)]">
       <bdi dir="ltr">{appName}</bdi>

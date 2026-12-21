@@ -127,10 +127,12 @@
     }
 
     .brand-icon {
-      width: 24px;
-      height: 24px;
-      border-radius: var(--hmdm-radius-sm);
+      width: 36px;
+      height: 36px;
+      border-radius: 50%;
+      object-fit: cover;
       flex-shrink: 0;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
     }
 
     .brand-text {
@@ -654,7 +656,7 @@
 <body>
   <header class="header">
     <div class="brand">
-      <img class="brand-icon" src="icons/32x32.png" alt="HMDM" />
+      <img class="brand-icon" src="icons/128x128.png" alt="HMDM" />
       <div class="brand-text">
         <span class="brand-title" dir="ltr">HMDM</span>
         <span id="brandSub" class="brand-sub">Desktop Integration</span>

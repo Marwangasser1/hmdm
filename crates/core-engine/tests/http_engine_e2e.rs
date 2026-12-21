@@ -799,6 +799,7 @@ fn smart_router_and_enqueue_ipc_round_trip() {
     headers.insert("Referer".to_string(), "https://site.example/".to_string());
     let req = IpcRequest::EnqueueDownload {
         url: "https://cdn.example.com/master.m3u8".to_string(),
+        audio_url: None,
         page_url: Some("https://site.example/watch".to_string()),
         title: Some("حلقة ١ — هاني منسي".to_string()),
         filename: None,

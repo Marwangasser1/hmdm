@@ -249,6 +249,7 @@ export interface MediaToolProgressPayload {
 export type CategoryFilter =
   | 'all'
   | 'video'
+  | 'images'
   | 'compressed'
   | 'documents'
   | 'music'

@@ -390,3 +390,240 @@ test('filterAndDedupePageLinks keeps http/https, resolves relative URLs, strips 
   }
   assert.equal(rules.filterAndDedupePageLinks(many, 'https://example.com/', 4).length, 4);
 });
+
+test('parseMetaEfgParam decodes Instagram/Meta base64url efg metadata safely', () => {
+  const videoEfg = Buffer.from(
+    JSON.stringify({
+      vencode_tag: 'ig-xpvds.story.igwww-C3.dash_baseline_1_v1',
+      xpv_asset_id: 1231134829238297,
+      duration_s: 30,
+      bitrate: 170527,
+    })
+  ).toString('base64url');
+  const videoUrl = `https://instagram.fcai19-7.fna.fbcdn.net/o1/v/t2/f2/m78/AQVid.mp4?efg=${videoEfg}&bytestart=534776&byteend=639478`;
+  assert.deepEqual(rules.parseMetaEfgParam(videoUrl), {
+    assetId: '1231134829238297',
+    durationSeconds: 30,
+    bitrate: 170527,
+    isAudio: false,
+    isProgressive: false,
+  });
+
+  const audioEfg = Buffer.from(
+    JSON.stringify({
+      vencode_tag: 'ig-xpvds.story.igwww-C3.dash_ln_heaac_vbr3_audio',
+      xpv_asset_id: 1231134829238297,
+      duration_s: 30,
+      bitrate: 57518,
+    })
+  ).toString('base64url');
+  const audioUrl = `https://instagram.fcai19-7.fna.fbcdn.net/o1/v/t2/f2/m78/AQAud.mp4?efg=${audioEfg}&bytestart=0&byteend=999`;
+  assert.deepEqual(rules.parseMetaEfgParam(audioUrl), {
+    assetId: '1231134829238297',
+    durationSeconds: 30,
+    bitrate: 57518,
+    isAudio: true,
+    isProgressive: false,
+  });
+
+  assert.equal(rules.parseMetaEfgParam('https://example.com/file.mp4'), null);
+  assert.equal(rules.parseMetaEfgParam('https://example.com/file.mp4?efg=%%%bad'), null);
+});
+
+test('normalizeCapturedMediaRequest strips bytestart/byteend and skips googlevideo chunks', () => {
+  assert.equal(
+    rules.normalizeCapturedMediaRequest(
+      'https://rr1---sn-abc.googlevideo.com/videoplayback?id=1&range=0-1024',
+      'video/mp4'
+    ),
+    null
+  );
+  assert.equal(
+    rules.normalizeCapturedMediaRequest(
+      'https://rr1---sn-abc.googlevideo.com/videoplayback?id=1&bytestart=0&byteend=1024',
+      'video/mp4'
+    ),
+    null
+  );
+
+  const efgVid = Buffer.from(
+    JSON.stringify({
+      vencode_tag: 'ig-xpvds.story.dash_baseline_1_v1',
+      xpv_asset_id: 999888,
+      duration_s: 15,
+      bitrate: 250000,
+    })
+  ).toString('base64url');
+  const normalized = rules.normalizeCapturedMediaRequest(
+    `https://instagram.fcai19-7.fna.fbcdn.net/o1/v/t2/f2/m78/AQ123.mp4?oh=abc&bytestart=887&byteend=930&efg=${efgVid}`,
+    'video/mp4'
+  );
+  assert.ok(normalized);
+  assert.equal(normalized.url.includes('bytestart='), false);
+  assert.equal(normalized.url.includes('byteend='), false);
+  assert.equal(normalized.assetId, '999888');
+  assert.equal(normalized.mediaTrack, 'video');
+  assert.equal(normalized.bitrate, 250000);
+  assert.equal(normalized.durationSeconds, 15);
+  assert.equal(normalized.isProgressive, false);
+
+  const generic = rules.normalizeCapturedMediaRequest(
+    'https://cdn.example.com/media/clip.mp4?tok=1&bytestart=0&byteend=5000',
+    'video/mp4'
+  );
+  assert.ok(generic);
+  assert.equal(generic.url, 'https://cdn.example.com/media/clip.mp4?tok=1');
+  assert.equal(generic.kind, 'direct');
+});
+
+test('upsertTabMedia pairs Meta DASH video+audio by assetId and ranks newest active story above older', () => {
+  let list = [];
+  list = rules.upsertTabMedia(
+    list,
+    {
+      url: 'https://instagram.fcai19-7.fna.fbcdn.net/old_v.mp4',
+      kind: 'direct',
+      assetId: 'asset-old',
+      mediaTrack: 'video',
+      bitrate: 100000,
+      durationSeconds: 10,
+      updatedAt: 1000,
+    },
+    25
+  );
+  list = rules.upsertTabMedia(
+    list,
+    {
+      url: 'https://instagram.fcai19-7.fna.fbcdn.net/story_a.mp4',
+      kind: 'direct',
+      assetId: 'asset-new',
+      mediaTrack: 'audio',
+      bitrate: 64000,
+      durationSeconds: 20,
+      updatedAt: 2000,
+    },
+    25
+  );
+  list = rules.upsertTabMedia(
+    list,
+    {
+      url: 'https://instagram.fcai19-7.fna.fbcdn.net/story_v_low.mp4',
+      kind: 'direct',
+      assetId: 'asset-new',
+      mediaTrack: 'video',
+      bitrate: 120000,
+      durationSeconds: 20,
+      updatedAt: 2100,
+    },
+    25
+  );
+  list = rules.upsertTabMedia(
+    list,
+    {
+      url: 'https://instagram.fcai19-7.fna.fbcdn.net/story_v_high.mp4',
+      kind: 'direct',
+      assetId: 'asset-new',
+      mediaTrack: 'video',
+      bitrate: 320000,
+      durationSeconds: 20,
+      updatedAt: 2200,
+    },
+    25
+  );
+
+  assert.equal(list.length, 2);
+  assert.equal(list[0].assetId, 'asset-new');
+  assert.equal(list[0].url, 'https://instagram.fcai19-7.fna.fbcdn.net/story_v_high.mp4');
+  assert.equal(list[0].audioUrl, 'https://instagram.fcai19-7.fna.fbcdn.net/story_a.mp4');
+  assert.equal(list[0].isDashPair, true);
+  assert.equal(list[0].bitrate, 320000);
+});
+
+test('image helpers support srcset ranking, eligibility, Arabic unread stripping, and smart filenames', () => {
+  assert.equal(rules.extensionFromMime('image/jpeg'), '.jpg');
+  assert.equal(rules.extensionFromMime('image/png'), '.png');
+  assert.equal(rules.extensionFromMime('image/webp'), '.webp');
+  assert.equal(rules.extensionFromMime('image/gif'), '.gif');
+  assert.equal(rules.extensionFromMime('image/avif'), '.avif');
+
+  const fixedDate = new Date(2026, 11, 21, 22, 35, 38);
+  assert.equal(
+    rules.buildLocalVideoFilename('(١٩) واتساب', 'web.whatsapp.com', 'video/mp4', fixedDate),
+    'واتساب_20261221-223538.mp4'
+  );
+  assert.equal(
+    rules.buildLocalMediaFilename('(5) WhatsApp', 'web.whatsapp.com', 'image/jpeg', 'image', fixedDate),
+    'WhatsApp_20261221-223538.jpg'
+  );
+  assert.equal(
+    rules.buildSmartMediaFilename(
+      'https://www.instagram.com/stories/marwan.y.mohamed/4057258133773387296/',
+      'Stories • Instagram',
+      'https://instagram.fcai19-7.fna.fbcdn.net/o1/v/t2/f2/m78/AQO48aPyrFGeqnwZrnlYF_wK_x23VBCeDIZrWxO5Ne0tBImjV6q1cprtLJmFCm2za3cwynw5zT5fIdCSpZaMJr_YxU3wh8fx3QxvbZU.mp4',
+      'video/mp4',
+      'video',
+      fixedDate
+    ),
+    'instagram_marwan.y.mohamed_20261221-223538.mp4'
+  );
+
+  assert.equal(
+    rules.pickBestImageSrcFromSrcset(
+      'https://cdn.example.com/a_320.jpg 320w, https://cdn.example.com/a_1080.jpg 1080w, https://cdn.example.com/a_640.jpg 640w',
+      'https://cdn.example.com/fallback.jpg'
+    ),
+    'https://cdn.example.com/a_1080.jpg'
+  );
+  assert.equal(
+    rules.pickBestImageSrcFromSrcset(
+      'https://cdn.example.com/a.webp 1x, https://cdn.example.com/a_2x.webp 2x',
+      'https://cdn.example.com/fallback.webp'
+    ),
+    'https://cdn.example.com/a_2x.webp'
+  );
+
+  assert.equal(
+    rules.isEligibleMediaImage({
+      src: 'https://cdninstagram.com/photo.jpg',
+      width: 400,
+      height: 500,
+      naturalWidth: 1080,
+      naturalHeight: 1350,
+      isCircular: false,
+    }),
+    true
+  );
+  assert.equal(
+    rules.isEligibleMediaImage({
+      src: 'https://cdninstagram.com/avatar.jpg',
+      width: 210,
+      height: 210,
+      naturalWidth: 320,
+      naturalHeight: 320,
+      isCircular: true,
+    }),
+    false
+  );
+  assert.equal(
+    rules.isEligibleMediaImage({
+      src: 'https://example.com/icon.svg',
+      width: 300,
+      height: 300,
+      naturalWidth: 300,
+      naturalHeight: 300,
+      isCircular: false,
+    }),
+    false
+  );
+  assert.equal(
+    rules.isEligibleMediaImage({
+      src: 'https://example.com/thumb.jpg',
+      width: 120,
+      height: 120,
+      naturalWidth: 800,
+      naturalHeight: 800,
+      isCircular: false,
+    }),
+    false
+  );
+});

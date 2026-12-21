@@ -166,6 +166,11 @@ INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES
     ('mini_window_enabled', 'false', 0);
 "#;
 
+const SCHEMA_V5_SQL: &str = r#"
+INSERT OR IGNORE INTO categories (id, name, extensions_csv, default_dir) VALUES
+    ('images', 'Images', 'jpg,jpeg,png,webp,gif,avif,bmp,svg,heic', 'Images');
+"#;
+
 /// File name that switches HMDM into Portable mode when placed beside `hmdm.exe`.
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
 
@@ -614,6 +619,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(SCHEMA_V2_SQL),
         M::up(SCHEMA_V3_SQL),
         M::up(SCHEMA_V4_SQL),
+        M::up(SCHEMA_V5_SQL),
     ])
 }
 

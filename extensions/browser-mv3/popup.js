@@ -27,8 +27,11 @@ const STRINGS = {
     grabLinksOk: 'Sent links to HMDM.',
     grabLinksEmpty: 'No downloadable links found on this page.',
     mediaQueuedOk: 'Queued download in HMDM.',
+    mediaSavedInHmdm: 'Saved directly in HMDM.',
     mediaSavedLocal: 'Saved video directly from tab.',
     mediaPageBtn: 'Download Page Video',
+    imagesHeading: 'Page Photos',
+    downloadImageBtn: 'Download Photo',
     drmBlockedMsg: 'This stream is DRM-protected and cannot be downloaded.',
     interceptLabel: 'Capture browser file downloads',
     unhideSiteBtn: 'Re-enable floating button on this site',
@@ -79,8 +82,11 @@ const STRINGS = {
     grabLinksOk: 'تم إرسال الروابط إلى HMDM.',
     grabLinksEmpty: 'لم يتم العثور على روابط في هذه الصفحة.',
     mediaQueuedOk: 'تم إرسال التحميل إلى HMDM بنجاح.',
+    mediaSavedInHmdm: 'تم الحفظ داخل HMDM بنجاح.',
     mediaSavedLocal: 'تم حفظ الفيديو مباشرة من المتصفح.',
     mediaPageBtn: 'تحميل فيديو الصفحة',
+    imagesHeading: 'صور الصفحة',
+    downloadImageBtn: 'تحميل الصورة',
     drmBlockedMsg: 'هذا البث محمي بتقنية DRM ولا يمكن تحميله.',
     interceptLabel: 'التقاط تحميلات المتصفح تلقائيًا',
     unhideSiteBtn: 'إظهار الزر العائم في هذا الموقع',
@@ -145,6 +151,7 @@ const unhideSiteBtn = document.getElementById('unhideSiteBtn');
 let lastState = { status: 'idle', detail: 'com.hmdm.host' };
 let lastResultState = { kind: 'neutral', key: 'ready', extra: '' };
 let lastTabMedia = { media: [], subtitles: [], topDrm: null, pageUrl: null, pageTitle: null };
+let lastTabImages = [];
 let expandedQualityUrl = null;
 let qualityProbeCache = new Map();
 
@@ -292,7 +299,11 @@ function triggerMediaDownload(item, extraOptions) {
             lastResultState = { kind: 'err', key: 'failed', extra: msg };
             output.textContent = JSON.stringify({ ok: false, error: msg }, null, 2);
           } else if (reply && reply.ok) {
-            lastResultState = { kind: 'ok', key: 'mediaSavedLocal', extra: reply.filename || '' };
+            lastResultState = {
+              kind: 'ok',
+              key: reply.savedInHmdm ? 'mediaSavedInHmdm' : 'mediaSavedLocal',
+              extra: reply.filename || '',
+            };
             output.textContent = JSON.stringify(reply, null, 2);
           } else {
             lastResultState = { kind: 'err', key: 'failed', extra: (reply && reply.error) || '' };
@@ -309,8 +320,10 @@ function triggerMediaDownload(item, extraOptions) {
     {
       action: 'download_media',
       url: targetUrl,
+      audio_url: (item && item.audioUrl) || null,
       page_url: lastTabMedia.pageUrl,
       title: lastTabMedia.pageTitle,
+      filename: (item && item.filename) || opts.filename || null,
       source_kind: item ? item.kind : null,
       format_preset: opts.formatPreset || null,
       format_selector: opts.formatSelector || null,
@@ -588,6 +601,7 @@ function renderDetectedMedia() {
       empty.textContent = dict.mediaEmpty;
       mediaContainer.appendChild(empty);
     }
+    renderDetectedImagesSection();
     return;
   }
 
@@ -614,6 +628,14 @@ function renderDetectedMedia() {
     kindTag.dir = 'ltr';
     kindTag.textContent = (item.kind || 'video').toUpperCase();
     tags.appendChild(kindTag);
+
+    if (item.isDashPair) {
+      const pairTag = document.createElement('span');
+      pairTag.className = 'media-tag';
+      pairTag.dir = 'ltr';
+      pairTag.textContent = 'DASH+A';
+      tags.appendChild(pairTag);
+    }
 
     if (item.durationSeconds && item.durationSeconds > 0) {
       const durTag = document.createElement('span');
@@ -659,6 +681,100 @@ function renderDetectedMedia() {
 
     mediaContainer.appendChild(row);
   }
+
+  renderDetectedImagesSection();
+}
+
+function triggerImageDownload(imgItem) {
+  if (!imgItem || !imgItem.url) return;
+  const rules = globalThis.HmdmMediaRules;
+  const url = imgItem.url;
+  const isBlobOrData = url.startsWith('blob:') || url.startsWith('data:');
+  const isSw = Boolean(rules && typeof rules.isEncryptedSwMediaUrl === 'function' && rules.isEncryptedSwMediaUrl(url));
+  const isEncryptedHost = Boolean(
+    rules && typeof rules.isEncryptedWebAppHost === 'function' && rules.isEncryptedWebAppHost(activeTabHostname)
+  );
+
+  if (isBlobOrData || isSw || isEncryptedHost) {
+    setActionButtonsDisabled(true);
+    lastResultState = { kind: 'neutral', key: 'connecting', extra: '' };
+    renderResultBanner();
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tab = tabs && tabs[0] ? tabs[0] : null;
+      if (!tab || typeof tab.id !== 'number') {
+        setActionButtonsDisabled(false);
+        lastResultState = { kind: 'err', key: 'failed', extra: '' };
+        renderResultBanner();
+        return;
+      }
+      chrome.tabs.sendMessage(tab.id, { action: 'save_in_tab_image', url }, (reply) => {
+        setActionButtonsDisabled(false);
+        if (chrome.runtime.lastError || !reply || !reply.ok) {
+          const msg = chrome.runtime.lastError ? chrome.runtime.lastError.message : (reply && reply.error) || '';
+          lastResultState = { kind: 'err', key: 'failed', extra: msg };
+        } else {
+          lastResultState = {
+            kind: 'ok',
+            key: reply.savedInHmdm ? 'mediaSavedInHmdm' : 'mediaSavedLocal',
+            extra: reply.filename || '',
+          };
+        }
+        renderResultBanner();
+      });
+    });
+    return;
+  }
+
+  triggerMediaDownload({
+    url,
+    kind: 'direct',
+    filename: imgItem.filename || null,
+    headers: lastTabMedia.pageUrl ? { Referer: lastTabMedia.pageUrl } : {},
+  });
+}
+
+function renderDetectedImagesSection() {
+  if (!mediaContainer || !Array.isArray(lastTabImages) || lastTabImages.length === 0) return;
+  const dict = t();
+  const heading = document.createElement('div');
+  heading.className = 'media-heading';
+  heading.style.marginTop = '6px';
+  heading.textContent = dict.imagesHeading;
+  mediaContainer.appendChild(heading);
+
+  for (const imgItem of lastTabImages.slice(0, 4)) {
+    const row = document.createElement('div');
+    row.className = 'media-item';
+    const topRow = document.createElement('div');
+    topRow.className = 'media-item-row';
+
+    const meta = document.createElement('div');
+    meta.className = 'media-meta';
+    const name = document.createElement('div');
+    name.className = 'media-name';
+    name.dir = 'ltr';
+    name.textContent = imgItem.filename || imgItem.alt || shortMediaLabel(imgItem.url);
+    const tags = document.createElement('div');
+    tags.className = 'media-tags';
+    const tag = document.createElement('span');
+    tag.className = 'media-tag';
+    tag.dir = 'ltr';
+    tag.textContent = `${imgItem.width}×${imgItem.height}`;
+    tags.appendChild(tag);
+    meta.appendChild(name);
+    meta.appendChild(tags);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'media-dl-btn';
+    btn.textContent = dict.downloadImageBtn;
+    btn.addEventListener('click', () => triggerImageDownload(imgItem));
+
+    topRow.appendChild(meta);
+    topRow.appendChild(btn);
+    row.appendChild(topRow);
+    mediaContainer.appendChild(row);
+  }
 }
 
 function refreshUnhideButton() {
@@ -694,6 +810,14 @@ function loadActiveTabMedia() {
       }
       renderDetectedMedia();
     });
+    if (tab && typeof tab.id === 'number') {
+      chrome.tabs.sendMessage(tab.id, { action: 'get_visible_images' }, { frameId: 0 }, (imgRes) => {
+        if (!chrome.runtime.lastError && imgRes && imgRes.ok && Array.isArray(imgRes.images)) {
+          lastTabImages = imgRes.images;
+          renderDetectedMedia();
+        }
+      });
+    }
   });
 }
 

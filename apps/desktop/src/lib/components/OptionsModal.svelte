@@ -1145,33 +1145,29 @@
 
       <!-- TAB 6: ABOUT & SUPPORT -->
       {:else if activeTab === 'about'}
-        <!-- App Identity Card -->
-        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3.5">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-2.5">
-              <img
-                src="/hmdm-logo.png"
-                alt="HMDM"
-                class="h-12 w-12 shrink-0 object-contain"
-              />
-              <div>
-                <div class="text-sm font-bold">
-                  <bdi dir="ltr">HMDM — {appInfo?.full_name ?? 'Hany Mansi Download Manager'}</bdi>
-                </div>
-                <div class="text-[11px] text-[var(--hmdm-text-muted)]">{t.aboutTagline}</div>
-              </div>
+        <!-- App Identity Card (Centered Hero) -->
+        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-5">
+          <div class="flex flex-col items-center text-center">
+            <img
+              src="/hmdm-logo.png"
+              alt="HMDM"
+              class="h-28 w-28 sm:h-32 sm:w-32 rounded-full object-cover ring-2 ring-[var(--hmdm-accent)]/45 shadow-lg"
+            />
+            <div class="mt-3 text-base font-bold">
+              <bdi dir="ltr">HMDM — {appInfo?.full_name ?? 'Hany Mansi Download Manager'}</bdi>
             </div>
-            <div class="flex items-center gap-1.5 text-[11px]">
-              <span class="rounded-[4px] border border-[var(--hmdm-accent)]/40 bg-[var(--hmdm-accent-soft)] px-2 py-0.5 font-bold text-[var(--hmdm-accent)]">
+            <div class="mt-1 max-w-md text-[11px] text-[var(--hmdm-text-muted)]">{t.aboutTagline}</div>
+            <div class="mt-2.5 flex flex-wrap items-center justify-center gap-1.5 text-[11px]">
+              <span class="rounded-[4px] border border-[var(--hmdm-accent)]/40 bg-[var(--hmdm-accent-soft)] px-2.5 py-0.5 font-bold text-[var(--hmdm-accent)]">
                 <bdi dir="ltr">v{appInfo?.version ?? '0.3.0'}</bdi>
               </span>
-              <span class="rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-0.5 font-semibold text-[var(--hmdm-text-muted)]">
+              <span class="rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-0.5 font-semibold text-[var(--hmdm-text-muted)]">
                 {t.aboutLicenseValue}
               </span>
             </div>
           </div>
 
-          <div class="mt-3 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] p-2.5">
+          <div class="mt-4 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] p-3 text-center">
             <div class="text-[11px] font-bold text-[var(--hmdm-text)]">{t.aboutPrivacyTitle}</div>
             <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.aboutPrivacyDesc}</p>
           </div>

@@ -266,14 +266,21 @@ async function inspectManifestAndAnnotate(tabId, url, kind) {
 
 function recordDetectedMedia(tabId, url, classification, headers, initiatorUrl, frameId) {
   if (typeof tabId !== 'number' || tabId < 0 || !classification) return;
+  const rules = globalThis.HmdmMediaRules;
+  const normalizedUrl = classification.url || url;
+
+  // Encrypted messaging SW stream URLs are ephemeral; content.js reads the live element directly.
+  if (rules && typeof rules.isEncryptedSwMediaUrl === 'function' && rules.isEncryptedSwMediaUrl(normalizedUrl)) {
+    return;
+  }
 
   if (classification.kind === 'subtitle') {
-    const langMatch = url.match(/[._-](ar|en|ara|eng)\.(?:vtt|srt|ass)/i);
+    const langMatch = normalizedUrl.match(/[._-](ar|en|ara|eng)\.(?:vtt|srt|ass)/i);
     void queueTabUpdate(tabId, (state) => {
       const subs = Array.isArray(state.subtitles) ? state.subtitles.slice() : [];
-      if (!subs.some((s) => s.url === url)) {
+      if (!subs.some((s) => s.url === normalizedUrl)) {
         subs.push({
-          url,
+          url: normalizedUrl,
           language: langMatch ? langMatch[1].toLowerCase().slice(0, 2) : null,
           label: null,
         });
@@ -288,15 +295,28 @@ function recordDetectedMedia(tabId, url, classification, headers, initiatorUrl, 
   }
 
   void queueTabUpdate(tabId, (state) => {
-    const nextMedia = globalThis.HmdmMediaRules.upsertTabMedia(
+    const candidate = {
+      url: normalizedUrl,
+      kind: classification.kind,
+      headers: headers || {},
+      initiatorUrl: initiatorUrl || null,
+      frameId: typeof frameId === 'number' ? frameId : 0,
+    };
+    if (classification.assetId) candidate.assetId = classification.assetId;
+    if (classification.mediaTrack) candidate.mediaTrack = classification.mediaTrack;
+    if (typeof classification.bitrate === 'number' && classification.bitrate > 0) {
+      candidate.bitrate = classification.bitrate;
+    }
+    if (typeof classification.durationSeconds === 'number' && classification.durationSeconds > 0) {
+      candidate.durationSeconds = classification.durationSeconds;
+    }
+    if (typeof classification.isProgressive === 'boolean') {
+      candidate.isProgressive = classification.isProgressive;
+    }
+
+    const nextMedia = rules.upsertTabMedia(
       state.media,
-      {
-        url,
-        kind: classification.kind,
-        headers: headers || {},
-        initiatorUrl: initiatorUrl || null,
-        frameId: typeof frameId === 'number' ? frameId : 0,
-      },
+      candidate,
       MAX_MEDIA_PER_TAB
     );
     return {
@@ -307,7 +327,7 @@ function recordDetectedMedia(tabId, url, classification, headers, initiatorUrl, 
   });
 
   if (classification.isManifest) {
-    void inspectManifestAndAnnotate(tabId, url, classification.kind);
+    void inspectManifestAndAnnotate(tabId, normalizedUrl, classification.kind);
   }
 }
 
@@ -320,11 +340,15 @@ function onBeforeSendHeadersListener(details) {
     if (firstKey !== undefined) requestHeadersCache.delete(firstKey);
   }
 
-  const cls = globalThis.HmdmMediaRules.classifyMediaUrl(details.url, '');
+  const rules = globalThis.HmdmMediaRules;
+  const cls =
+    rules && typeof rules.normalizeCapturedMediaRequest === 'function'
+      ? rules.normalizeCapturedMediaRequest(details.url, '')
+      : rules.classifyMediaUrl(details.url, '');
   if (cls) {
     recordDetectedMedia(
       details.tabId,
-      details.url,
+      cls.url || details.url,
       cls,
       headers,
       details.initiator || details.documentUrl || null,
@@ -358,11 +382,15 @@ chrome.webRequest.onHeadersReceived.addListener(
     requestHeadersCache.delete(details.requestId);
 
     const contentType = extractContentType(details.responseHeaders);
-    const cls = globalThis.HmdmMediaRules.classifyMediaUrl(details.url, contentType);
+    const rules = globalThis.HmdmMediaRules;
+    const cls =
+      rules && typeof rules.normalizeCapturedMediaRequest === 'function'
+        ? rules.normalizeCapturedMediaRequest(details.url, contentType)
+        : rules.classifyMediaUrl(details.url, contentType);
     if (cls) {
       recordDetectedMedia(
         details.tabId,
-        details.url,
+        cls.url || details.url,
         cls,
         headers,
         details.initiator || details.documentUrl || null,
@@ -466,7 +494,7 @@ function setupContextMenus() {
         {
           id: CONTEXT_MENU_ID,
           title: 'Download with HMDM',
-          contexts: ['link', 'video', 'audio'],
+          contexts: ['link', 'video', 'audio', 'image'],
         },
         () => {
           void chrome.runtime.lastError;
@@ -580,10 +608,54 @@ if (chrome.contextMenus && chrome.contextMenus.onClicked) {
     } catch (_) {}
 
     const isBlobTarget = targetUrl.startsWith('blob:');
+    const isDataTarget = targetUrl.startsWith('data:');
     const isSwTarget = Boolean(rules && rules.isEncryptedSwMediaUrl(targetUrl));
     const isEncryptedHostFallback = Boolean(
       !rawCandidate && pageHost && rules && rules.isEncryptedWebAppHost(pageHost)
     );
+    const isImageContext = info.mediaType === 'image';
+
+    if (isImageContext) {
+      if (isBlobTarget || isDataTarget || isSwTarget || isEncryptedHostFallback) {
+        if (tab && typeof tab.id === 'number' && tab.id >= 0) {
+          chrome.tabs.sendMessage(
+            tab.id,
+            { action: 'save_in_tab_image', url: rawCandidate || targetUrl },
+            () => {
+              void chrome.runtime.lastError;
+            }
+          );
+        }
+        return;
+      }
+      if (!targetUrl || (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://'))) {
+        return;
+      }
+      const title = (tab && tab.title) || null;
+      const headers = pageUrl ? { Referer: pageUrl } : {};
+      const smartName =
+        rules && typeof rules.buildSmartMediaFilename === 'function'
+          ? rules.buildSmartMediaFilename(pageUrl || '', title || '', targetUrl, '', 'image', new Date())
+          : null;
+      void (async () => {
+        const cookies = await collectCookiesForUrls(targetUrl, pageUrl);
+        await sendToNativeHost({
+          type: 'enqueue_download',
+          url: targetUrl,
+          audio_url: null,
+          page_url: pageUrl,
+          title,
+          filename: smartName,
+          source_kind: 'direct',
+          format_preset: null,
+          headers,
+          cookies,
+          subtitles: [],
+          one_click: null,
+        });
+      })();
+      return;
+    }
 
     if (isBlobTarget || isSwTarget || isEncryptedHostFallback) {
       if (tab && typeof tab.id === 'number' && tab.id >= 0) {
@@ -843,6 +915,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message?.action === 'save_blob_chunk') {
+    const payload = {
+      type: 'save_blob_chunk',
+      transfer_id: String(message.transfer_id || ''),
+      seq: typeof message.seq === 'number' ? message.seq : 0,
+      is_last: Boolean(message.is_last),
+      data_base64: String(message.data_base64 || ''),
+      filename: message.filename || null,
+      mime_type: message.mime_type || null,
+      page_url: message.page_url || sender?.tab?.url || null,
+      title: message.title || sender?.tab?.title || null,
+      category_hint: message.category_hint || null,
+    };
+    void sendToNativeHost(payload, 30000).then(sendResponse);
+    return true;
+  }
+
   if (message?.action === 'download_media') {
     const reqUrl = typeof message.url === 'string' ? message.url : '';
     const senderTab = sender?.tab;
@@ -853,12 +942,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       void (async () => {
         let headers = Object.assign({}, message.headers || {});
         let subtitles = Array.isArray(message.subtitles) ? message.subtitles.slice() : [];
+        let pairedAudioUrl = typeof message.audio_url === 'string' && message.audio_url ? message.audio_url : null;
 
         if (typeof tabIdForState === 'number' && tabIdForState >= 0) {
           const tabState = await readTabState(tabIdForState);
           const match = (tabState.media || []).find((m) => m.url === reqUrl);
-          if (match && match.headers) {
-            headers = Object.assign({}, match.headers, headers);
+          if (match) {
+            if (match.headers) {
+              headers = Object.assign({}, match.headers, headers);
+            }
+            if (!pairedAudioUrl && match.audioUrl) {
+              pairedAudioUrl = match.audioUrl;
+            }
           }
           if (subtitles.length === 0 && Array.isArray(tabState.subtitles)) {
             subtitles = tabState.subtitles.slice(0, 10);
@@ -873,6 +968,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const reply = await sendToNativeHost({
           type: 'enqueue_download',
           url: reqUrl,
+          audio_url: pairedAudioUrl,
           page_url: pageUrl,
           title,
           filename: message.filename || null,

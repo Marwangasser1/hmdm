@@ -35,6 +35,7 @@ export interface UiDictionary {
   categoriesHeading: string;
   catAll: string;
   catVideo: string;
+  catImages: string;
   catCompressed: string;
   catDocuments: string;
   catMusic: string;
@@ -448,6 +449,7 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     categoriesHeading: 'Categories',
     catAll: 'All Downloads',
     catVideo: 'Video',
+    catImages: 'Images',
     catCompressed: 'Compressed',
     catDocuments: 'Documents',
     catMusic: 'Music',
@@ -562,7 +564,7 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     optLowDiskWarning: 'Low disk space on this drive',
     optUseDrive: 'Use',
     optSubfoldersLabel: 'Organize into category subfolders',
-    optSubfoldersDesc: 'Save inside Video, Music, Documents, Compressed, and Programs folders.',
+    optSubfoldersDesc: 'Save inside Video, Images, Music, Documents, Compressed, and Programs folders.',
     optOneClickTitle: '1-Click Instant Download (No Popups)',
     optOneClickDesc:
       'When ON, browser captures start immediately. Turn OFF to always show the quality & save folder dialog.',
@@ -858,6 +860,7 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     categoriesHeading: 'التصنيفات',
     catAll: 'كل التحميلات',
     catVideo: 'فيديو',
+    catImages: 'الصور',
     catCompressed: 'ملفات مضغوطة',
     catDocuments: 'مستندات',
     catMusic: 'صوتيات',
@@ -972,7 +975,7 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     optLowDiskWarning: 'المساحة الفارغة على هذا القرص منخفضة',
     optUseDrive: 'اختيار',
     optSubfoldersLabel: 'تنظيم الملفات داخل مجلدات فرعية حسب التصنيف',
-    optSubfoldersDesc: 'يحفظ تلقائيًا داخل مجلدات Video وMusic وDocuments وغيرها.',
+    optSubfoldersDesc: 'يحفظ تلقائيًا داخل مجلدات Video وImages وMusic وDocuments وغيرها.',
     optOneClickTitle: 'التحميل الفوري بضغطة واحدة (بدون نوافذ)',
     optOneClickDesc:
       'عند تفعيله يبدأ التحميل فورًا من المتصفح. أوقفه لتظهر نافذة اختيار الجودة والمكان قبل كل تحميل.',

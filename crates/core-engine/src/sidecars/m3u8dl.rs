@@ -44,6 +44,8 @@ pub fn build_m3u8dl_args(spec: &M3u8JobSpec) -> Result<Vec<String>, SidecarError
         "16".to_string(),
         "--auto-select".to_string(),
         "true".to_string(),
+        "-M".to_string(),
+        "format=mp4".to_string(),
         "--no-ansi-color".to_string(),
     ];
 

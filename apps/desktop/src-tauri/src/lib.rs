@@ -27,7 +27,8 @@ use core_engine::http_engine::{
     HttpDownloadRequest, HttpEngineConfig, HttpEngineError, HttpProgressEvent,
 };
 use core_engine::ipc::{
-    resolve_pipe_name, IpcCookie, IpcMediaFormat, IpcPageLink, IpcRequest, IpcResponse, IpcSubtitle,
+    decode_base64, resolve_pipe_name, IpcCookie, IpcMediaFormat, IpcPageLink, IpcRequest,
+    IpcResponse, IpcSubtitle,
 };
 use core_engine::motw::apply_mark_of_the_web;
 use core_engine::pipe::{send_pipe_request, PipeServer};
@@ -85,6 +86,47 @@ const PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_PROBE_CACHE_ENTRIES: usize = 200;
 const SCHEDULER_TICK_SECS: u64 = 15;
 const MAX_TORRENT_HTTP_BYTES: usize = 10 * 1024 * 1024;
+const MAX_CONCURRENT_BLOB_TRANSFERS: usize = 4;
+const MAX_BLOB_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
+const BLOB_TRANSFER_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone)]
+struct BlobTransferSession {
+    part_path: PathBuf,
+    final_dir: PathBuf,
+    filename: String,
+    page_url: Option<String>,
+    title: Option<String>,
+    category_id: Option<String>,
+    next_seq: u32,
+    written_bytes: u64,
+    updated_at: Instant,
+}
+
+#[derive(Debug)]
+struct BlobChunkParams {
+    transfer_id: String,
+    seq: u32,
+    is_last: bool,
+    data_base64: String,
+    filename: Option<String>,
+    mime_type: Option<String>,
+    page_url: Option<String>,
+    title: Option<String>,
+    category_hint: Option<String>,
+}
+
+#[derive(Debug)]
+enum BlobChunkOutcome {
+    Ack {
+        transfer_id: String,
+        seq: u32,
+        received_bytes: u64,
+    },
+    Completed {
+        download: Box<DownloadRecord>,
+    },
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
@@ -257,6 +299,7 @@ struct AppState {
     refresh_resume_ids: Arc<Mutex<HashSet<i64>>>,
     manual_stopped_queues: Arc<Mutex<HashSet<String>>>,
     next_media_job_id: AtomicU64,
+    blob_transfers: Arc<Mutex<HashMap<String, BlobTransferSession>>>,
 }
 
 #[tauri::command]
@@ -339,6 +382,7 @@ fn default_download_dir() -> PathBuf {
 fn category_subfolder_name(category_id: &str) -> Option<&'static str> {
     match category_id.trim().to_ascii_lowercase().as_str() {
         "video" => Some("Video"),
+        "images" => Some("Images"),
         "compressed" => Some("Compressed"),
         "documents" => Some("Documents"),
         "music" => Some("Music"),
@@ -425,7 +469,7 @@ fn is_torrent_stop_seeding_default(db: &Database) -> bool {
 fn normalize_db_category_id(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim().to_ascii_lowercase();
     match trimmed.as_str() {
-        "video" | "compressed" | "documents" | "music" | "programs" => Some(trimmed),
+        "video" | "images" | "compressed" | "documents" | "music" | "programs" => Some(trimmed),
         _ => None,
     }
 }
@@ -764,6 +808,12 @@ fn infer_category_id(filename: &str) -> Option<String> {
     let ext = filename.rsplit('.').next()?.to_ascii_lowercase();
     if ["mp4", "mkv", "webm", "avi", "mov", "m4v", "flv", "ts"].contains(&ext.as_str()) {
         Some("video".to_string())
+    } else if [
+        "jpg", "jpeg", "png", "webp", "gif", "avif", "bmp", "svg", "heic",
+    ]
+    .contains(&ext.as_str())
+    {
+        Some("images".to_string())
     } else if ["zip", "rar", "7z", "tar", "gz", "bz2", "xz"].contains(&ext.as_str()) {
         Some("compressed".to_string())
     } else if [
@@ -779,6 +829,321 @@ fn infer_category_id(filename: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn extension_for_blob_mime(mime_type: Option<&str>, category_id: Option<&str>) -> &'static str {
+    let base = mime_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        "video/x-matroska" => "mkv",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/avif" => "avif",
+        "image/bmp" => "bmp",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/x-m4a" => "m4a",
+        "audio/ogg" | "audio/opus" => "opus",
+        _ if category_id == Some("images") => "jpg",
+        _ => "mp4",
+    }
+}
+
+fn is_valid_transfer_id(raw: &str) -> bool {
+    let len = raw.len();
+    (1..=64).contains(&len)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn derive_meta_media_filename(
+    url: &str,
+    page_url: Option<&str>,
+    explicit_filename: Option<String>,
+) -> Option<String> {
+    if explicit_filename
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return explicit_filename;
+    }
+    let parsed_media = validate_download_url(url).ok()?;
+    let host = parsed_media.host_str()?.to_ascii_lowercase();
+    let is_meta_cdn = host == "fbcdn.net"
+        || host.ends_with(".fbcdn.net")
+        || host == "cdninstagram.com"
+        || host.ends_with(".cdninstagram.com");
+    if !is_meta_cdn {
+        return None;
+    }
+    let seg = parsed_media
+        .path_segments()
+        .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+        .unwrap_or("");
+    if !(seg.starts_with("AQ") && seg.len() >= 28) {
+        return None;
+    }
+    let ext = seg
+        .rsplit('.')
+        .next()
+        .filter(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "mp4" | "jpg" | "jpeg" | "webp" | "png"
+            )
+        })
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "mp4".to_string());
+    let parsed_page = page_url.and_then(|u| validate_download_url(u).ok())?;
+    let p_host = parsed_page.host_str()?.to_ascii_lowercase();
+    if !(p_host == "instagram.com"
+        || p_host.ends_with(".instagram.com")
+        || p_host == "instagr.am"
+        || p_host.ends_with(".instagr.am"))
+    {
+        return None;
+    }
+    let parts: Vec<&str> = parsed_page
+        .path_segments()
+        .map(|it| it.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stem = match parts.as_slice() {
+        ["stories", user, id, ..] => format!("instagram_{user}_{id}"),
+        ["stories", user, ..] => format!("instagram_{user}_{ts}"),
+        ["reel" | "reels", id, ..] => format!("instagram_reel_{id}"),
+        ["p", id, ..] => format!("instagram_post_{id}"),
+        _ => format!("instagram_{ts}"),
+    };
+    Some(sanitize_filename(&format!("{stem}.{ext}")))
+}
+
+fn process_blob_chunk(
+    db_arc: &Arc<Mutex<Database>>,
+    transfers_arc: &Arc<Mutex<HashMap<String, BlobTransferSession>>>,
+    base_dir_override: Option<&Path>,
+    params: BlobChunkParams,
+) -> Result<BlobChunkOutcome, String> {
+    use std::io::Write;
+
+    if !is_valid_transfer_id(&params.transfer_id) {
+        return Err("Invalid blob transfer_id".to_string());
+    }
+    let bytes = decode_base64(&params.data_base64).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_BLOB_TRANSFER_BYTES {
+        return Err("Blob chunk exceeds maximum allowed transfer size".to_string());
+    }
+
+    let mut sessions = transfers_arc
+        .lock()
+        .map_err(|_| "Blob transfer lock poisoned".to_string())?;
+    // Prune stale abandoned transfers and remove orphan temp files.
+    let stale_keys: Vec<String> = sessions
+        .iter()
+        .filter(|(_, s)| s.updated_at.elapsed() > BLOB_TRANSFER_TTL)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in stale_keys {
+        if let Some(old) = sessions.remove(&k) {
+            let _ = std::fs::remove_file(old.part_path);
+        }
+    }
+
+    if params.seq == 0 {
+        if sessions.contains_key(&params.transfer_id) {
+            return Err("Duplicate transfer_id for seq 0".to_string());
+        }
+        if sessions.len() >= MAX_CONCURRENT_BLOB_TRANSFERS {
+            return Err("Too many concurrent blob transfers".to_string());
+        }
+        let hinted_cat = normalize_db_category_id(params.category_hint.as_deref());
+        let raw_name = params
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                let ext =
+                    extension_for_blob_mime(params.mime_type.as_deref(), hinted_cat.as_deref());
+                format!("media_{}.{}", params.transfer_id, ext)
+            });
+        let sanitized = sanitize_filename(&raw_name);
+        let category_id = hinted_cat.or_else(|| infer_category_id(&sanitized));
+        let final_dir = match base_dir_override {
+            Some(dir) => dir.to_path_buf(),
+            None => {
+                let db = db_arc.lock().map_err(|e| e.to_string())?;
+                resolve_effective_download_dir(&db, category_id.as_deref())
+            }
+        };
+        std::fs::create_dir_all(&final_dir).map_err(|e| e.to_string())?;
+        let temp_name = sanitize_filename(&format!("blob_{}.bin", params.transfer_id));
+        let temp_target =
+            build_safe_output_path(&final_dir, &temp_name).map_err(|e| e.to_string())?;
+        let part_path = part_path_for(&temp_target).map_err(|e| e.to_string())?;
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part_path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            e.to_string()
+        })?;
+        file.flush().map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            e.to_string()
+        })?;
+        if params.is_last {
+            let _ = file.sync_data();
+        }
+
+        sessions.insert(
+            params.transfer_id.clone(),
+            BlobTransferSession {
+                part_path,
+                final_dir,
+                filename: sanitized,
+                page_url: params.page_url,
+                title: params.title,
+                category_id,
+                next_seq: 1,
+                written_bytes: bytes.len() as u64,
+                updated_at: Instant::now(),
+            },
+        );
+    } else {
+        let Some(session) = sessions.get_mut(&params.transfer_id) else {
+            return Err("Unknown or expired blob transfer_id".to_string());
+        };
+        if session.next_seq != params.seq {
+            let orphan = sessions.remove(&params.transfer_id);
+            if let Some(s) = orphan {
+                let _ = std::fs::remove_file(s.part_path);
+            }
+            return Err("Out-of-order blob chunk sequence".to_string());
+        }
+        let next_total = session.written_bytes.saturating_add(bytes.len() as u64);
+        if next_total > MAX_BLOB_TRANSFER_BYTES {
+            let orphan = sessions.remove(&params.transfer_id);
+            if let Some(s) = orphan {
+                let _ = std::fs::remove_file(s.part_path);
+            }
+            return Err("Blob transfer exceeds 256 MB limit".to_string());
+        }
+        let write_res = (|| -> Result<(), std::io::Error> {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&session.part_path)?;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            if params.is_last {
+                let _ = file.sync_data();
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let orphan = sessions.remove(&params.transfer_id);
+            if let Some(s) = orphan {
+                let _ = std::fs::remove_file(s.part_path);
+            }
+            return Err(err.to_string());
+        }
+        session.next_seq = params.seq.saturating_add(1);
+        session.written_bytes = next_total;
+        session.updated_at = Instant::now();
+    }
+
+    if !params.is_last {
+        let received = sessions
+            .get(&params.transfer_id)
+            .map(|s| s.written_bytes)
+            .unwrap_or(0);
+        return Ok(BlobChunkOutcome::Ack {
+            transfer_id: params.transfer_id,
+            seq: params.seq,
+            received_bytes: received,
+        });
+    }
+
+    let session = sessions
+        .remove(&params.transfer_id)
+        .ok_or_else(|| "Blob session missing on finalize".to_string())?;
+    drop(sessions);
+
+    let safe_target =
+        build_safe_output_path(&session.final_dir, &session.filename).map_err(|e| {
+            let _ = std::fs::remove_file(&session.part_path);
+            e.to_string()
+        })?;
+    let final_path = resolve_unique_final_path(&safe_target);
+    if let Err(err) = std::fs::rename(&session.part_path, &final_path) {
+        let _ = std::fs::remove_file(&session.part_path);
+        return Err(format!("Failed to finalize blob file: {err}"));
+    }
+
+    let motw_url = session
+        .page_url
+        .as_deref()
+        .filter(|u| validate_download_url(u).is_ok())
+        .unwrap_or("https://local-blob.invalid/media");
+    let _ = apply_mark_of_the_web(&final_path, motw_url, session.page_url.as_deref());
+
+    let final_name = final_path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or(session.filename);
+    let total_i64 = i64::try_from(session.written_bytes).unwrap_or(i64::MAX);
+
+    let db = db_arc.lock().map_err(|e| e.to_string())?;
+    let dl_id = db
+        .insert_download(&NewDownload {
+            url: motw_url.to_string(),
+            final_url: None,
+            page_url: session.page_url,
+            source_kind: DownloadSourceKind::Direct,
+            title: session.title,
+            filename: final_name,
+            save_path: final_path.display().to_string(),
+            category_id: session.category_id,
+            queue_id: Some("main".to_string()),
+            priority: 0,
+            total_bytes: Some(total_i64),
+            expected_size_estimated: false,
+            etag: None,
+            last_modified: None,
+            supports_range: false,
+            format_preset: None,
+            format_selector: None,
+            headers_json: None,
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+    let _ = db.update_download_progress_direct(dl_id, total_i64, Some(total_i64));
+    let _ = db.update_download_status(dl_id, DownloadStatus::Completed, None, None);
+    let download = db
+        .get_download(dl_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Finalized blob download row missing".to_string())?;
+    Ok(BlobChunkOutcome::Completed {
+        download: Box::new(download),
+    })
 }
 
 fn resolve_effective_format_preset(db: &Database, explicit: Option<&str>) -> FormatPreset {
@@ -1577,6 +1942,7 @@ async fn delete_download_entry(
         ];
         for cat in [
             "video",
+            "images",
             "compressed",
             "documents",
             "music",
@@ -3699,155 +4065,190 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
         let (route, _) = classify_download_route(&rec.url, Some(rec.source_kind));
         let outcome: Result<(), (DownloadStatus, &'static str, String)> = match route {
             EngineRoute::RustHttp => {
-                let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<HttpProgressEvent>();
-                let app_for_prog = app_handle.clone();
-                let db_for_prog = Arc::clone(&db_arc);
-                let forwarder = tokio::spawn(async move {
-                    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-                    while let Some(evt) = prog_rx.recv().await {
-                        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                            last_emit = Instant::now();
-                            if let Ok(guard) = db_for_prog.lock() {
-                                emit_status_snapshot(
-                                    &app_for_prog,
-                                    &guard,
-                                    evt.download_id,
-                                    ProgressSnapshot {
-                                        speed: Some(evt.speed_bytes_per_sec),
-                                        eta: evt.eta_seconds,
-                                        segments: evt.segments,
-                                        segment_speeds: evt.segment_speeds,
-                                        phase: None,
-                                        ..Default::default()
-                                    },
-                                );
-                            }
-                        }
-                    }
-                });
-
-                let (default_conns, speed_limit_bps, debrid_timeout_secs, mut headers) = db_arc
-                    .lock()
-                    .map(|guard| {
-                        let (conns, limit) = read_http_settings(&guard);
-                        let timeout = read_debrid_timeout_secs(&guard);
-                        let hdrs = decrypt_headers_map(&guard, rec.id);
-                        (conns, limit, timeout, hdrs)
-                    })
-                    .unwrap_or_else(|_| (16, None, 120, BTreeMap::new()));
-                let max_connections = rec
-                    .max_connections_override
-                    .map(|v| v.clamp(1, 32) as usize)
-                    .unwrap_or(default_conns);
-                let refresh_resume = refresh_resume_ids_arc
+                let maybe_plan = fast_video_plans_arc
                     .lock()
                     .ok()
-                    .is_some_and(|mut set| set.remove(&download_id));
-
-                if let Some(ref page) = rec.page_url {
-                    if !headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
-                        headers.insert("Referer".to_string(), page.clone());
-                    }
-                }
-                if is_account_lock_site(&rec.url) {
-                    headers.retain(|k, _| {
-                        matches!(
-                            k.trim().to_ascii_lowercase().as_str(),
-                            "user-agent" | "referer" | "accept-language"
-                        )
-                    });
-                } else if !cookies.is_empty()
-                    && !headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
-                {
-                    let filtered_cookies = filter_cookies_for_url(&cookies, &rec.url);
-                    let cookie_pair: String = filtered_cookies
-                        .iter()
-                        .filter(|c| !c.name.trim().is_empty())
-                        .map(|c| format!("{}={}", c.name.trim(), c.value.trim()))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    if !cookie_pair.is_empty() {
-                        headers.insert("Cookie".to_string(), cookie_pair);
-                    }
-                }
-
-                let http_res = run_http_download(
-                    Arc::clone(&db_arc),
-                    HttpDownloadRequest {
-                        download_id,
-                        url: rec.url.clone(),
-                        referrer_url: rec.page_url.clone(),
-                        save_path: PathBuf::from(&rec.save_path),
-                        headers,
-                    },
-                    HttpEngineConfig {
-                        segment_count: max_connections,
-                        speed_limit_bps,
-                        response_header_timeout: Duration::from_secs(debrid_timeout_secs),
-                        refresh_resume,
-                        ..HttpEngineConfig::default()
-                    },
-                    cancel_rx.clone(),
-                    Some(prog_tx),
-                )
-                .await;
-                let _ = forwarder.await;
-
-                match http_res {
-                    Ok(_) => Ok(()),
-                    Err(HttpEngineError::Paused) => {
-                        Err((DownloadStatus::Paused, "PAUSED", String::new()))
-                    }
-                    Err(HttpEngineError::PermanentHttp {
-                        status: 404,
-                        reason,
-                        downloaded_zero: true,
-                    }) => Err((
-                        DownloadStatus::Failed,
-                        "ONE_TIME_LINK_404",
-                        format!("HTTP 404: {reason}"),
-                    )),
-                    Err(HttpEngineError::PermanentHttp {
-                        status: 410,
-                        reason,
-                        downloaded_zero: true,
-                    }) => Err((
-                        DownloadStatus::Failed,
-                        "ONE_TIME_LINK_410",
-                        format!("HTTP 410: {reason}"),
-                    )),
-                    Err(HttpEngineError::PermanentHttp { status, reason, .. }) => Err((
-                        DownloadStatus::Failed,
-                        "HTTP_PERMANENT",
-                        format!("HTTP {status}: {reason}"),
-                    )),
-                    Err(HttpEngineError::RefreshContentMismatch { reason }) => {
-                        Err((DownloadStatus::NeedsRefresh, "REFRESH_MISMATCH", reason))
-                    }
-                    Err(HttpEngineError::BlockedOrExpired { status, reason }) => {
-                        if rec.downloaded_bytes == 0
-                            && resolve_verified_tool(&db_arc, "yt-dlp").is_ok()
-                            && resolve_verified_tool(&db_arc, "deno").is_ok()
-                            && resolve_verified_tool(&db_arc, "ffmpeg").is_ok()
-                        {
-                            execute_yt_dlp_worker(
-                                &app_handle,
-                                &db_arc,
-                                &rec,
-                                &cookies,
-                                Some("chrome".to_string()),
-                                &mut cancel_rx,
-                            )
-                            .await
-                        } else {
-                            Err((
-                                DownloadStatus::NeedsRefresh,
-                                "HTTP_BLOCKED",
-                                format!("HTTP {status}: {reason}"),
-                            ))
+                    .and_then(|m| m.get(&download_id).cloned());
+                let paired_res = if let Some(plan) = maybe_plan {
+                    match execute_fast_video_worker(&app_handle, &db_arc, &rec, plan, &cancel_rx)
+                        .await
+                    {
+                        Ok(()) => {
+                            if let Ok(mut map) = fast_video_plans_arc.lock() {
+                                map.remove(&download_id);
+                            }
+                            Some(Ok(()))
+                        }
+                        Err((DownloadStatus::Paused, c, m)) => {
+                            Some(Err((DownloadStatus::Paused, c, m)))
+                        }
+                        Err(_) => {
+                            if let Ok(mut map) = fast_video_plans_arc.lock() {
+                                map.remove(&download_id);
+                            }
+                            if let Ok(guard) = db_arc.lock() {
+                                let _ = guard.clear_segments(download_id);
+                            }
+                            None
                         }
                     }
-                    Err(err) => Err((DownloadStatus::Failed, "HTTP_ERROR", err.to_string())),
+                } else {
+                    None
+                };
+
+                if let Some(res) = paired_res {
+                    res
+                } else {
+                    let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<HttpProgressEvent>();
+                    let app_for_prog = app_handle.clone();
+                    let db_for_prog = Arc::clone(&db_arc);
+                    let forwarder = tokio::spawn(async move {
+                        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
+                        while let Some(evt) = prog_rx.recv().await {
+                            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                                last_emit = Instant::now();
+                                if let Ok(guard) = db_for_prog.lock() {
+                                    emit_status_snapshot(
+                                        &app_for_prog,
+                                        &guard,
+                                        evt.download_id,
+                                        ProgressSnapshot {
+                                            speed: Some(evt.speed_bytes_per_sec),
+                                            eta: evt.eta_seconds,
+                                            segments: evt.segments,
+                                            segment_speeds: evt.segment_speeds,
+                                            phase: None,
+                                            ..Default::default()
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    });
+
+                    let (default_conns, speed_limit_bps, debrid_timeout_secs, mut headers) = db_arc
+                        .lock()
+                        .map(|guard| {
+                            let (conns, limit) = read_http_settings(&guard);
+                            let timeout = read_debrid_timeout_secs(&guard);
+                            let hdrs = decrypt_headers_map(&guard, rec.id);
+                            (conns, limit, timeout, hdrs)
+                        })
+                        .unwrap_or_else(|_| (16, None, 120, BTreeMap::new()));
+                    let max_connections = rec
+                        .max_connections_override
+                        .map(|v| v.clamp(1, 32) as usize)
+                        .unwrap_or(default_conns);
+                    let refresh_resume = refresh_resume_ids_arc
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut set| set.remove(&download_id));
+
+                    if let Some(ref page) = rec.page_url {
+                        if !headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
+                            headers.insert("Referer".to_string(), page.clone());
+                        }
+                    }
+                    if is_account_lock_site(&rec.url) {
+                        headers.retain(|k, _| {
+                            matches!(
+                                k.trim().to_ascii_lowercase().as_str(),
+                                "user-agent" | "referer" | "accept-language"
+                            )
+                        });
+                    } else if !cookies.is_empty()
+                        && !headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"))
+                    {
+                        let filtered_cookies = filter_cookies_for_url(&cookies, &rec.url);
+                        let cookie_pair: String = filtered_cookies
+                            .iter()
+                            .filter(|c| !c.name.trim().is_empty())
+                            .map(|c| format!("{}={}", c.name.trim(), c.value.trim()))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        if !cookie_pair.is_empty() {
+                            headers.insert("Cookie".to_string(), cookie_pair);
+                        }
+                    }
+
+                    let http_res = run_http_download(
+                        Arc::clone(&db_arc),
+                        HttpDownloadRequest {
+                            download_id,
+                            url: rec.url.clone(),
+                            referrer_url: rec.page_url.clone(),
+                            save_path: PathBuf::from(&rec.save_path),
+                            headers,
+                        },
+                        HttpEngineConfig {
+                            segment_count: max_connections,
+                            speed_limit_bps,
+                            response_header_timeout: Duration::from_secs(debrid_timeout_secs),
+                            refresh_resume,
+                            ..HttpEngineConfig::default()
+                        },
+                        cancel_rx.clone(),
+                        Some(prog_tx),
+                    )
+                    .await;
+                    let _ = forwarder.await;
+
+                    match http_res {
+                        Ok(_) => Ok(()),
+                        Err(HttpEngineError::Paused) => {
+                            Err((DownloadStatus::Paused, "PAUSED", String::new()))
+                        }
+                        Err(HttpEngineError::PermanentHttp {
+                            status: 404,
+                            reason,
+                            downloaded_zero: true,
+                        }) => Err((
+                            DownloadStatus::Failed,
+                            "ONE_TIME_LINK_404",
+                            format!("HTTP 404: {reason}"),
+                        )),
+                        Err(HttpEngineError::PermanentHttp {
+                            status: 410,
+                            reason,
+                            downloaded_zero: true,
+                        }) => Err((
+                            DownloadStatus::Failed,
+                            "ONE_TIME_LINK_410",
+                            format!("HTTP 410: {reason}"),
+                        )),
+                        Err(HttpEngineError::PermanentHttp { status, reason, .. }) => Err((
+                            DownloadStatus::Failed,
+                            "HTTP_PERMANENT",
+                            format!("HTTP {status}: {reason}"),
+                        )),
+                        Err(HttpEngineError::RefreshContentMismatch { reason }) => {
+                            Err((DownloadStatus::NeedsRefresh, "REFRESH_MISMATCH", reason))
+                        }
+                        Err(HttpEngineError::BlockedOrExpired { status, reason }) => {
+                            if rec.downloaded_bytes == 0
+                                && resolve_verified_tool(&db_arc, "yt-dlp").is_ok()
+                                && resolve_verified_tool(&db_arc, "deno").is_ok()
+                                && resolve_verified_tool(&db_arc, "ffmpeg").is_ok()
+                            {
+                                execute_yt_dlp_worker(
+                                    &app_handle,
+                                    &db_arc,
+                                    &rec,
+                                    &cookies,
+                                    Some("chrome".to_string()),
+                                    &mut cancel_rx,
+                                )
+                                .await
+                            } else {
+                                Err((
+                                    DownloadStatus::NeedsRefresh,
+                                    "HTTP_BLOCKED",
+                                    format!("HTTP {status}: {reason}"),
+                                ))
+                            }
+                        }
+                        Err(err) => Err((DownloadStatus::Failed, "HTTP_ERROR", err.to_string())),
+                    }
                 }
             }
             EngineRoute::YtDlp => {
@@ -4306,6 +4707,7 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
         }
         IpcRequest::EnqueueDownload {
             url,
+            audio_url,
             page_url,
             title,
             filename,
@@ -4318,6 +4720,12 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
             one_click,
         } => {
             let state = app_handle.state::<AppState>();
+            let clean_filename = derive_meta_media_filename(&url, page_url.as_deref(), filename);
+            let plan_headers: BTreeMap<String, String> = headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             let (record_res, should_autostart) = {
                 let Ok(mut db_guard) = state.db.lock() else {
                     return IpcResponse::Error {
@@ -4332,7 +4740,7 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
                         url,
                         page_url,
                         title,
-                        filename,
+                        filename: clean_filename,
                         source_kind,
                         queue_id: None,
                         format_preset,
@@ -4348,6 +4756,24 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
             match record_res {
                 Ok(inserted) => {
                     let dl_id = inserted.download.id;
+                    if let Some(aud) = audio_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if validate_download_url(aud).is_ok() {
+                            if let Ok(mut plans) = state.fast_video_plans.lock() {
+                                plans.insert(
+                                    dl_id,
+                                    FastVideoPlan {
+                                        video_url: inserted.download.url.clone(),
+                                        audio_url: Some(aud.to_string()),
+                                        headers: plan_headers,
+                                    },
+                                );
+                            }
+                        }
+                    }
                     let _ = app_handle.emit("hmdm://downloads-changed", dl_id);
                     if should_autostart {
                         spawn_download_job(&app_handle, dl_id, cookies);
@@ -4373,6 +4799,104 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
                         download_id: dl_id,
                         filename: inserted.download.filename,
                         source_kind: inserted.download.source_kind,
+                    }
+                }
+                Err(err) => IpcResponse::Error { message: err },
+            }
+        }
+        IpcRequest::SaveBlobChunk {
+            transfer_id,
+            seq,
+            is_last,
+            data_base64,
+            filename,
+            mime_type,
+            page_url,
+            title,
+            category_hint,
+        } => {
+            let state = app_handle.state::<AppState>();
+            let db_arc = Arc::clone(&state.db);
+            let transfers_arc = Arc::clone(&state.blob_transfers);
+            let params = BlobChunkParams {
+                transfer_id,
+                seq,
+                is_last,
+                data_base64,
+                filename,
+                mime_type,
+                page_url,
+                title,
+                category_hint,
+            };
+            let outcome = tokio::task::spawn_blocking(move || {
+                process_blob_chunk(&db_arc, &transfers_arc, None, params)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+
+            match outcome {
+                Ok(BlobChunkOutcome::Ack {
+                    transfer_id,
+                    seq,
+                    received_bytes,
+                }) => IpcResponse::BlobChunkAck {
+                    transfer_id,
+                    seq,
+                    received_bytes,
+                },
+                Ok(BlobChunkOutcome::Completed { download }) => {
+                    let dl_id = download.id;
+                    let _ = app_handle.emit("hmdm://downloads-changed", dl_id);
+                    if let Ok(db) = state.db.lock() {
+                        notify_completion(&app_handle, &db, &download);
+                        let av_enabled = is_av_scan_enabled(&db);
+                        if av_enabled {
+                            let _ = db.update_av_scan_result(dl_id, "pending", None);
+                            let _ = app_handle.emit(
+                                "hmdm://av-scan-updated",
+                                AvScanUpdatedPayload {
+                                    download_id: dl_id,
+                                    status: "pending".to_string(),
+                                    detail: None,
+                                },
+                            );
+                            let scan_app = app_handle.clone();
+                            let scan_db = Arc::clone(&state.db);
+                            let scan_path = PathBuf::from(&download.save_path);
+                            tauri::async_runtime::spawn(async move {
+                                let res = scan_file_with_defender(&scan_path).await;
+                                let (status_str, detail) = match res {
+                                    AvScanOutcome::Clean => ("clean", None),
+                                    AvScanOutcome::ThreatDetected { detail } => {
+                                        ("threat_detected", Some(detail))
+                                    }
+                                    AvScanOutcome::Skipped { reason } => ("skipped", Some(reason)),
+                                    AvScanOutcome::Error { detail } => ("error", Some(detail)),
+                                };
+                                if let Ok(guard) = scan_db.lock() {
+                                    let _ = guard.update_av_scan_result(
+                                        dl_id,
+                                        status_str,
+                                        detail.as_deref(),
+                                    );
+                                }
+                                let _ = scan_app.emit(
+                                    "hmdm://av-scan-updated",
+                                    AvScanUpdatedPayload {
+                                        download_id: dl_id,
+                                        status: status_str.to_string(),
+                                        detail,
+                                    },
+                                );
+                            });
+                        }
+                    }
+                    IpcResponse::DownloadAccepted {
+                        download_id: dl_id,
+                        filename: download.filename,
+                        source_kind: download.source_kind,
                     }
                 }
                 Err(err) => IpcResponse::Error { message: err },
@@ -4752,6 +5276,7 @@ pub fn run() {
         refresh_resume_ids: Arc::new(Mutex::new(HashSet::new())),
         manual_stopped_queues: Arc::new(Mutex::new(HashSet::new())),
         next_media_job_id: AtomicU64::new(1),
+        blob_transfers: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let app = tauri::Builder::default()
@@ -5317,5 +5842,150 @@ mod tests {
         // Tiny screen clamps cleanly to origin + margin
         let (x3, y3) = compute_mini_window_position(0.0, 0.0, 300.0, 120.0, 360.0, 134.0, 18.0);
         assert_eq!((x3, y3), (18.0, 18.0));
+    }
+
+    #[test]
+    fn images_category_and_meta_filename_helpers_work() {
+        assert_eq!(category_subfolder_name("images"), Some("Images"));
+        assert_eq!(
+            normalize_db_category_id(Some("IMAGES")).as_deref(),
+            Some("images")
+        );
+        for ext in [
+            "jpg", "jpeg", "png", "webp", "gif", "avif", "bmp", "svg", "heic",
+        ] {
+            assert_eq!(
+                infer_category_id(&format!("photo.{ext}")).as_deref(),
+                Some("images")
+            );
+        }
+        assert_eq!(
+            derive_meta_media_filename(
+                "https://instagram.fcai19-7.fna.fbcdn.net/o1/v/t2/f2/m78/AQO48aPyrFGeqnwZrnlYF_wK_x23VBCeDIZrWxO5Ne0tBImjV6q1c.mp4",
+                Some("https://www.instagram.com/stories/marwan.y.mohamed/4057258133773387296/"),
+                None,
+            )
+            .as_deref(),
+            Some("instagram_marwan.y.mohamed_4057258133773387296.mp4")
+        );
+        assert_eq!(
+            derive_meta_media_filename(
+                "https://cdn.example.com/file.mp4",
+                Some("https://www.instagram.com/stories/u/1/"),
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn process_blob_chunk_writes_multi_chunk_file_applies_motw_and_records_completed_row() {
+        let dir = std::env::temp_dir().join(format!("hmdm_blob_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let db = Arc::new(Mutex::new(Database::open_in_memory().expect("db")));
+        let transfers = Arc::new(Mutex::new(HashMap::new()));
+
+        // Chunk 0: "Hello " -> "SGVsbG8g", Chunk 1: "HMDM!" -> "SE1ETSE="
+        let ack = process_blob_chunk(
+            &db,
+            &transfers,
+            Some(&dir),
+            BlobChunkParams {
+                transfer_id: "tx_test_01".to_string(),
+                seq: 0,
+                is_last: false,
+                data_base64: "SGVsbG8g".to_string(),
+                filename: Some("story_photo.jpg".to_string()),
+                mime_type: Some("image/jpeg".to_string()),
+                page_url: Some("https://web.whatsapp.com/".to_string()),
+                title: Some("WhatsApp".to_string()),
+                category_hint: Some("images".to_string()),
+            },
+        )
+        .expect("chunk 0 ack");
+        assert!(matches!(
+            ack,
+            BlobChunkOutcome::Ack {
+                seq: 0,
+                received_bytes: 6,
+                ..
+            }
+        ));
+
+        let done = process_blob_chunk(
+            &db,
+            &transfers,
+            Some(&dir),
+            BlobChunkParams {
+                transfer_id: "tx_test_01".to_string(),
+                seq: 1,
+                is_last: true,
+                data_base64: "SE1ETSE=".to_string(),
+                filename: Some("story_photo.jpg".to_string()),
+                mime_type: Some("image/jpeg".to_string()),
+                page_url: Some("https://web.whatsapp.com/".to_string()),
+                title: Some("WhatsApp".to_string()),
+                category_hint: Some("images".to_string()),
+            },
+        )
+        .expect("chunk 1 complete");
+
+        match done {
+            BlobChunkOutcome::Completed { download } => {
+                assert_eq!(download.status, DownloadStatus::Completed);
+                assert_eq!(download.category_id.as_deref(), Some("images"));
+                assert_eq!(download.downloaded_bytes, 11);
+                assert_eq!(download.total_bytes, Some(11));
+                let saved = PathBuf::from(&download.save_path);
+                assert_eq!(std::fs::read(&saved).unwrap(), b"Hello HMDM!");
+                let motw = core_engine::motw::read_mark_of_the_web(&saved)
+                    .expect("read motw")
+                    .unwrap_or_default();
+                assert!(motw.contains("ZoneId=3"), "expected ZoneId=3, got: {motw}");
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+
+        // Invalid transfer_id rejected
+        assert!(process_blob_chunk(
+            &db,
+            &transfers,
+            Some(&dir),
+            BlobChunkParams {
+                transfer_id: "../evil".to_string(),
+                seq: 0,
+                is_last: true,
+                data_base64: "SGk=".to_string(),
+                filename: None,
+                mime_type: None,
+                page_url: None,
+                title: None,
+                category_hint: None,
+            },
+        )
+        .is_err());
+
+        // Out-of-order seq rejected cleanly
+        assert!(process_blob_chunk(
+            &db,
+            &transfers,
+            Some(&dir),
+            BlobChunkParams {
+                transfer_id: "tx_ooo".to_string(),
+                seq: 2,
+                is_last: true,
+                data_base64: "SGk=".to_string(),
+                filename: None,
+                mime_type: None,
+                page_url: None,
+                title: None,
+                category_hint: None,
+            },
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

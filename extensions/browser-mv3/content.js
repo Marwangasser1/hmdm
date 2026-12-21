@@ -12,10 +12,15 @@
   const STRINGS = {
     en: {
       download: 'Download with HMDM',
+      downloadImage: 'Download Image with HMDM',
       sending: 'Sending...',
       queued: 'Started in HMDM ✓',
+      savedInHmdm: 'Saved in HMDM ✓',
+      savedImageInHmdm: 'Image saved in HMDM ✓',
       savedLocal: 'Saved video ✓',
+      savedImageLocal: 'Saved image ✓',
       encryptedFallback: 'Play video fully and retry',
+      failedImage: 'Could not save image',
       encryptedInTabHint: 'Encrypted web video — click Download to save directly in tab.',
       drmBlocked: 'DRM Protected (Cannot Download)',
       failed: 'Open HMDM desktop app first',
@@ -35,10 +40,15 @@
     },
     ar: {
       download: 'تحميل عبر HMDM',
+      downloadImage: 'تحميل الصورة عبر HMDM',
       sending: 'جاري الإرسال...',
       queued: 'بدأ التحميل ✓',
+      savedInHmdm: 'تم الحفظ في HMDM ✓',
+      savedImageInHmdm: 'تم حفظ الصورة في HMDM ✓',
       savedLocal: 'تم حفظ الفيديو ✓',
+      savedImageLocal: 'تم حفظ الصورة ✓',
       encryptedFallback: 'شغّل الفيديو بالكامل وحاول تاني',
+      failedImage: 'تعذر حفظ الصورة',
       encryptedInTabHint: 'فيديو ويب مشفّر — اضغط تحميل لحفظه مباشرة من التبويب.',
       drmBlocked: 'محمي DRM (غير مدعوم)',
       failed: 'شغّل برنامج HMDM أولاً',
@@ -84,6 +94,8 @@
   let openAppBtn = null;
 
   let activeVideo = null;
+  let activeImage = null;
+  let activeMediaKind = 'video';
   let hideTimeout = null;
   let playHideTimeout = null;
   let resetStatusTimeout = null;
@@ -115,9 +127,17 @@
     return false;
   }
 
-  function videoIdentityKey(video) {
-    const src = video && video.currentSrc ? video.currentSrc : '';
+  function mediaIdentityKey(el, kind) {
+    if (!el) return location.href;
+    if (kind === 'image') {
+      return `img|${location.href}|${el.currentSrc || el.src || ''}`;
+    }
+    const src = el.currentSrc || el.src || '';
     return `${location.href}|${src}`;
+  }
+
+  function videoIdentityKey(video) {
+    return mediaIdentityKey(video, 'video');
   }
 
   function closeFloatingPanels() {
@@ -193,6 +213,7 @@
 
     pillBtn.style.color = p.text;
     if (qualityBtn) {
+      qualityBtn.style.display = activeMediaKind === 'image' ? 'none' : 'inline-flex';
       qualityBtn.style.color = p.muted;
       qualityBtn.style.borderInlineStartColor = p.divider;
       qualityBtn.title = dict.qualitiesTip;
@@ -212,7 +233,9 @@
     const dot = pillBtn.querySelector('[data-hmdm-dot]');
     if (dot && !busy) dot.style.background = p.accentFg;
     const label = pillBtn.querySelector('[data-hmdm-label]');
-    if (label && !busy) label.textContent = dict.download;
+    if (label && !busy) {
+      label.textContent = activeMediaKind === 'image' ? dict.downloadImage : dict.download;
+    }
 
     if (qualityPanel) {
       qualityPanel.style.background = p.bg;
@@ -542,7 +565,9 @@
       e.preventDefault();
       e.stopPropagation();
       closeBtn.blur();
-      if (activeVideo) {
+      if (activeMediaKind === 'image' && activeImage) {
+        dismissedForKey = mediaIdentityKey(activeImage, 'image');
+      } else if (activeVideo) {
         dismissedForKey = videoIdentityKey(activeVideo);
       } else {
         dismissedForKey = location.href;
@@ -633,31 +658,93 @@
     );
   }
 
-  function positionForVideo(video) {
+  function isImageElementCircular(img, rect) {
+    try {
+      const style = window.getComputedStyle(img);
+      const br = String(style.borderRadius || '');
+      if (br.includes('50%') || br.includes('9999px')) return true;
+      const numeric = parseFloat(br);
+      if (Number.isFinite(numeric) && rect.width > 0 && rect.height > 0) {
+        const minDim = Math.min(rect.width, rect.height);
+        if (numeric >= minDim / 2 - 2) return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function resolveBestImageUrl(img) {
+    if (!img) return '';
+    const rules = globalThis.HmdmMediaRules;
+    const fallback = img.currentSrc || img.src || img.getAttribute('src') || '';
+    const srcset = img.getAttribute('srcset') || img.srcset || '';
+    if (rules && typeof rules.pickBestImageSrcFromSrcset === 'function') {
+      return rules.pickBestImageSrcFromSrcset(srcset, fallback);
+    }
+    return fallback;
+  }
+
+  function isImageEligible(img) {
+    if (!img || !img.isConnected) return false;
+    const rect = img.getBoundingClientRect();
+    if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) {
+      return false;
+    }
+    const src = resolveBestImageUrl(img);
+    const metrics = {
+      src,
+      width: rect.width,
+      height: rect.height,
+      naturalWidth: img.naturalWidth || 0,
+      naturalHeight: img.naturalHeight || 0,
+      isCircular: isImageElementCircular(img, rect),
+    };
+    const rules = globalThis.HmdmMediaRules;
+    if (rules && typeof rules.isEligibleMediaImage === 'function') {
+      return rules.isEligibleMediaImage(metrics);
+    }
+    return metrics.width >= 200 && metrics.height >= 200 && metrics.naturalWidth >= 250 && metrics.naturalHeight >= 250;
+  }
+
+  function positionForTarget(el, kind) {
     syncSpaNavigation();
-    if (isCurrentSiteHidden() || !isVideoEligible(video)) {
+    const eligible = kind === 'image' ? isImageEligible(el) : isVideoEligible(el);
+    if (isCurrentSiteHidden() || !eligible) {
       hidePopoverSafe();
       return;
     }
-    const key = videoIdentityKey(video);
+    const key = mediaIdentityKey(el, kind);
     if (dismissedForKey === key) {
       hidePopoverSafe();
       return;
     }
 
+    activeMediaKind = kind;
+    if (kind === 'image') {
+      activeImage = el;
+      activeVideo = null;
+    } else {
+      activeVideo = el;
+      activeImage = null;
+    }
+
     ensureOverlay();
+    applyPillThemeAndText();
     const mountTarget = document.fullscreenElement || document.documentElement || document.body;
     if (mountTarget && hostEl && hostEl.parentElement !== mountTarget) {
       mountTarget.appendChild(hostEl);
     }
 
-    const rect = video.getBoundingClientRect();
-    const barWidth = capsuleEl ? Math.max(capsuleEl.offsetWidth || 240, 226) : 240;
+    const rect = el.getBoundingClientRect();
+    const barWidth = capsuleEl ? Math.max(capsuleEl.offsetWidth || 220, 190) : 220;
     const top = Math.max(8, Math.min(window.innerHeight - 44, rect.top + 10));
     const left = Math.max(8, Math.min(window.innerWidth - barWidth - 10, rect.right - barWidth - 10));
     pillWrap.style.top = `${Math.round(top)}px`;
     pillWrap.style.left = `${Math.round(left)}px`;
     showPopoverSafe();
+  }
+
+  function positionForVideo(video) {
+    positionForTarget(video, 'video');
   }
 
   function setStatusMessage(text, tone) {
@@ -672,7 +759,8 @@
     }
   }
 
-  const MAX_IN_TAB_BLOB_BYTES = 512 * 1024 * 1024;
+  const MAX_IN_TAB_BLOB_BYTES = 256 * 1024 * 1024;
+  const BLOB_CHUNK_BYTES = 512 * 1024;
 
   function resolveVideoSourceUrl(video) {
     if (!video) return '';
@@ -706,30 +794,116 @@
     setTimeout(() => URL.revokeObjectURL(saveUrl), 60000);
   }
 
-  function triggerDirectAnchorDownload(url, filename) {
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    link.rel = 'noopener';
-    link.style.display = 'none';
-    const parent = document.body || document.documentElement;
-    if (parent) parent.appendChild(link);
-    link.click();
-    if (link.parentNode) link.parentNode.removeChild(link);
+  function arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const sliceSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += sliceSize) {
+      const sub = bytes.subarray(i, Math.min(i + sliceSize, bytes.length));
+      binary += String.fromCharCode.apply(null, sub);
+    }
+    return btoa(binary);
   }
 
-  function makeLocalFilename(mimeType) {
+  async function sendBlobToHmdm(blob, filename, mimeType, categoryHint) {
+    if (!blob || blob.size === 0) return { ok: false };
+    if (blob.size > MAX_IN_TAB_BLOB_BYTES) {
+      triggerBlobDownload(blob, filename);
+      return { ok: true, savedLocally: true, filename };
+    }
+
+    const transferId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    const totalChunks = Math.max(1, Math.ceil(blob.size / BLOB_CHUNK_BYTES));
+
+    for (let seq = 0; seq < totalChunks; seq += 1) {
+      const start = seq * BLOB_CHUNK_BYTES;
+      const end = Math.min(start + BLOB_CHUNK_BYTES, blob.size);
+      const chunkBuf = await blob.slice(start, end).arrayBuffer();
+      const dataBase64 = arrayBufferToBase64(chunkBuf);
+      const isLast = seq === totalChunks - 1;
+
+      const reply = await new Promise((resolve) => {
+        try {
+          chrome.runtime.sendMessage(
+            {
+              action: 'save_blob_chunk',
+              transfer_id: transferId,
+              seq,
+              is_last: isLast,
+              data_base64: dataBase64,
+              filename,
+              mime_type: mimeType || blob.type || '',
+              page_url: location.href,
+              title: document.title || '',
+              category_hint: categoryHint || null,
+            },
+            (res) => {
+              if (chrome.runtime.lastError) {
+                resolve({ ok: false, error: chrome.runtime.lastError.message, bridgeDown: true });
+              } else {
+                resolve(res || { ok: false, bridgeDown: true });
+              }
+            }
+          );
+        } catch (err) {
+          resolve({ ok: false, error: String(err), bridgeDown: true });
+        }
+      });
+
+      if (!reply || !reply.ok || (reply.response && reply.response.type === 'error')) {
+        // Only fall back to browser download when HMDM desktop bridge itself is unreachable.
+        const errText = String((reply && (reply.error || reply.response?.message)) || '').toLowerCase();
+        const unreachable =
+          Boolean(reply?.bridgeDown) ||
+          errText.includes('disconnected') ||
+          errText.includes('failed to open') ||
+          errText.includes('timed out') ||
+          errText.includes('receiving end does not exist') ||
+          errText.includes('message port closed');
+        if (unreachable && seq === 0) {
+          triggerBlobDownload(blob, filename);
+          return { ok: true, savedLocally: true, filename };
+        }
+        return { ok: false, error: (reply && (reply.error || reply.response?.message)) || 'Failed to save to HMDM' };
+      }
+
+      if (isLast && reply.response && reply.response.type === 'download_accepted') {
+        return { ok: true, savedInHmdm: true, filename: reply.response.filename || filename };
+      }
+    }
+
+    return { ok: false, error: 'Transfer did not complete' };
+  }
+
+  function makeLocalFilename(mimeType, mediaKind) {
+    const kind = mediaKind === 'image' ? 'image' : 'video';
     const rules = globalThis.HmdmMediaRules;
-    if (rules && typeof rules.buildLocalVideoFilename === 'function') {
+    if (rules && typeof rules.buildLocalMediaFilename === 'function') {
+      return rules.buildLocalMediaFilename(document.title || '', location.hostname || '', mimeType, kind, new Date());
+    }
+    if (rules && typeof rules.buildLocalVideoFilename === 'function' && kind === 'video') {
       return rules.buildLocalVideoFilename(document.title || '', location.hostname || '', mimeType, new Date());
     }
-    return `video_${Date.now()}.mp4`;
+    return `${kind}_${Date.now()}${kind === 'image' ? '.jpg' : '.mp4'}`;
   }
 
-  async function tryInTabDirectSave(url) {
+  async function tryInTabDirectSave(url, mediaKind) {
     if (!url || typeof url !== 'string') return { ok: false };
+    const rules = globalThis.HmdmMediaRules;
+    const isSw = Boolean(
+      rules && typeof rules.isEncryptedSwMediaUrl === 'function' && rules.isEncryptedSwMediaUrl(url)
+    );
+    const kind = mediaKind === 'image' ? 'image' : 'video';
     try {
-      const resp = await fetch(url, { credentials: 'include' });
+      let resp = await fetch(
+        url,
+        isSw
+          ? { credentials: 'include', headers: { Range: 'bytes=0-' } }
+          : { credentials: 'include' }
+      );
+      if (isSw && (resp.status === 400 || resp.status === 405)) {
+        resp = await fetch(url, { credentials: 'include' });
+      }
       if (!resp.ok) return { ok: false };
 
       const contentType = (resp.headers.get('content-type') || '').toLowerCase();
@@ -742,12 +916,13 @@
           return { ok: false };
         }
         const firstBuf = await resp.arrayBuffer();
+        if (firstBuf.byteLength === 0) return { ok: false };
         const parts = [firstBuf];
-        let nextOffset = firstCr.end + 1;
+        let nextOffset = Math.max(firstCr.end + 1, firstCr.start + firstBuf.byteLength);
         const total = firstCr.total;
         let iterations = 0;
 
-        while (total !== null && nextOffset < total) {
+        while (total === null || nextOffset < total) {
           iterations += 1;
           if (iterations > 1024) return { ok: false };
 
@@ -755,6 +930,9 @@
             credentials: 'include',
             headers: { Range: `bytes=${nextOffset}-` },
           });
+          if (chunkResp.status === 416) {
+            break;
+          }
           if (chunkResp.status === 200) {
             finalBlob = await chunkResp.blob();
             break;
@@ -762,15 +940,19 @@
           if (chunkResp.status !== 206) return { ok: false };
           const chunkCr = parseContentRange(chunkResp.headers.get('content-range'));
           const buf = await chunkResp.arrayBuffer();
-          if (!chunkCr || chunkCr.end < nextOffset || buf.byteLength === 0) {
-            return { ok: false };
+          if (buf.byteLength === 0) {
+            break;
           }
           parts.push(buf);
-          nextOffset = Math.max(chunkCr.end + 1, nextOffset + buf.byteLength);
+          nextOffset = chunkCr
+            ? Math.max(chunkCr.end + 1, nextOffset + buf.byteLength)
+            : nextOffset + buf.byteLength;
         }
 
         if (!finalBlob) {
-          finalBlob = new Blob(parts, { type: contentType.split(';')[0] || 'video/mp4' });
+          finalBlob = new Blob(parts, {
+            type: contentType.split(';')[0] || (kind === 'image' ? 'image/jpeg' : 'video/mp4'),
+          });
         }
       } else {
         finalBlob = await resp.blob();
@@ -780,12 +962,37 @@
       const finalType = (finalBlob.type || contentType || '').toLowerCase();
       if (finalType.startsWith('text/html')) return { ok: false };
 
-      const filename = makeLocalFilename(finalType || 'video/mp4');
-      triggerBlobDownload(finalBlob, filename);
-      return { ok: true, filename };
+      const filename = makeLocalFilename(
+        finalType || (kind === 'image' ? 'image/jpeg' : 'video/mp4'),
+        kind
+      );
+      return { ok: true, blob: finalBlob, filename, mimeType: finalType };
     } catch (_) {
       return { ok: false };
     }
+  }
+
+  function canvasToImageBlob(img) {
+    return new Promise((resolve) => {
+      try {
+        if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+          resolve(null);
+          return;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = img.naturalWidth;
+        canvas.height = img.naturalHeight;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+        canvas.toBlob((blob) => resolve(blob || null), 'image/jpeg', 0.95);
+      } catch (_) {
+        resolve(null);
+      }
+    });
   }
 
   function findSaveCandidateVideo() {
@@ -806,14 +1013,36 @@
     return candidates[0] || null;
   }
 
+  function findSaveCandidateImage(explicitUrl) {
+    if (activeImage && isImageEligible(activeImage)) {
+      return activeImage;
+    }
+    const imgs = Array.from(document.querySelectorAll('img')).filter((img) => {
+      const u = resolveBestImageUrl(img);
+      if (explicitUrl && (u === explicitUrl || img.currentSrc === explicitUrl || img.src === explicitUrl)) {
+        return true;
+      }
+      return isImageEligible(img);
+    });
+    imgs.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      return rb.width * rb.height - ra.width * ra.height;
+    });
+    return imgs[0] || null;
+  }
+
   async function saveVideoFromTabContext(targetVideo, explicitUrl) {
     const rules = globalThis.HmdmMediaRules;
-    const videoSrc = resolveVideoSourceUrl(targetVideo);
+    const liveVideo = targetVideo || findSaveCandidateVideo();
+    const videoSrc = resolveVideoSourceUrl(liveVideo);
     const candidateUrl = videoSrc || explicitUrl || '';
 
     if (candidateUrl.startsWith('blob:')) {
-      const saved = await tryInTabDirectSave(candidateUrl);
-      if (saved.ok) return saved;
+      const saved = await tryInTabDirectSave(candidateUrl, 'video');
+      if (saved.ok) {
+        return await sendBlobToHmdm(saved.blob, saved.filename, saved.mimeType, 'video');
+      }
     }
 
     const swCandidate =
@@ -826,14 +1055,79 @@
         : '';
 
     if (swCandidate) {
-      const fetched = await tryInTabDirectSave(swCandidate);
-      if (fetched.ok) return fetched;
-      const fallbackName = makeLocalFilename('video/mp4');
-      triggerDirectAnchorDownload(swCandidate, fallbackName);
-      return { ok: true, filename: fallbackName };
+      const fetched = await tryInTabDirectSave(swCandidate, 'video');
+      if (fetched.ok) {
+        return await sendBlobToHmdm(fetched.blob, fetched.filename, fetched.mimeType, 'video');
+      }
     }
 
     return { ok: false };
+  }
+
+  async function saveImageFromTabContext(targetImg, explicitUrl) {
+    const rules = globalThis.HmdmMediaRules;
+    const imgEl = targetImg || findSaveCandidateImage(explicitUrl);
+    const bestUrl = resolveBestImageUrl(imgEl) || explicitUrl || '';
+    if (!bestUrl) return { ok: false };
+
+    let fetched = await tryInTabDirectSave(bestUrl, 'image');
+    if (!fetched.ok && imgEl) {
+      const canvasBlob = await canvasToImageBlob(imgEl);
+      if (canvasBlob && canvasBlob.size > 0) {
+        fetched = {
+          ok: true,
+          blob: canvasBlob,
+          filename: makeLocalFilename('image/jpeg', 'image'),
+          mimeType: 'image/jpeg',
+        };
+      }
+    }
+    if (!fetched.ok) return { ok: false };
+
+    const smartName =
+      rules && typeof rules.buildSmartMediaFilename === 'function'
+        ? rules.buildSmartMediaFilename(
+            location.href,
+            document.title || '',
+            bestUrl,
+            fetched.mimeType || 'image/jpeg',
+            'image',
+            new Date()
+          )
+        : fetched.filename;
+    return await sendBlobToHmdm(fetched.blob, smartName, fetched.mimeType, 'images');
+  }
+
+  function collectVisibleImages() {
+    const rules = globalThis.HmdmMediaRules;
+    const seen = new Set();
+    const out = [];
+    const imgs = Array.from(document.querySelectorAll('img')).filter(isImageEligible);
+    imgs.sort((a, b) => {
+      const ra = a.getBoundingClientRect();
+      const rb = b.getBoundingClientRect();
+      return rb.width * rb.height - ra.width * ra.height;
+    });
+
+    for (const img of imgs) {
+      if (out.length >= 8) break;
+      const url = resolveBestImageUrl(img);
+      if (!url || seen.has(url)) continue;
+      seen.add(url);
+      const rect = img.getBoundingClientRect();
+      const filename =
+        rules && typeof rules.buildSmartMediaFilename === 'function'
+          ? rules.buildSmartMediaFilename(location.href, document.title || '', url, '', 'image', new Date())
+          : makeLocalFilename('image/jpeg', 'image');
+      out.push({
+        url,
+        filename,
+        alt: String(img.alt || '').trim().slice(0, 80),
+        width: Math.round(img.naturalWidth || rect.width),
+        height: Math.round(img.naturalHeight || rect.height),
+      });
+    }
+    return out;
   }
 
   function renderQualityNotice(message, tone) {
@@ -907,6 +1201,7 @@
     return {
       kind: 'http',
       url: targetUrl,
+      audioUrl: playableExternal?.audioUrl || null,
       sourceKind,
       headers: playableExternal?.headers || playable?.headers || {},
       subtitles: playableExternal?.subtitles || playable?.subtitles || tabInfo?.subtitles || [],
@@ -1038,12 +1333,89 @@
 
     const opts = options && typeof options === 'object' ? options : {};
     const dict = STRINGS[uiLang] || STRINGS.en;
+    const rules = globalThis.HmdmMediaRules;
+    const targetKind = activeMediaKind;
     const targetVideo = activeVideo;
+    const targetImage = activeImage;
     setStatusMessage(dict.sending, 'info');
 
     let succeeded = false;
     try {
+      if (!opts.url && targetKind === 'image' && targetImage) {
+        const bestImgUrl = resolveBestImageUrl(targetImage);
+        const isBlobOrData = bestImgUrl.startsWith('blob:') || bestImgUrl.startsWith('data:');
+        const isEncryptedHost = Boolean(
+          rules && typeof rules.isEncryptedWebAppHost === 'function' && rules.isEncryptedWebAppHost(location.hostname)
+        );
+        const isSw = Boolean(
+          rules && typeof rules.isEncryptedSwMediaUrl === 'function' && rules.isEncryptedSwMediaUrl(bestImgUrl)
+        );
+
+        if (isBlobOrData || isSw || isEncryptedHost || !bestImgUrl.startsWith('http')) {
+          const savedImg = await saveImageFromTabContext(targetImage, bestImgUrl);
+          if (savedImg.ok) {
+            succeeded = true;
+            downloadedForKey = mediaIdentityKey(targetImage, 'image');
+            setStatusMessage(savedImg.savedInHmdm ? dict.savedImageInHmdm : dict.savedImageLocal, 'done');
+            resetStatusTimeout = setTimeout(() => {
+              busy = false;
+              applyPillThemeAndText();
+              if (!helpOpen && !qualityOpen) hidePopoverSafe();
+            }, 1400);
+            return;
+          }
+          setStatusMessage(dict.failedImage, 'error');
+          resetStatusTimeout = setTimeout(() => {
+            busy = false;
+            applyPillThemeAndText();
+          }, 2600);
+          return;
+        }
+
+        const smartImgName =
+          rules && typeof rules.buildSmartMediaFilename === 'function'
+            ? rules.buildSmartMediaFilename(location.href, document.title || '', bestImgUrl, '', 'image', new Date())
+            : makeLocalFilename('image/jpeg', 'image');
+        const imgRes = await new Promise((resolve) => {
+          chrome.runtime.sendMessage(
+            {
+              action: 'download_media',
+              url: bestImgUrl,
+              page_url: window.location.href,
+              title: document.title || '',
+              filename: smartImgName,
+              source_kind: 'direct',
+              headers: { Referer: window.location.href },
+              subtitles: [],
+            },
+            (reply) => {
+              if (chrome.runtime.lastError) {
+                resolve({ ok: false, error: chrome.runtime.lastError.message });
+              } else {
+                resolve(reply || { ok: false });
+              }
+            }
+          );
+        });
+        if (imgRes && imgRes.ok && imgRes.response && imgRes.response.type !== 'error') {
+          succeeded = true;
+          downloadedForKey = mediaIdentityKey(targetImage, 'image');
+          setStatusMessage(dict.savedImageInHmdm, 'done');
+        } else {
+          setStatusMessage(dict.failedImage, 'error');
+        }
+        resetStatusTimeout = setTimeout(() => {
+          busy = false;
+          applyPillThemeAndText();
+          if (succeeded && !helpOpen && !qualityOpen) {
+            hidePopoverSafe();
+          }
+        }, succeeded ? 1400 : 2600);
+        return;
+      }
+
       let targetUrl = opts.url || '';
+      let audioUrl = opts.audioUrl || null;
       let sourceKind = opts.sourceKind !== undefined ? opts.sourceKind : null;
       let headers = opts.headers || {};
       let subtitles = opts.subtitles || [];
@@ -1052,17 +1424,20 @@
         const resolved = await resolveMediaTarget(targetVideo);
 
         if (resolved.kind === 'blob') {
-          const savedBlob = await tryInTabDirectSave(resolved.videoSrc);
+          const savedBlob = await tryInTabDirectSave(resolved.videoSrc, 'video');
           if (savedBlob.ok) {
-            succeeded = true;
-            downloadedForKey = videoIdentityKey(targetVideo);
-            setStatusMessage(dict.savedLocal, 'done');
-            resetStatusTimeout = setTimeout(() => {
-              busy = false;
-              applyPillThemeAndText();
-              if (!helpOpen && !qualityOpen) hidePopoverSafe();
-            }, 1400);
-            return;
+            const uploaded = await sendBlobToHmdm(savedBlob.blob, savedBlob.filename, savedBlob.mimeType, 'video');
+            if (uploaded.ok) {
+              succeeded = true;
+              downloadedForKey = videoIdentityKey(targetVideo);
+              setStatusMessage(uploaded.savedInHmdm ? dict.savedInHmdm : dict.savedLocal, 'done');
+              resetStatusTimeout = setTimeout(() => {
+                busy = false;
+                applyPillThemeAndText();
+                if (!helpOpen && !qualityOpen) hidePopoverSafe();
+              }, 1400);
+              return;
+            }
           }
           // Fall through only if blob fetch failed and HTTP media exists.
           const fallbackTarget = await resolveMediaTarget(null);
@@ -1075,6 +1450,7 @@
             return;
           }
           targetUrl = fallbackTarget.url;
+          audioUrl = fallbackTarget.audioUrl || null;
           sourceKind = fallbackTarget.sourceKind;
           headers = fallbackTarget.headers;
           subtitles = fallbackTarget.subtitles;
@@ -1090,7 +1466,7 @@
           if (savedSw.ok) {
             succeeded = true;
             downloadedForKey = videoIdentityKey(targetVideo);
-            setStatusMessage(dict.savedLocal, 'done');
+            setStatusMessage(savedSw.savedInHmdm ? dict.savedInHmdm : dict.savedLocal, 'done');
             resetStatusTimeout = setTimeout(() => {
               busy = false;
               applyPillThemeAndText();
@@ -1113,10 +1489,28 @@
           return;
         } else {
           targetUrl = resolved.url;
+          audioUrl = resolved.audioUrl || null;
           sourceKind = resolved.sourceKind;
           headers = resolved.headers;
           subtitles = resolved.subtitles;
         }
+      }
+
+      let smartFilename = opts.filename || null;
+      if (
+        !smartFilename &&
+        (targetUrl.includes('fbcdn.net') || targetUrl.includes('cdninstagram.com')) &&
+        rules &&
+        typeof rules.buildSmartMediaFilename === 'function'
+      ) {
+        smartFilename = rules.buildSmartMediaFilename(
+          window.location.href,
+          document.title || '',
+          targetUrl,
+          'video/mp4',
+          'video',
+          new Date()
+        );
       }
 
       const res = await new Promise((resolve) => {
@@ -1124,8 +1518,10 @@
           {
             action: 'download_media',
             url: targetUrl,
+            audio_url: audioUrl,
             page_url: window.location.href,
             title: document.title || '',
+            filename: smartFilename,
             source_kind: sourceKind,
             format_preset: opts.formatPreset || null,
             format_selector: opts.formatSelector || null,
@@ -1167,8 +1563,12 @@
     if (repositionRaf !== null) return;
     repositionRaf = requestAnimationFrame(() => {
       repositionRaf = null;
-      if (pillWrap && pillWrap.style.display !== 'none' && activeVideo) {
-        positionForVideo(activeVideo);
+      if (pillWrap && pillWrap.style.display !== 'none') {
+        if (activeMediaKind === 'image' && activeImage) {
+          positionForTarget(activeImage, 'image');
+        } else if (activeVideo) {
+          positionForTarget(activeVideo, 'video');
+        }
       }
     });
   }
@@ -1227,11 +1627,41 @@
         clearTimeout(hideTimeout);
         hideTimeout = null;
       }
-      activeVideo = hitVideo;
-      positionForVideo(hitVideo);
+      positionForTarget(hitVideo, 'video');
       if (!hitVideo.paused) {
         scheduleInactivityAutoHide(2400);
       }
+      return;
+    }
+
+    // No video under cursor: scan eligible images by bounding rect (pierces transparent overlays like Instagram _aagw).
+    let hitImage = null;
+    let bestImgArea = 0;
+    const images = document.querySelectorAll('img');
+    for (const img of images) {
+      if (!isImageEligible(img)) continue;
+      const rect = img.getBoundingClientRect();
+      if (isPointInRect(x, y, rect)) {
+        const area = rect.width * rect.height;
+        if (area >= bestImgArea) {
+          bestImgArea = area;
+          hitImage = img;
+        }
+      }
+    }
+
+    if (hitImage) {
+      const key = mediaIdentityKey(hitImage, 'image');
+      if (dismissedForKey === key) return;
+      const rect = hitImage.getBoundingClientRect();
+      if (downloadedForKey === key && !isInTopRightCornerZone(x, y, rect)) {
+        return;
+      }
+      if (hideTimeout) {
+        clearTimeout(hideTimeout);
+        hideTimeout = null;
+      }
+      positionForTarget(hitImage, 'image');
     } else if (pillWrap && pillWrap.style.display !== 'none') {
       if (!hideTimeout) {
         hideTimeout = setTimeout(() => {
@@ -1449,6 +1879,34 @@
         return false;
       }
 
+      if (message?.action === 'get_visible_images') {
+        if (window !== window.top) return false;
+        sendResponse({ ok: true, images: collectVisibleImages() });
+        return false;
+      }
+
+      if (message?.action === 'save_in_tab_image') {
+        const candidateImg = findSaveCandidateImage(message.url || '');
+        if (!candidateImg && window !== window.top) {
+          return false;
+        }
+        void (async () => {
+          const res = await saveImageFromTabContext(candidateImg, message.url || '');
+          if (res.ok) {
+            sendResponse({
+              ok: true,
+              savedInHmdm: Boolean(res.savedInHmdm),
+              savedLocally: Boolean(res.savedLocally),
+              filename: res.filename,
+            });
+          } else {
+            const dict = STRINGS[uiLang] || STRINGS.en;
+            sendResponse({ ok: false, error: dict.failedImage });
+          }
+        })();
+        return true;
+      }
+
       if (message?.action !== 'save_in_tab_video') return false;
       const candidate = findSaveCandidateVideo();
       if (!candidate && window !== window.top) {
@@ -1457,7 +1915,12 @@
       void (async () => {
         const res = await saveVideoFromTabContext(candidate, message.url || '');
         if (res.ok) {
-          sendResponse({ ok: true, savedLocally: true, filename: res.filename });
+          sendResponse({
+            ok: true,
+            savedInHmdm: Boolean(res.savedInHmdm),
+            savedLocally: Boolean(res.savedLocally),
+            filename: res.filename,
+          });
         } else {
           const dict = STRINGS[uiLang] || STRINGS.en;
           sendResponse({ ok: false, error: dict.encryptedFallback });

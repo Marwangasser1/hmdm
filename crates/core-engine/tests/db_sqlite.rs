@@ -77,7 +77,14 @@ fn file_backed_db_enables_wal_and_foreign_keys_and_seeds_defaults() {
 
     let categories = db.list_categories().expect("list_categories");
     let names: Vec<_> = categories.iter().map(|c| c.name.as_str()).collect();
-    for expected in ["Video", "Compressed", "Documents", "Music", "Programs"] {
+    for expected in [
+        "Video",
+        "Images",
+        "Compressed",
+        "Documents",
+        "Music",
+        "Programs",
+    ] {
         assert!(
             names.contains(&expected),
             "missing seeded category '{expected}': {names:?}"
@@ -1008,7 +1015,14 @@ fn v02_to_v03_migration_preserves_downloads_segments_and_settings() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 4);
+    assert_eq!(ver, 5);
+    assert!(
+        db.list_categories()
+            .expect("categories")
+            .iter()
+            .any(|c| c.id == "images"),
+        "images category must exist after upgrade"
+    );
 }
 
 #[test]

@@ -82,6 +82,8 @@ pub enum IpcRequest {
     EnqueueDownload {
         url: String,
         #[serde(default)]
+        audio_url: Option<String>,
+        #[serde(default)]
         page_url: Option<String>,
         #[serde(default)]
         title: Option<String>,
@@ -101,6 +103,22 @@ pub enum IpcRequest {
         subtitles: Vec<IpcSubtitle>,
         #[serde(default)]
         one_click: Option<bool>,
+    },
+    SaveBlobChunk {
+        transfer_id: String,
+        seq: u32,
+        is_last: bool,
+        data_base64: String,
+        #[serde(default)]
+        filename: Option<String>,
+        #[serde(default)]
+        mime_type: Option<String>,
+        #[serde(default)]
+        page_url: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        category_hint: Option<String>,
     },
     ProbeMedia {
         url: String,
@@ -149,6 +167,11 @@ pub enum IpcResponse {
     PageLinksAccepted {
         count: usize,
     },
+    BlobChunkAck {
+        transfer_id: String,
+        seq: u32,
+        received_bytes: u64,
+    },
     Error {
         message: String,
     },
@@ -164,8 +187,71 @@ pub enum IpcError {
     FrameTooLarge(usize),
     #[error("Invalid UTF-8 frame: {0}")]
     InvalidUtf8(#[from] std::string::FromUtf8Error),
+    #[error("Invalid base64 payload: {0}")]
+    InvalidBase64(String),
     #[error("Windows security error: {0}")]
     Windows(String),
+}
+
+/// Zero-dependency RFC-4648 base64 decoder with strict character and padding validation.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, IpcError> {
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(IpcError::InvalidBase64(
+            "length must be a multiple of 4".to_string(),
+        ));
+    }
+    let decode_val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (quads, _) = bytes.as_chunks::<4>();
+    let total_quads = quads.len();
+    for (qi, chunk) in quads.iter().enumerate() {
+        let is_last = qi + 1 == total_quads;
+        let pad_count = chunk.iter().filter(|&&b| b == b'=').count();
+        if pad_count > 0 && !is_last {
+            return Err(IpcError::InvalidBase64(
+                "padding '=' only allowed in final quartet".to_string(),
+            ));
+        }
+        if pad_count > 2 {
+            return Err(IpcError::InvalidBase64("excessive padding".to_string()));
+        }
+        if pad_count == 1 && chunk[3] != b'=' {
+            return Err(IpcError::InvalidBase64("misplaced padding".to_string()));
+        }
+        if pad_count == 2 && (chunk[2] != b'=' || chunk[3] != b'=') {
+            return Err(IpcError::InvalidBase64("misplaced padding".to_string()));
+        }
+        let v0 = decode_val(chunk[0])
+            .ok_or_else(|| IpcError::InvalidBase64("invalid base64 character".to_string()))?;
+        let v1 = decode_val(chunk[1])
+            .ok_or_else(|| IpcError::InvalidBase64("invalid base64 character".to_string()))?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if chunk[2] != b'=' {
+            let v2 = decode_val(chunk[2])
+                .ok_or_else(|| IpcError::InvalidBase64("invalid base64 character".to_string()))?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if chunk[3] != b'=' {
+                let v3 = decode_val(chunk[3]).ok_or_else(|| {
+                    IpcError::InvalidBase64("invalid base64 character".to_string())
+                })?;
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn serialize_frame_bytes<T: Serialize>(value: &T) -> Result<([u8; 4], Vec<u8>), IpcError> {
@@ -469,7 +555,7 @@ mod tests {
             read_frame(&mut Cursor::new(lrbuf)).expect("read links_resp");
         assert_eq!(lrdecoded, Some(links_resp));
 
-        // Legacy EnqueueDownload JSON without `format_selector` still deserializes.
+        // Legacy EnqueueDownload JSON without `format_selector` or `audio_url` still deserializes.
         let legacy: IpcRequest = serde_json::from_str(
             r#"{"type":"enqueue_download","url":"https://cdn.example.com/a.zip"}"#,
         )
@@ -477,9 +563,74 @@ mod tests {
         assert!(matches!(
             legacy,
             IpcRequest::EnqueueDownload {
+                audio_url: None,
                 format_selector: None,
                 ..
             }
+        ));
+
+        let with_audio: IpcRequest = serde_json::from_str(
+            r#"{"type":"enqueue_download","url":"https://v.fbcdn.net/v.mp4","audio_url":"https://v.fbcdn.net/a.mp4"}"#,
+        )
+        .expect("enqueue with audio_url");
+        assert!(matches!(
+            with_audio,
+            IpcRequest::EnqueueDownload {
+                audio_url: Some(ref a),
+                ..
+            } if a == "https://v.fbcdn.net/a.mp4"
+        ));
+
+        let blob_req = IpcRequest::SaveBlobChunk {
+            transfer_id: "tx_123-abc".to_string(),
+            seq: 0,
+            is_last: true,
+            data_base64: "SGVsbG8=".to_string(),
+            filename: Some("story.mp4".to_string()),
+            mime_type: Some("video/mp4".to_string()),
+            page_url: Some("https://web.whatsapp.com/".to_string()),
+            title: Some("WhatsApp".to_string()),
+            category_hint: Some("video".to_string()),
+        };
+        let mut bbuf = Vec::new();
+        write_frame(&mut bbuf, &blob_req).expect("write blob_req");
+        let bdecoded: Option<IpcRequest> =
+            read_frame(&mut Cursor::new(bbuf)).expect("read blob_req");
+        assert_eq!(bdecoded, Some(blob_req));
+
+        let ack = IpcResponse::BlobChunkAck {
+            transfer_id: "tx_123-abc".to_string(),
+            seq: 0,
+            received_bytes: 5,
+        };
+        let mut abuf = Vec::new();
+        write_frame(&mut abuf, &ack).expect("write ack");
+        let adecoded: Option<IpcResponse> = read_frame(&mut Cursor::new(abuf)).expect("read ack");
+        assert_eq!(adecoded, Some(ack));
+    }
+
+    #[test]
+    fn decode_base64_validates_rfc4648_and_padding() {
+        assert_eq!(decode_base64("").unwrap(), b"");
+        assert_eq!(decode_base64("Zg==").unwrap(), b"f");
+        assert_eq!(decode_base64("Zm8=").unwrap(), b"fo");
+        assert_eq!(decode_base64("Zm9v").unwrap(), b"foo");
+        assert_eq!(decode_base64("SGVsbG8gV29ybGQh").unwrap(), b"Hello World!");
+        assert!(matches!(
+            decode_base64("abc"),
+            Err(IpcError::InvalidBase64(_))
+        ));
+        assert!(matches!(
+            decode_base64("ab$d"),
+            Err(IpcError::InvalidBase64(_))
+        ));
+        assert!(matches!(
+            decode_base64("a=cd"),
+            Err(IpcError::InvalidBase64(_))
+        ));
+        assert!(matches!(
+            decode_base64("==="),
+            Err(IpcError::InvalidBase64(_))
         ));
     }
 }

@@ -304,6 +304,11 @@ fn m3u8dl_args_and_golden_output_parser() {
     assert!(args
         .windows(2)
         .any(|w| w[0] == "--thread-count" && w[1] == "16"));
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "-M" && w[1] == "format=mp4"),
+        "expected N_m3u8DL-RE mux flag '-M format=mp4', got: {args:?}"
+    );
     assert!(args
         .windows(2)
         .any(|w| w[0] == "--save-name" && !w[1].contains('\u{202E}')));

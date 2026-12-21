@@ -711,6 +711,7 @@
             class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-2 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
           >
             <option value="video">{t.catVideo}</option>
+            <option value="images">{t.catImages}</option>
             <option value="music">{t.catMusic}</option>
             <option value="compressed">{t.catCompressed}</option>
             <option value="documents">{t.catDocuments}</option>

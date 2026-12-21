@@ -28,6 +28,7 @@ async fn forward_with_auto_wake(pipe_name: &str, req: &IpcRequest) -> IpcRespons
     let wake_args: &[&str] = match req {
         IpcRequest::Ping
         | IpcRequest::ProbeMedia { .. }
+        | IpcRequest::SaveBlobChunk { .. }
         | IpcRequest::EnqueueDownload {
             one_click: Some(true),
             ..

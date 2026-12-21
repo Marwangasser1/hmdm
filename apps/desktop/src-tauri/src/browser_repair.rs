@@ -287,11 +287,18 @@ fn detect_browser_installed(browser_id: &str) -> bool {
             }
             list
         }
-        "firefox" => [pf.as_ref(), pf86.as_ref()]
-            .into_iter()
-            .flatten()
-            .map(|r| r.join(r"Mozilla Firefox\firefox.exe"))
-            .collect(),
+        "firefox" => {
+            let mut list: Vec<PathBuf> = [pf.as_ref(), pf86.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|r| r.join(r"Mozilla Firefox\firefox.exe"))
+                .collect();
+            if let Some(l) = local.as_ref() {
+                list.push(l.join(r"Mozilla Firefox\firefox.exe"));
+                list.push(l.join(r"Programs\Mozilla Firefox\firefox.exe"));
+            }
+            list
+        }
         _ => Vec::new(),
     };
 

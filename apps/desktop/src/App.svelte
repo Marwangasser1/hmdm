@@ -143,6 +143,7 @@
   let primaryCategories = $derived<[CategoryFilter, string][]>([
     ['all', t.catAll],
     ['video', t.catVideo],
+    ['images', t.catImages],
     ['compressed', t.catCompressed],
     ['documents', t.catDocuments],
     ['music', t.catMusic],
@@ -351,6 +352,8 @@
     switch ((item.category_id ?? '').toLowerCase()) {
       case 'video':
         return { bg: 'rgba(91, 110, 245, 0.14)', color: 'var(--hmdm-accent)', kind: 'video' };
+      case 'images':
+        return { bg: 'rgba(236, 72, 153, 0.14)', color: '#ec4899', kind: 'images' };
       case 'music':
         return { bg: 'var(--hmdm-cyan-soft)', color: 'var(--hmdm-cyan)', kind: 'music' };
       case 'compressed':
@@ -378,6 +381,8 @@
         return 'var(--hmdm-accent)';
       case 'video':
         return '#5b6ef5';
+      case 'images':
+        return '#ec4899';
       case 'compressed':
         return '#f59e0b';
       case 'documents':
@@ -1262,6 +1267,10 @@
                   {#if id === 'video'}
                     <rect x="1.5" y="3" width="10" height="10" rx="1.8" stroke="currentColor" stroke-width="1.4" />
                     <path d="M11.5 6.5l3-2v7l-3-2V6.5z" fill="currentColor" />
+                  {:else if id === 'images'}
+                    <rect x="2" y="2.5" width="12" height="11" rx="1.6" stroke="currentColor" stroke-width="1.4" />
+                    <circle cx="5.5" cy="6" r="1.15" fill="currentColor" />
+                    <path d="M2.5 11.5l3.2-3.2 2.4 2.4 2.3-2.5 3.1 3.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
                   {:else if id === 'music'}
                     <path d="M6 12V4l7-1.5v8M6 12a1.8 1.8 0 1 1-3.6 0 1.8 1.8 0 0 1 3.6 0zm7-1.5a1.8 1.8 0 1 1-3.6 0 1.8 1.8 0 0 1 3.6 0z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
                   {:else if id === 'compressed'}
@@ -1451,6 +1460,10 @@
                       <svg class="h-3.5 w-3.5" viewBox="0 0 16 16" fill="none">
                         {#if badge.kind === 'video'}
                           <polygon points="5.5,3.5 13,8 5.5,12.5" fill="currentColor" />
+                        {:else if badge.kind === 'images'}
+                          <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.5" stroke="currentColor" stroke-width="1.35" />
+                          <circle cx="5.7" cy="6.1" r="1.1" fill="currentColor" />
+                          <path d="M2.7 11.3l3.1-3.1 2.3 2.3 2.2-2.4 3 3.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
                         {:else if badge.kind === 'music'}
                           <path d="M6 12V4l6-1.2V11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
                           <circle cx="4.5" cy="12" r="1.5" fill="currentColor" />
@@ -1573,6 +1586,11 @@
 
         {#if filteredDownloads.length === 0}
           <div class="flex flex-1 flex-col items-center justify-center p-8 text-center">
+            <img
+              src="/hmdm-logo.png"
+              alt="HMDM"
+              class="mb-3 h-24 w-24 rounded-full object-cover ring-2 ring-[var(--hmdm-accent)]/30 shadow-md"
+            />
             <p class="text-sm font-bold text-[var(--hmdm-text)]">{t.emptyTitle}</p>
             <p class="mt-1 max-w-md text-xs text-[var(--hmdm-text-muted)]">{t.emptyDesc}</p>
 

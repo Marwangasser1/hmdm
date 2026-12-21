@@ -135,15 +135,21 @@ try {
 
     $startMenuDir = [Environment]::GetFolderPath('Programs')
     $shortcutPath = Join-Path $startMenuDir 'HMDM.lnk'
+    $desktopDir = [Environment]::GetFolderPath('Desktop')
+    $desktopShortcutPath = Join-Path $desktopDir 'HMDM.lnk'
     $shell = New-Object -ComObject WScript.Shell
-    $sc = $shell.CreateShortcut($shortcutPath)
-    $sc.TargetPath = $installedExe
-    $sc.WorkingDirectory = $installDir
-    $sc.Description = 'HMDM — Hany Mansi Download Manager'
-    $sc.Save()
-    [System.Runtime.Interopservices.Marshal]::ReleaseComObject($sc) | Out-Null
+    foreach ($lnk in @($shortcutPath, $desktopShortcutPath)) {
+        $sc = $shell.CreateShortcut($lnk)
+        $sc.TargetPath = $installedExe
+        $sc.WorkingDirectory = $installDir
+        $sc.IconLocation = "$installedExe,0"
+        $sc.Description = 'HMDM — Hany Mansi Download Manager'
+        $sc.Save()
+        [System.Runtime.Interopservices.Marshal]::ReleaseComObject($sc) | Out-Null
+    }
     [System.Runtime.Interopservices.Marshal]::ReleaseComObject($shell) | Out-Null
     Write-Host "[PASS] Start Menu shortcut created: $shortcutPath" -ForegroundColor Green
+    Write-Host "[PASS] Desktop shortcut created: $desktopShortcutPath" -ForegroundColor Green
 
     if (-not $NoAutostart) {
         $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
