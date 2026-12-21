@@ -386,6 +386,17 @@ pub fn build_platform_http_client() -> Result<reqwest::Client, ToolError> {
     build_platform_http_client_with_connect_timeout(std::time::Duration::from_secs(20))
 }
 
+/// Returns `true` if a redirect attempts to downgrade from `https://` to `http://`.
+pub fn is_https_downgrade_redirect(from_url: &str, to_url: &str) -> bool {
+    let Ok(from) = reqwest::Url::parse(from_url) else {
+        return false;
+    };
+    let Ok(to) = reqwest::Url::parse(to_url) else {
+        return false;
+    };
+    from.scheme().eq_ignore_ascii_case("https") && to.scheme().eq_ignore_ascii_case("http")
+}
+
 pub fn build_platform_http_client_with_connect_timeout(
     connect_timeout: std::time::Duration,
 ) -> Result<reqwest::Client, ToolError> {
@@ -398,8 +409,24 @@ pub fn build_platform_http_client_with_connect_timeout(
         .with_platform_verifier()
         .with_no_client_auth();
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if attempt
+            .previous()
+            .iter()
+            .any(|prev| prev.scheme().eq_ignore_ascii_case("https"))
+            && attempt.url().scheme().eq_ignore_ascii_case("http")
+        {
+            return attempt.error("blocked insecure HTTPS-to-HTTP redirect downgrade");
+        }
+        attempt.follow()
+    });
+
     reqwest::Client::builder()
         .use_preconfigured_tls(tls)
+        .redirect(redirect_policy)
         .connect_timeout(connect_timeout)
         .user_agent(concat!("HMDM/", env!("CARGO_PKG_VERSION")))
         .build()

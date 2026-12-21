@@ -859,3 +859,205 @@ fn dialog_options_queue_crud_and_assignment() {
         .iter()
         .any(|q| q.id == "music" && q.name == "Music Night"));
 }
+
+#[test]
+fn v02_to_v03_migration_preserves_downloads_segments_and_settings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("hmdm.db");
+
+    // Seed an authentic v0.2.x database (schema V1 + V2, user_version = 2).
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA foreign_keys = ON;
+             CREATE TABLE categories (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 extensions_csv TEXT NOT NULL,
+                 default_dir TEXT
+             );
+             INSERT INTO categories (id, name, extensions_csv, default_dir) VALUES
+                 ('video', 'Video', 'mp4,mkv', 'Video'),
+                 ('compressed', 'Compressed', 'zip,7z', 'Compressed');
+             CREATE TABLE queues (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 max_concurrent INTEGER NOT NULL DEFAULT 3,
+                 schedule_enabled INTEGER NOT NULL DEFAULT 0,
+                 start_time TEXT,
+                 stop_time TEXT,
+                 post_action TEXT
+             );
+             INSERT INTO queues (id, name, max_concurrent, schedule_enabled, start_time, stop_time, post_action) VALUES
+                 ('main', 'Main Queue', 3, 0, NULL, NULL, NULL);
+             CREATE TABLE downloads (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 url TEXT NOT NULL,
+                 final_url TEXT,
+                 page_url TEXT,
+                 source_kind TEXT NOT NULL,
+                 title TEXT,
+                 filename TEXT NOT NULL,
+                 save_path TEXT NOT NULL,
+                 category_id TEXT REFERENCES categories(id) ON DELETE SET NULL,
+                 queue_id TEXT REFERENCES queues(id) ON DELETE SET NULL,
+                 priority INTEGER NOT NULL DEFAULT 0,
+                 status TEXT NOT NULL DEFAULT 'queued',
+                 total_bytes INTEGER,
+                 expected_size_estimated INTEGER NOT NULL DEFAULT 0,
+                 downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                 etag TEXT,
+                 last_modified TEXT,
+                 supports_range INTEGER NOT NULL DEFAULT 0,
+                 headers_dpapi_blob BLOB,
+                 attempts INTEGER NOT NULL DEFAULT 0,
+                 error_code TEXT,
+                 error_message TEXT,
+                 created_at INTEGER NOT NULL,
+                 completed_at INTEGER,
+                 format_preset TEXT NOT NULL DEFAULT 'mp4_720p'
+             );
+             CREATE TABLE segments (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                 segment_index INTEGER NOT NULL,
+                 start_byte INTEGER NOT NULL,
+                 end_byte INTEGER,
+                 downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                 state TEXT NOT NULL DEFAULT 'pending',
+                 UNIQUE(download_id, segment_index)
+             );
+             CREATE TABLE streams (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 download_id INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+                 stream_type TEXT NOT NULL,
+                 label TEXT NOT NULL,
+                 language TEXT,
+                 resolution TEXT,
+                 bandwidth INTEGER,
+                 url TEXT NOT NULL,
+                 selected INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE tool_versions (
+                 tool_name TEXT NOT NULL,
+                 version TEXT NOT NULL,
+                 sha256 TEXT NOT NULL,
+                 install_path TEXT NOT NULL,
+                 installed_at INTEGER NOT NULL,
+                 is_active INTEGER NOT NULL DEFAULT 0,
+                 PRIMARY KEY (tool_name, version)
+             );
+             CREATE TABLE settings (
+                 key TEXT PRIMARY KEY,
+                 value_json TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             INSERT INTO settings (key, value_json, updated_at) VALUES
+                 ('theme', '\"graphite\"', 100),
+                 ('lang', '\"ar\"', 100),
+                 ('one_click_download', 'false', 100),
+                 ('default_format_preset', '\"mp4_1080p\"', 100);
+             INSERT INTO downloads (url, source_kind, filename, save_path, category_id, queue_id, status, total_bytes, downloaded_bytes, supports_range, created_at, format_preset) VALUES
+                 ('https://cdn.example.com/a.mp4', 'direct', 'a.mp4', 'D:\\Downloads\\a.mp4', 'video', 'main', 'queued', 1000, 0, 1, 1, 'mp4_720p'),
+                 ('https://cdn.example.com/b.mp4', 'direct', 'b.mp4', 'D:\\Downloads\\b.mp4', 'video', 'main', 'paused', 2000, 800, 1, 2, 'mp4_1080p'),
+                 ('https://cdn.example.com/c.zip', 'direct', 'c.zip', 'D:\\Downloads\\c.zip', 'compressed', 'main', 'downloading', 4000, 1500, 1, 3, 'mp4_720p'),
+                 ('https://cdn.example.com/d.mp4', 'platform', 'd.mp4', 'D:\\Downloads\\d.mp4', 'video', 'main', 'completed', 5000, 5000, 1, 4, 'audio_mp3');
+             INSERT INTO segments (download_id, segment_index, start_byte, end_byte, downloaded_bytes, state) VALUES
+                 (2, 0, 0, 1999, 800, 'active'),
+                 (3, 0, 0, 3999, 1500, 'active');
+             PRAGMA user_version = 2;",
+        )
+        .expect("seed v2 db");
+    }
+
+    let db = Database::open(&db_path).expect("upgrade v2 -> v4");
+    let rows = db.list_downloads().expect("list migrated downloads");
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| r.download.torrent_stop_seeding));
+    assert_eq!(db.list_segments(2).expect("segs for #2").len(), 1);
+    assert_eq!(db.list_segments(3).expect("segs for #3").len(), 1);
+
+    assert_eq!(
+        db.get_setting_json("theme").unwrap(),
+        Some(serde_json::json!("graphite"))
+    );
+    assert_eq!(
+        db.get_setting_json("lang").unwrap(),
+        Some(serde_json::json!("ar"))
+    );
+    assert_eq!(
+        db.get_setting_json("default_format_preset").unwrap(),
+        Some(serde_json::json!("mp4_1080p"))
+    );
+
+    // New v4 tables work immediately after upgrade.
+    db.set_category_last_dir("video", r"D:\Videos\HMDM")
+        .unwrap();
+    assert_eq!(
+        db.get_category_last_dir("video").unwrap().as_deref(),
+        Some(r"D:\Videos\HMDM")
+    );
+    db.record_site_degrade("slow.example.com", 4).unwrap();
+    assert_eq!(
+        db.get_site_max_connections("slow.example.com").unwrap(),
+        Some(4)
+    );
+
+    let conn = rusqlite::Connection::open(&db_path).expect("verify user_version");
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 4);
+}
+
+#[test]
+fn open_or_recover_backs_up_corrupt_db_and_recreates_fresh_persistent_db() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("hmdm.db");
+    let wal_path = dir.path().join("hmdm.db-wal");
+    let shm_path = dir.path().join("hmdm.db-shm");
+
+    let garbage = b"not a valid sqlite database header - corrupted bytes 12345";
+    std::fs::write(&db_path, garbage).expect("write corrupt db");
+    std::fs::write(&wal_path, b"stale wal data").expect("write stale wal");
+    std::fs::write(&shm_path, b"stale shm data").expect("write stale shm");
+
+    let (db, backup_opt) = Database::open_or_recover(&db_path).expect("recover corrupt db");
+    let backup_path = backup_opt.expect("backup path must be returned for corrupt db");
+    assert!(backup_path.is_file(), "backup file must exist");
+    assert_eq!(std::fs::read(&backup_path).unwrap(), garbage);
+    let backup_wal = std::path::PathBuf::from(format!("{}-wal", backup_path.display()));
+    let backup_shm = std::path::PathBuf::from(format!("{}-shm", backup_path.display()));
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            format!("{name}({len})")
+        })
+        .collect();
+    assert!(
+        backup_wal.is_file(),
+        "stale -wal backup must exist; dir={entries:?}, backup_path={}",
+        backup_path.display()
+    );
+    assert_eq!(std::fs::read(&backup_wal).unwrap(), b"stale wal data");
+    assert!(
+        backup_shm.is_file(),
+        "stale -shm backup must exist; dir={entries:?}"
+    );
+    assert_eq!(std::fs::read(&backup_shm).unwrap(), b"stale shm data");
+    if wal_path.exists() {
+        assert_ne!(std::fs::read(&wal_path).unwrap(), b"stale wal data");
+    }
+
+    let id = db
+        .insert_download(&sample_new_download(None))
+        .expect("fresh db must be writable");
+    drop(db);
+
+    let reopened = Database::open(&db_path).expect("reopen recovered persistent db");
+    assert!(reopened.get_download(id).unwrap().is_some());
+}

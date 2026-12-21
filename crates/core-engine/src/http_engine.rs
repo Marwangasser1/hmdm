@@ -213,10 +213,29 @@ pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
     total_str.parse::<u64>().ok()
 }
 
+fn has_non_identity_content_encoding(resp: &reqwest::Response) -> Option<String> {
+    let val = header_str(resp.headers(), "content-encoding")?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("identity") {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn verify_partial_content_start(
     resp: &reqwest::Response,
     expected_start: u64,
 ) -> Result<(), HttpEngineError> {
+    if resp.status() == StatusCode::PARTIAL_CONTENT {
+        if let Some(enc) = has_non_identity_content_encoding(resp) {
+            return Err(HttpEngineError::ServerChanged {
+                reason: format!(
+                    "server returned non-identity Content-Encoding ({enc}) on 206 Partial Content"
+                ),
+            });
+        }
+    }
     if expected_start == 0 {
         return Ok(());
     }
@@ -1610,11 +1629,12 @@ pub async fn run_http_download(
             {
                 Ok(mut resp) => {
                     let info = extract_probe_info(&resp);
-                    // M3: Verify Content-Range start offset matches rewind_start on 206 responses.
-                    let start_offset_ok = if resp.status() == StatusCode::PARTIAL_CONTENT {
-                        verify_partial_content_start(&resp, rewind_start).is_ok()
+                    // M3 / P2.4: Verify Content-Range start offset and reject non-identity
+                    // Content-Encoding (e.g. gzip) on 206 Partial Content responses.
+                    let start_offset_err = if resp.status() == StatusCode::PARTIAL_CONTENT {
+                        verify_partial_content_start(&resp, rewind_start).err()
                     } else {
-                        true
+                        None
                     };
 
                     let saved_total = saved_rec
@@ -1655,10 +1675,8 @@ pub async fn run_http_download(
                             || cfg.refresh_resume
                             || saved_rec.as_ref().is_some_and(|r| r.final_url.is_none()));
 
-                    if !start_offset_ok {
-                        let reason =
-                            "server returned mismatched Content-Range start offset on resume"
-                                .to_string();
+                    if let Some(err) = start_offset_err {
+                        let reason = err.to_string();
                         if let Ok(db_guard) = db.lock() {
                             let _ = db_guard.update_download_status(
                                 req.download_id,
@@ -1667,9 +1685,12 @@ pub async fn run_http_download(
                                 Some(&reason),
                             );
                         }
-                        return Err(HttpEngineError::TransientHttp {
-                            status: Some(206),
-                            reason,
+                        return Err(match err {
+                            HttpEngineError::ServerChanged { .. } => err,
+                            _ => HttpEngineError::TransientHttp {
+                                status: Some(206),
+                                reason,
+                            },
                         });
                     }
 

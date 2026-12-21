@@ -733,6 +733,73 @@ impl Database {
         Ok(Self { conn })
     }
 
+    /// Opens `path`, or if the existing file is corrupted/unreadable, moves the DB and
+    /// its `-wal`/`-shm` sidecars to timestamped `.corrupt-*.bak` backups and recreates a
+    /// fresh persistent database at `path`.
+    pub fn open_or_recover(path: &Path) -> Result<(Self, Option<PathBuf>), DbError> {
+        const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+        let header_corrupt = if path.is_file() {
+            match std::fs::File::open(path) {
+                Ok(mut f) => {
+                    use std::io::Read;
+                    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    if len == 0 {
+                        false
+                    } else {
+                        let mut magic = [0u8; 16];
+                        f.read_exact(&mut magic).is_err() || &magic != SQLITE_MAGIC
+                    }
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
+        let backup_existing = |target: &Path| -> Result<PathBuf, DbError> {
+            let stamp = now_unix_secs();
+            let stem = target
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("hmdm.sqlite");
+            let parent = target.parent().unwrap_or_else(|| Path::new("."));
+            let mut backup_path = parent.join(format!("{stem}.corrupt-{stamp}.bak"));
+            let mut seq = 1u32;
+            while backup_path.exists() {
+                backup_path = parent.join(format!("{stem}.corrupt-{stamp}-{seq}.bak"));
+                seq += 1;
+            }
+            std::fs::rename(target, &backup_path)?;
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = PathBuf::from(format!("{}{suffix}", target.display()));
+                if sidecar.exists() {
+                    let sidecar_bak = PathBuf::from(format!("{}{suffix}", backup_path.display()));
+                    let _ = std::fs::rename(&sidecar, &sidecar_bak);
+                }
+            }
+            Ok(backup_path)
+        };
+
+        if header_corrupt {
+            let backup_path = backup_existing(path)?;
+            let fresh = Self::open(path)?;
+            return Ok((fresh, Some(backup_path)));
+        }
+
+        match Self::open(path) {
+            Ok(db) => Ok((db, None)),
+            Err(err) => {
+                if !path.exists() {
+                    return Err(err);
+                }
+                let backup_path = backup_existing(path)?;
+                let fresh = Self::open(path)?;
+                Ok((fresh, Some(backup_path)))
+            }
+        }
+    }
+
     pub fn open_in_memory() -> Result<Self, DbError> {
         let mut conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;

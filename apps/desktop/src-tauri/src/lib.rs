@@ -4179,10 +4179,24 @@ fn run_install_tools_cli() -> i32 {
         return 1;
     };
     let db = match Database::default_db_path() {
-        Some(path) => Database::open(&path).unwrap_or_else(|err| {
-            eprintln!("HMDM SQLite open failed ({}): {err}", path.display());
-            Database::open_in_memory().expect("in-memory SQLite DB")
-        }),
+        Some(path) => match Database::open_or_recover(&path) {
+            Ok((db, None)) => db,
+            Ok((db, Some(bak))) => {
+                eprintln!(
+                    "HMDM recovered corrupted SQLite DB ({}); backup saved to {}",
+                    path.display(),
+                    bak.display()
+                );
+                db
+            }
+            Err(err) => {
+                eprintln!(
+                    "HMDM SQLite open/recover failed ({}): {err}",
+                    path.display()
+                );
+                Database::open_in_memory().expect("in-memory SQLite DB")
+            }
+        },
         None => Database::open_in_memory().expect("in-memory SQLite DB"),
     };
     let db_arc = Arc::new(Mutex::new(db));
@@ -4691,13 +4705,24 @@ pub fn run() {
     let pipe_name =
         resolve_pipe_name().unwrap_or_else(|_| r"\\.\pipe\hmdm-ipc-fallback".to_string());
     let db = match Database::default_db_path() {
-        Some(path) => Database::open(&path).unwrap_or_else(|err| {
-            eprintln!(
-                "HMDM SQLite open failed ({}): {err}; falling back to in-memory DB",
-                path.display()
-            );
-            Database::open_in_memory().expect("in-memory SQLite DB")
-        }),
+        Some(path) => match Database::open_or_recover(&path) {
+            Ok((db, None)) => db,
+            Ok((db, Some(bak))) => {
+                eprintln!(
+                    "HMDM recovered corrupted SQLite DB ({}); backup saved to {}",
+                    path.display(),
+                    bak.display()
+                );
+                db
+            }
+            Err(err) => {
+                eprintln!(
+                    "HMDM SQLite open/recover failed ({}): {err}; falling back to in-memory DB",
+                    path.display()
+                );
+                Database::open_in_memory().expect("in-memory SQLite DB")
+            }
+        },
         None => Database::open_in_memory().expect("in-memory SQLite DB"),
     };
     let _ = db.reset_interrupted_downloads();
