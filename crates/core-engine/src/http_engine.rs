@@ -29,9 +29,14 @@ use crate::tools::{build_platform_http_client_with_connect_timeout, ToolError};
 
 pub const DEFAULT_STATIC_SEGMENTS: usize = 16;
 pub const MAX_STATIC_SEGMENTS: usize = 32;
+pub const INITIAL_RAMP_WORKERS: usize = 4;
+/// Per-worker throughput threshold above which we require a longer ETA before opening extra connections.
+pub const FAST_WORKER_BPS_THRESHOLD: f64 = 350.0 * 1024.0;
 pub const MIN_SPLIT_BYTES: u64 = 256 * 1024;
 /// A live segment is only split in half when at least this many bytes remain unclaimed.
 pub const MIN_DYNAMIC_SPLIT_REMAINING: u64 = 512 * 1024;
+/// Lower floor used for ETA-gated splitting of measured slow/lossy segments.
+pub const MIN_ETA_SPLIT_REMAINING: u64 = 128 * 1024;
 /// Tails smaller than this are never taken over (not worth a new connection).
 pub const TAIL_TAKEOVER_MIN_REMAINING: u64 = 64 * 1024;
 /// A segment whose owner received no bytes for this long is considered stalled.
@@ -391,7 +396,10 @@ fn build_header_map(headers: &BTreeMap<String, String>, range_header: Option<&st
     let mut map = HeaderMap::new();
     for (k, v) in headers {
         let lower = k.trim().to_ascii_lowercase();
-        if matches!(lower.as_str(), "range" | "host" | "content-length") {
+        if matches!(
+            lower.as_str(),
+            "range" | "host" | "content-length" | "accept-encoding"
+        ) {
             continue;
         }
         if let (Ok(name), Ok(val)) = (
@@ -401,6 +409,10 @@ fn build_header_map(headers: &BTreeMap<String, String>, range_header: Option<&st
             map.insert(name, val);
         }
     }
+    map.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
     if let Some(r) = range_header {
         if let Ok(val) = HeaderValue::from_str(r) {
             map.insert(RANGE, val);
@@ -729,6 +741,93 @@ struct WorkerTask {
     generation: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RampPhase {
+    Ramping,
+    Hold,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RampDecisionInput {
+    degraded: bool,
+    active_workers: usize,
+    max_workers: usize,
+    rate_bps: f64,
+    prev_sample: Option<(usize, f64)>,
+    remaining_bytes: u64,
+    eta_gate_secs: f64,
+    probe_ttfb_secs: f64,
+    speed_limit_bps: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RampAction {
+    Wait,
+    Grow { next_workers: usize },
+    Hold { soft_cap: usize },
+}
+
+fn decide_ramp_action(input: RampDecisionInput) -> RampAction {
+    if input.degraded || input.active_workers == 0 || input.active_workers >= input.max_workers {
+        return RampAction::Hold {
+            soft_cap: input.active_workers.max(1).min(input.max_workers.max(1)),
+        };
+    }
+    if input
+        .speed_limit_bps
+        .is_some_and(|lim| lim > 0 && input.rate_bps >= 0.85 * lim as f64)
+    {
+        return RampAction::Hold {
+            soft_cap: input.active_workers,
+        };
+    }
+    if input.rate_bps <= 1.0 {
+        return RampAction::Wait;
+    }
+    let per_worker_bps = input.rate_bps / input.active_workers.max(1) as f64;
+    let effective_eta_gate = if per_worker_bps >= FAST_WORKER_BPS_THRESHOLD {
+        (input.eta_gate_secs * 2.0).max(3.5)
+    } else {
+        input.eta_gate_secs
+    };
+    if input.remaining_bytes < MIN_ETA_SPLIT_REMAINING * 2
+        || (input.remaining_bytes as f64 / input.rate_bps) <= effective_eta_gate
+    {
+        return RampAction::Hold {
+            soft_cap: input.active_workers,
+        };
+    }
+    let Some((prev_n, prev_rate)) = input.prev_sample else {
+        return RampAction::Grow {
+            next_workers: (input.active_workers * 2).min(input.max_workers),
+        };
+    };
+    if input.active_workers <= prev_n {
+        return RampAction::Hold {
+            soft_cap: input.active_workers,
+        };
+    }
+    let worker_growth = (input.active_workers - prev_n) as f64 / prev_n.max(1) as f64;
+    let rate_gain = (input.rate_bps - prev_rate) / prev_rate.max(1.0);
+    let marginal_eff = rate_gain / worker_growth;
+
+    if marginal_eff >= 0.65 {
+        let factor = if input.probe_ttfb_secs < 0.05 { 4 } else { 2 };
+        RampAction::Grow {
+            next_workers: (input.active_workers * factor).min(input.max_workers),
+        }
+    } else if marginal_eff >= 0.25 {
+        let bump = (input.active_workers / 2).max(1);
+        RampAction::Grow {
+            next_workers: (input.active_workers + bump).min(input.max_workers),
+        }
+    } else {
+        RampAction::Hold {
+            soft_cap: prev_n.max(2).min(input.max_workers),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SegmentCoordinator {
     segments: Vec<SegmentWork>,
@@ -741,13 +840,20 @@ struct SegmentCoordinator {
     reserved_until: Vec<u64>,
     active_workers: usize,
     max_workers: usize,
+    soft_worker_cap: Option<usize>,
+    split_eta_gate_secs: f64,
     dynamic: bool,
     degraded: bool,
     next_index: i64,
 }
 
 impl SegmentCoordinator {
-    fn new(segments: Vec<SegmentWork>, max_workers: usize, dynamic: bool) -> Self {
+    fn new(
+        segments: Vec<SegmentWork>,
+        max_workers: usize,
+        dynamic: bool,
+        split_eta_gate_secs: f64,
+    ) -> Self {
         let n = segments.len();
         let now = Instant::now();
         let reserved_until = segments.iter().map(SegmentWork::committed_offset).collect();
@@ -760,6 +866,8 @@ impl SegmentCoordinator {
             reserved_until,
             active_workers: 0,
             max_workers: max_workers.max(1),
+            soft_worker_cap: None,
+            split_eta_gate_secs: split_eta_gate_secs.clamp(0.35, 4.0),
             dynamic,
             degraded: false,
             next_index,
@@ -812,20 +920,38 @@ impl SegmentCoordinator {
         next
     }
 
-    fn claim_next(&mut self) -> Option<WorkerTask> {
-        if self.active_workers > self.max_workers {
+    fn split_segment_in_half(&mut self, i: usize) -> WorkerTask {
+        let seg = &self.segments[i];
+        let cur = self.reserved_until[i].max(seg.committed_offset());
+        let old_end = seg.end_byte.unwrap_or(cur);
+        let remaining = old_end + 1 - cur;
+        let mid = cur + (remaining / 2) - 1;
+        self.segments[i].end_byte = Some(mid);
+        let new_seg = SegmentWork {
+            index: self.next_index,
+            start_byte: mid + 1,
+            end_byte: Some(old_end),
+            downloaded_bytes: 0,
+            state: SegmentState::Pending,
+        };
+        self.next_index += 1;
+        self.segments.push(new_seg);
+        self.worker_generation.push(0);
+        self.last_byte_at.push(Instant::now());
+        self.speed_ema_bps.push(0.0);
+        self.reserved_until.push(mid + 1);
+        let new_idx = self.segments.len() - 1;
+        self.assign(new_idx)
+    }
+
+    fn claim_for_ramp(&mut self) -> Option<WorkerTask> {
+        if !self.dynamic || self.degraded || self.active_workers >= self.max_workers {
             return None;
         }
-
-        // a) Pending segments first.
         if let Some(i) = self.first_pending() {
+            self.active_workers += 1;
             return Some(self.assign(i));
         }
-        if !self.dynamic {
-            return None;
-        }
-
-        // b) Split the active segment with the longest ETA in half.
         let mut best_split: Option<(usize, f64, u64)> = None;
         for (i, seg) in self.segments.iter().enumerate() {
             if seg.state != SegmentState::Active {
@@ -837,7 +963,7 @@ impl SegmentCoordinator {
                 continue;
             }
             let remaining = end + 1 - cur;
-            if remaining < MIN_DYNAMIC_SPLIT_REMAINING {
+            if remaining < MIN_ETA_SPLIT_REMAINING * 2 {
                 continue;
             }
             let speed = self.speed_ema_bps[i];
@@ -856,31 +982,80 @@ impl SegmentCoordinator {
                 best_split = Some((i, eta, remaining));
             }
         }
-        if let Some((i, _, remaining)) = best_split {
-            let seg = &self.segments[i];
+        best_split.map(|(i, _, _)| {
+            self.active_workers += 1;
+            self.split_segment_in_half(i)
+        })
+    }
+
+    fn claim_next(&mut self) -> Option<WorkerTask> {
+        let effective_limit = self
+            .soft_worker_cap
+            .unwrap_or(self.max_workers)
+            .min(self.max_workers);
+        if self.active_workers > effective_limit {
+            return None;
+        }
+
+        // a) Pending segments first.
+        if let Some(i) = self.first_pending() {
+            return Some(self.assign(i));
+        }
+        if !self.dynamic {
+            return None;
+        }
+
+        let now = Instant::now();
+        let eta_gate = self.split_eta_gate_secs;
+        let stall_dur = Duration::from_secs_f64((eta_gate * 0.65).clamp(0.35, 2.5));
+
+        // b) ETA-aware dynamic split of the slowest active segment.
+        let mut best_split: Option<(usize, f64, u64)> = None;
+        for (i, seg) in self.segments.iter().enumerate() {
+            if seg.state != SegmentState::Active {
+                continue;
+            }
+            let Some(end) = seg.end_byte else { continue };
             let cur = self.reserved_until[i].max(seg.committed_offset());
-            let old_end = seg.end_byte.unwrap_or(cur);
-            let mid = cur + (remaining / 2) - 1;
-            self.segments[i].end_byte = Some(mid);
-            let new_seg = SegmentWork {
-                index: self.next_index,
-                start_byte: mid + 1,
-                end_byte: Some(old_end),
-                downloaded_bytes: 0,
-                state: SegmentState::Pending,
+            if cur > end {
+                continue;
+            }
+            let remaining = end + 1 - cur;
+            if remaining < MIN_ETA_SPLIT_REMAINING {
+                continue;
+            }
+            let speed = self.speed_ema_bps[i];
+            let stalled = now.duration_since(self.last_byte_at[i]) >= stall_dur;
+            let eta = if stalled {
+                f64::INFINITY
+            } else if speed > 1.0 {
+                remaining as f64 / speed
+            } else {
+                f64::INFINITY
             };
-            self.next_index += 1;
-            self.segments.push(new_seg);
-            self.worker_generation.push(0);
-            self.last_byte_at.push(Instant::now());
-            self.speed_ema_bps.push(0.0);
-            self.reserved_until.push(mid + 1);
-            let new_idx = self.segments.len() - 1;
-            return Some(self.assign(new_idx));
+            let eligible = if remaining >= MIN_DYNAMIC_SPLIT_REMAINING {
+                speed <= 1.0 || eta > eta_gate
+            } else {
+                (speed > 1.0 && eta > eta_gate) || stalled
+            };
+            if !eligible {
+                continue;
+            }
+            let better = match best_split {
+                None => true,
+                Some((_, best_eta, best_rem)) => {
+                    eta > best_eta || (eta == best_eta && remaining > best_rem)
+                }
+            };
+            if better {
+                best_split = Some((i, eta, remaining));
+            }
+        }
+        if let Some((i, _, _)) = best_split {
+            return Some(self.split_segment_in_half(i));
         }
 
         // c) Slow-tail takeover of a stalled / slow small remainder.
-        let now = Instant::now();
         let mut best_takeover: Option<(usize, f64)> = None;
         for (i, seg) in self.segments.iter().enumerate() {
             if seg.state != SegmentState::Active {
@@ -892,8 +1067,7 @@ impl SegmentCoordinator {
                 continue;
             }
             let remaining = end + 1 - committed;
-            if remaining <= TAIL_TAKEOVER_MIN_REMAINING || remaining >= MIN_DYNAMIC_SPLIT_REMAINING
-            {
+            if remaining <= TAIL_TAKEOVER_MIN_REMAINING || remaining >= MIN_ETA_SPLIT_REMAINING {
                 continue;
             }
             let stalled = now.duration_since(self.last_byte_at[i]) > TAIL_TAKEOVER_STALL;
@@ -960,6 +1134,7 @@ impl SegmentCoordinator {
         self.reserved_until[i] = self.segments[i].committed_offset();
         self.speed_ema_bps[i] = 0.0;
         self.max_workers = new_max;
+        self.soft_worker_cap = None;
         self.degraded = true;
         self.active_workers = self.active_workers.saturating_sub(1);
         Some(Some(new_max))
@@ -984,6 +1159,20 @@ impl SegmentCoordinator {
 
     fn total_downloaded(&self) -> u64 {
         self.segments.iter().map(|s| s.downloaded_bytes).sum()
+    }
+
+    /// Monotonic count of all bytes accepted into RAM buffers or flushed to disk.
+    /// Used by the adaptive ramp controller so 256 KB write batching cannot skew rate windows.
+    fn total_received(&self) -> u64 {
+        self.segments
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                self.reserved_until[i]
+                    .max(s.committed_offset())
+                    .saturating_sub(s.start_byte)
+            })
+            .sum()
     }
 }
 
@@ -1168,12 +1357,33 @@ async fn stream_response_into_segment(
                     continue;
                 }
                 last_data_at = Instant::now();
+                let pre_allowed = {
+                    let guard = lock_coord(&ctx.coord);
+                    if !guard.is_owner(task) {
+                        return Ok(StreamEnd::TakenOver);
+                    }
+                    let pending_end = write_offset + buf.len() as u64;
+                    let live_end = guard.segments[task.vec_idx].end_byte;
+                    let limit = match (live_end, cap_end) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    match limit {
+                        Some(l) if pending_end > l => 0,
+                        Some(l) => usize::try_from(l + 1 - pending_end)
+                            .unwrap_or(usize::MAX)
+                            .min(chunk.len()),
+                        None => chunk.len(),
+                    }
+                };
                 if let Some(limiter) = &ctx.limiter {
-                    let wait = limiter.reserve(chunk.len());
-                    if !wait.is_zero() && sleep_with_cancel(wait, cancel_rx).await {
-                        flush_buffer(ctx, task, &mut buf, &mut write_offset, &mut last_flush)
-                            .await?;
-                        return Err(HttpEngineError::Paused);
+                    if pre_allowed > 0 {
+                        let wait = limiter.reserve(pre_allowed);
+                        if !wait.is_zero() && sleep_with_cancel(wait, cancel_rx).await {
+                            flush_buffer(ctx, task, &mut buf, &mut write_offset, &mut last_flush)
+                                .await?;
+                            return Err(HttpEngineError::Paused);
+                        }
                     }
                 }
 
@@ -1554,6 +1764,7 @@ pub async fn run_http_download(
     let mut probe_vec_idx: Option<usize> = None;
     // Verified overlap + any trailing leftover bytes read from `probe_resp` during Refresh Link.
     let mut verified_prefix: Option<(u64, Vec<u8>)> = None;
+    let mut probe_ttfb_secs = 0.1_f64;
 
     // Attempt resume only if we have recorded segments and an intact .hmdm.part file.
     if !saved_segs.is_empty() && part_path.is_file() {
@@ -1617,6 +1828,7 @@ pub async fn run_http_download(
                 None => format!("bytes={rewind_start}-"),
             };
 
+            let probe_started = Instant::now();
             match send_get_with_retry(
                 &client,
                 &target_url,
@@ -1628,6 +1840,7 @@ pub async fn run_http_download(
             .await
             {
                 Ok(mut resp) => {
+                    probe_ttfb_secs = probe_started.elapsed().as_secs_f64().clamp(0.001, 2.0);
                     let info = extract_probe_info(&resp);
                     // M3 / P2.4: Verify Content-Range start offset and reject non-identity
                     // Content-Encoding (e.g. gzip) on 206 Partial Content responses.
@@ -1954,16 +2167,21 @@ pub async fn run_http_download(
     if !resumed_from_existing {
         let resp = match probe_resp.take() {
             Some(existing) => existing,
-            None => send_get_with_retry(
-                &client,
-                &target_url,
-                &headers,
-                Some("bytes=0-"),
-                &cfg,
-                &mut cancel_rx,
-            )
-            .await
-            .map_err(|e| attach_downloaded_zero(e, 0))?,
+            None => {
+                let probe_started = Instant::now();
+                let r = send_get_with_retry(
+                    &client,
+                    &target_url,
+                    &headers,
+                    Some("bytes=0-"),
+                    &cfg,
+                    &mut cancel_rx,
+                )
+                .await
+                .map_err(|e| attach_downloaded_zero(e, 0))?;
+                probe_ttfb_secs = probe_started.elapsed().as_secs_f64().clamp(0.001, 2.0);
+                r
+            }
         };
         let info = probe_info
             .take()
@@ -1981,9 +2199,13 @@ pub async fn run_http_download(
             Some(cap) => requested_segments.min(cap).max(1),
             None => requested_segments,
         };
+        let initial_segments = if info.supports_range && info.total_bytes.is_some() {
+            effective_segments.min(INITIAL_RAMP_WORKERS)
+        } else {
+            effective_segments
+        };
 
-        let planned =
-            plan_static_segments(info.total_bytes, info.supports_range, effective_segments);
+        let planned = plan_static_segments(info.total_bytes, info.supports_range, initial_segments);
         work_segments = planned
             .iter()
             .map(|&(index, start_byte, end_byte)| SegmentWork {
@@ -2066,10 +2288,18 @@ pub async fn run_http_download(
     } else {
         1
     };
+    let split_eta_gate_secs = if probe_ttfb_secs < 0.05 {
+        (4.0 * probe_ttfb_secs + 0.25).clamp(0.35, 3.0)
+    } else {
+        (6.0 * probe_ttfb_secs + 0.50).clamp(0.35, 4.0)
+    };
+    let ramp_window = Duration::from_secs_f64((2.0 * probe_ttfb_secs).clamp(0.20, 0.75));
+    let ramp_eta_gate_secs = (4.0 * probe_ttfb_secs + ramp_window.as_secs_f64()).max(1.0);
     let coord = Arc::new(Mutex::new(SegmentCoordinator::new(
         work_segments,
         max_workers,
         dynamic,
+        split_eta_gate_secs,
     )));
     let limiter = cfg
         .speed_limit_bps
@@ -2118,6 +2348,20 @@ pub async fn run_http_download(
 
     let start_instant = Instant::now();
     let baseline_bytes = lock_coord(&coord).total_downloaded();
+    let initial_active = lock_coord(&coord).active_workers;
+    let mut ramp_phase = if dynamic && initial_active < max_workers {
+        RampPhase::Ramping
+    } else {
+        RampPhase::Hold
+    };
+    let mut ramp_prev_bytes = baseline_bytes;
+    let mut ramp_prev_at = start_instant;
+    let mut ramp_prev_sample: Option<(usize, f64)> = None;
+    let ramp_settle = Duration::from_secs_f64(probe_ttfb_secs.clamp(0.05, 0.75));
+    let mut ramp_warmed_up = false;
+    let mut ramp_tick =
+        tokio::time::interval_at(tokio::time::Instant::now() + ramp_settle, ramp_window);
+    ramp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick = tokio::time::interval(cfg.checkpoint_interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
@@ -2173,6 +2417,74 @@ pub async fn run_http_download(
                             join_set.abort_all();
                             while join_set.join_next().await.is_some() {}
                             break;
+                        }
+                    }
+                }
+            }
+            _ = ramp_tick.tick(), if ramp_phase == RampPhase::Ramping && info.total_bytes.is_some() => {
+                let total_bytes = info.total_bytes.unwrap_or(0);
+                let dt = ramp_prev_at.elapsed().as_secs_f64().max(0.001);
+                let (degraded, active_workers, coord_max, dl_bytes) = {
+                    let guard = lock_coord(&coord);
+                    (
+                        guard.degraded,
+                        guard.active_workers,
+                        guard.max_workers,
+                        guard.total_received(),
+                    )
+                };
+                if !ramp_warmed_up {
+                    ramp_warmed_up = true;
+                    ramp_prev_bytes = dl_bytes;
+                    ramp_prev_at = Instant::now();
+                    continue;
+                }
+                let delta = dl_bytes.saturating_sub(ramp_prev_bytes);
+                let rate_bps = delta as f64 / dt;
+                let remaining_bytes = total_bytes.saturating_sub(dl_bytes);
+                let action = decide_ramp_action(RampDecisionInput {
+                    degraded,
+                    active_workers,
+                    max_workers: coord_max,
+                    rate_bps,
+                    prev_sample: ramp_prev_sample,
+                    remaining_bytes,
+                    eta_gate_secs: ramp_eta_gate_secs,
+                    probe_ttfb_secs,
+                    speed_limit_bps: cfg.speed_limit_bps,
+                });
+                match action {
+                    RampAction::Wait => {}
+                    RampAction::Hold { soft_cap } => {
+                        ramp_phase = RampPhase::Hold;
+                        let mut guard = lock_coord(&coord);
+                        if !guard.degraded {
+                            guard.soft_worker_cap = Some(soft_cap);
+                        }
+                    }
+                    RampAction::Grow { next_workers } => {
+                        ramp_prev_bytes = dl_bytes;
+                        ramp_prev_at = Instant::now();
+                        ramp_prev_sample = Some((active_workers, rate_bps));
+                        let spawned_tasks: Vec<WorkerTask> = {
+                            let mut guard = lock_coord(&coord);
+                            let mut out = Vec::new();
+                            while guard.active_workers < next_workers {
+                                let Some(task) = guard.claim_for_ramp() else {
+                                    ramp_phase = RampPhase::Hold;
+                                    break;
+                                };
+                                out.push(task);
+                            }
+                            out
+                        };
+                        for task in spawned_tasks {
+                            join_set.spawn(segment_worker(
+                                ctx.clone(),
+                                task,
+                                None,
+                                cancel_rx.clone(),
+                            ));
                         }
                     }
                 }
@@ -2370,4 +2682,187 @@ pub async fn run_http_download(
         supports_range: info.supports_range,
         restarted_due_to_validator_change,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ramp_first_window_doubles_when_eta_exceeds_gate() {
+        let action = decide_ramp_action(RampDecisionInput {
+            degraded: false,
+            active_workers: INITIAL_RAMP_WORKERS,
+            max_workers: 16,
+            rate_bps: 1_000_000.0,
+            prev_sample: None,
+            remaining_bytes: 8 * 1024 * 1024,
+            eta_gate_secs: 1.0,
+            probe_ttfb_secs: 0.2,
+            speed_limit_bps: None,
+        });
+        assert_eq!(action, RampAction::Grow { next_workers: 8 });
+    }
+
+    #[test]
+    fn ramp_linear_scaling_low_latency_jumps_4x_clamped() {
+        let action = decide_ramp_action(RampDecisionInput {
+            degraded: false,
+            active_workers: 8,
+            max_workers: 16,
+            rate_bps: 2_000_000.0,
+            prev_sample: Some((4, 1_000_000.0)),
+            remaining_bytes: 10 * 1024 * 1024,
+            eta_gate_secs: 1.0,
+            probe_ttfb_secs: 0.005,
+            speed_limit_bps: None,
+        });
+        assert_eq!(action, RampAction::Grow { next_workers: 16 });
+    }
+
+    #[test]
+    fn ramp_linear_scaling_high_latency_doubles() {
+        let action = decide_ramp_action(RampDecisionInput {
+            degraded: false,
+            active_workers: 4,
+            max_workers: 16,
+            rate_bps: 2_000_000.0,
+            prev_sample: Some((2, 1_000_000.0)),
+            remaining_bytes: 20 * 1024 * 1024,
+            eta_gate_secs: 1.5,
+            probe_ttfb_secs: 0.25,
+            speed_limit_bps: None,
+        });
+        assert_eq!(action, RampAction::Grow { next_workers: 8 });
+    }
+
+    #[test]
+    fn ramp_moderate_scaling_grows_by_half() {
+        // active doubled (4 -> 8, worker_growth = 1.0), rate grew +40% (marginal_eff = 0.40)
+        let action = decide_ramp_action(RampDecisionInput {
+            degraded: false,
+            active_workers: 8,
+            max_workers: 16,
+            rate_bps: 1_400_000.0,
+            prev_sample: Some((4, 1_000_000.0)),
+            remaining_bytes: 20 * 1024 * 1024,
+            eta_gate_secs: 1.0,
+            probe_ttfb_secs: 0.2,
+            speed_limit_bps: None,
+        });
+        assert_eq!(action, RampAction::Grow { next_workers: 12 });
+    }
+
+    #[test]
+    fn ramp_saturated_link_holds_at_prev_workers() {
+        let action = decide_ramp_action(RampDecisionInput {
+            degraded: false,
+            active_workers: 8,
+            max_workers: 16,
+            rate_bps: 2_700_000.0,
+            prev_sample: Some((4, 2_700_000.0)),
+            remaining_bytes: 8 * 1024 * 1024,
+            eta_gate_secs: 1.0,
+            probe_ttfb_secs: 0.2,
+            speed_limit_bps: None,
+        });
+        assert_eq!(action, RampAction::Hold { soft_cap: 4 });
+    }
+
+    #[test]
+    fn ramp_binding_speed_limiter_holds_at_active_workers() {
+        let action = decide_ramp_action(RampDecisionInput {
+            degraded: false,
+            active_workers: 4,
+            max_workers: 16,
+            rate_bps: 480_000.0,
+            prev_sample: None,
+            remaining_bytes: 10 * 1024 * 1024,
+            eta_gate_secs: 1.0,
+            probe_ttfb_secs: 0.1,
+            speed_limit_bps: Some(512_000),
+        });
+        assert_eq!(action, RampAction::Hold { soft_cap: 4 });
+    }
+
+    #[test]
+    fn ramp_short_remaining_eta_holds_at_active_workers() {
+        let action = decide_ramp_action(RampDecisionInput {
+            degraded: false,
+            active_workers: 4,
+            max_workers: 16,
+            rate_bps: 5_000_000.0,
+            prev_sample: None,
+            remaining_bytes: 2 * 1024 * 1024,
+            eta_gate_secs: 1.0,
+            probe_ttfb_secs: 0.1,
+            speed_limit_bps: None,
+        });
+        assert_eq!(action, RampAction::Hold { soft_cap: 4 });
+    }
+
+    #[test]
+    fn ramp_zero_rate_waits_without_adding_workers() {
+        let action = decide_ramp_action(RampDecisionInput {
+            degraded: false,
+            active_workers: 4,
+            max_workers: 16,
+            rate_bps: 0.0,
+            prev_sample: None,
+            remaining_bytes: 10 * 1024 * 1024,
+            eta_gate_secs: 1.0,
+            probe_ttfb_secs: 0.2,
+            speed_limit_bps: None,
+        });
+        assert_eq!(action, RampAction::Wait);
+    }
+
+    #[test]
+    fn build_header_map_forces_identity_accept_encoding() {
+        let mut h = BTreeMap::new();
+        h.insert(
+            "Accept-Encoding".to_string(),
+            "gzip, deflate, br".to_string(),
+        );
+        h.insert("Referer".to_string(), "https://example.com".to_string());
+        let map = build_header_map(&h, None);
+        assert_eq!(
+            map.get(reqwest::header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("identity")
+        );
+        assert_eq!(
+            map.get("referer").and_then(|v| v.to_str().ok()),
+            Some("https://example.com")
+        );
+    }
+
+    #[test]
+    fn ramp_fast_workers_hold_on_short_download_while_slow_workers_grow() {
+        let fast_action = decide_ramp_action(RampDecisionInput {
+            degraded: false,
+            active_workers: 4,
+            max_workers: 16,
+            rate_bps: 3_000_000.0,
+            prev_sample: None,
+            remaining_bytes: 7 * 1024 * 1024,
+            eta_gate_secs: 1.68,
+            probe_ttfb_secs: 0.28,
+            speed_limit_bps: None,
+        });
+        assert_eq!(fast_action, RampAction::Hold { soft_cap: 4 });
+
+        let slow_action = decide_ramp_action(RampDecisionInput {
+            degraded: false,
+            active_workers: 4,
+            max_workers: 16,
+            rate_bps: 1_024_000.0,
+            prev_sample: None,
+            remaining_bytes: 2_560 * 1024,
+            eta_gate_secs: 1.68,
+            probe_ttfb_secs: 0.28,
+            speed_limit_bps: None,
+        });
+        assert_eq!(slow_action, RampAction::Grow { next_workers: 8 });
+    }
 }

@@ -146,28 +146,36 @@
     }
     return dark
       ? {
-          bg: 'rgba(37, 37, 38, 0.96)',
-          bgSubtle: '#2d2d30',
-          hover: '#3a3a3e',
-          border: '#45454a',
-          divider: '#3c3c40',
-          text: '#ececef',
-          muted: '#a4a4ac',
-          accent: '#3b9eff',
-          done: '#3fb950',
+          dark: true,
+          bg: 'rgba(20, 21, 26, 0.94)',
+          bgSubtle: '#22242e',
+          hover: '#2a2d3a',
+          border: '#35394d',
+          divider: '#2e3140',
+          text: '#eef0f6',
+          muted: '#9aa0b4',
+          accent: '#4c5ee8',
+          accentFg: '#8c9cff',
+          done: '#22c55e',
           danger: '#f87171',
+          shadow:
+            '0 8px 24px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.06)',
         }
       : {
-          bg: 'rgba(255, 255, 255, 0.96)',
-          bgSubtle: '#f4f1ea',
-          hover: '#eae4d8',
-          border: '#d6d0c4',
-          divider: '#e5e0d5',
-          text: '#18181b',
-          muted: '#52525b',
-          accent: '#1d4ed8',
-          done: '#15803d',
+          dark: false,
+          bg: 'rgba(246, 247, 251, 0.96)',
+          bgSubtle: '#eef0f6',
+          hover: '#e4e7f0',
+          border: '#cfd5e5',
+          divider: '#d8dce8',
+          text: '#161822',
+          muted: '#555b70',
+          accent: '#4453d9',
+          accentFg: '#3b49cc',
+          done: '#16a34a',
           danger: '#dc2626',
+          shadow:
+            '0 8px 24px rgba(22, 24, 34, 0.22), 0 0 0 1px rgba(22, 24, 34, 0.06)',
         };
   }
 
@@ -175,11 +183,13 @@
     if (!pillWrap || !capsuleEl || !pillBtn || !helpBtn || !closeBtn) return;
     const p = resolveThemePalette();
     const dict = STRINGS[uiLang] || STRINGS.en;
+    if (hostEl) hostEl.style.colorScheme = p.dark ? 'dark' : 'light';
     pillWrap.dir = uiLang === 'ar' ? 'rtl' : 'ltr';
 
     capsuleEl.style.background = p.bg;
     capsuleEl.style.borderColor = p.border;
     capsuleEl.style.color = p.text;
+    capsuleEl.style.boxShadow = p.shadow;
 
     pillBtn.style.color = p.text;
     if (qualityBtn) {
@@ -200,7 +210,7 @@
     closeBtn.setAttribute('aria-label', dict.closeTip);
 
     const dot = pillBtn.querySelector('[data-hmdm-dot]');
-    if (dot && !busy) dot.style.background = p.accent;
+    if (dot && !busy) dot.style.background = p.accentFg;
     const label = pillBtn.querySelector('[data-hmdm-label]');
     if (label && !busy) label.textContent = dict.download;
 
@@ -468,6 +478,7 @@
     pillBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      pillBtn.blur();
       closeFloatingPanels();
       void handleTriggerDownload();
     });
@@ -475,6 +486,7 @@
     qualityBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      qualityBtn.blur();
       const willOpen = !qualityOpen;
       closeFloatingPanels();
       if (willOpen) {
@@ -492,6 +504,7 @@
     moreOptionsBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      moreOptionsBtn.blur();
       const ctx = lastProbeContext;
       closeFloatingPanels();
       void handleTriggerDownload(
@@ -510,6 +523,7 @@
     helpBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      helpBtn.blur();
       const willOpen = !helpOpen;
       closeFloatingPanels();
       helpOpen = willOpen;
@@ -527,6 +541,7 @@
     closeBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      closeBtn.blur();
       if (activeVideo) {
         dismissedForKey = videoIdentityKey(activeVideo);
       } else {

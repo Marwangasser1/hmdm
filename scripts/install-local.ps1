@@ -105,7 +105,33 @@ try {
     }
 
     Write-Host "[4/5] Registering HKCU Native Messaging Host + Start Menu + Autostart..." -ForegroundColor Cyan
-    & (Join-Path $repoRoot 'scripts\register-nmh-dev.ps1') -ExtensionId $ExtensionId -TargetExe $installedNmh
+    function Get-ChromiumUnpackedExtensionId([string]$FolderPath) {
+        $clean = (Resolve-Path -LiteralPath $FolderPath).Path.TrimEnd('\', '/')
+        $bytes = [System.Text.Encoding]::Unicode.GetBytes($clean)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = $sha.ComputeHash($bytes)
+        } finally {
+            $sha.Dispose()
+        }
+        $sb = New-Object System.Text.StringBuilder
+        for ($i = 0; $i -lt 16; $i++) {
+            $b = $hash[$i]
+            [void]$sb.Append([char]([int][char]'a' + (($b -shr 4) -band 0x0F)))
+            [void]$sb.Append([char]([int][char]'a' + ($b -band 0x0F)))
+        }
+        return $sb.ToString()
+    }
+    $allExtensionIds = @($ExtensionId)
+    foreach ($candidateExtDir in @((Join-Path $installDir 'extension'), $extSource)) {
+        if ($candidateExtDir -and (Test-Path -LiteralPath $candidateExtDir)) {
+            $unpackedId = Get-ChromiumUnpackedExtensionId -FolderPath $candidateExtDir
+            if ($allExtensionIds -notcontains $unpackedId) {
+                $allExtensionIds += $unpackedId
+            }
+        }
+    }
+    & (Join-Path $repoRoot 'scripts\register-nmh-dev.ps1') -ExtensionId $allExtensionIds -TargetExe $installedNmh
 
     $startMenuDir = [Environment]::GetFolderPath('Programs')
     $shortcutPath = Join-Path $startMenuDir 'HMDM.lnk'

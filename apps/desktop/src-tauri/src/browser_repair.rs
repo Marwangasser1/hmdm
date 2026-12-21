@@ -298,15 +298,49 @@ fn detect_browser_installed(browser_id: &str) -> bool {
     candidates.into_iter().any(|p| p.is_file())
 }
 
+pub fn derive_chromium_unpacked_extension_id(ext_dir: &Path) -> String {
+    let canonical = std::fs::canonicalize(ext_dir).unwrap_or_else(|_| ext_dir.to_path_buf());
+    let raw = canonical.to_string_lossy();
+    let no_verbatim = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let clean = no_verbatim.trim_end_matches(['\\', '/']);
+    let utf16_bytes: Vec<u8> = OsStr::new(clean)
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let hex = core_engine::tools::sha256_hex(&utf16_bytes);
+    hex.bytes()
+        .take(32)
+        .map(|b| match b {
+            b'0'..=b'9' => (b'a' + (b - b'0')) as char,
+            b'a'..=b'f' => (b'k' + (b - b'a')) as char,
+            _ => 'a',
+        })
+        .collect()
+}
+
+fn is_valid_chromium_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("chrome-extension://") else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix('/') else {
+        return false;
+    };
+    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+}
+
 pub fn build_chromium_manifest_json(
     nmh_exe: &Path,
     existing_origins: &[String],
 ) -> Result<String, String> {
     let mut origins = BTreeSet::new();
     origins.insert(format!("chrome-extension://{DEFAULT_CHROMIUM_EXT_ID}/"));
+    if let Some(ext_dir) = resolve_bundled_extension_dir() {
+        let unpacked_id = derive_chromium_unpacked_extension_id(&ext_dir);
+        origins.insert(format!("chrome-extension://{unpacked_id}/"));
+    }
     for origin in existing_origins {
         let trimmed = origin.trim();
-        if trimmed.starts_with("chrome-extension://") && trimmed.ends_with('/') {
+        if is_valid_chromium_origin(trimmed) {
             origins.insert(trimmed.to_string());
         }
     }
@@ -476,10 +510,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn derive_chromium_unpacked_extension_id_matches_windows_chromium_formula() {
+        let p = Path::new(r"C:\Users\Gasser\AppData\Local\Programs\HMDM\extension");
+        let id = derive_chromium_unpacked_extension_id(p);
+        assert_eq!(id, "dhlfmhbfhlmpgpnmnjagcboohmjbbhch");
+
+        let with_slash = Path::new(r"C:\Users\Gasser\AppData\Local\Programs\HMDM\extension\");
+        assert_eq!(derive_chromium_unpacked_extension_id(with_slash), id);
+    }
+
+    #[test]
     fn chromium_manifest_preserves_custom_origins_and_default_id() {
         let exe = Path::new(r"C:\Program Files\HMDM\hmdm-nmh.exe");
         let existing = vec![
             "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/".to_string(),
+            "chrome-extension://*/".to_string(),
             "https://evil.example.com/".to_string(),
         ];
         let json = build_chromium_manifest_json(exe, &existing).expect("chromium manifest");
@@ -495,7 +540,7 @@ mod tests {
         assert!(!parsed
             .allowed_origins
             .iter()
-            .any(|o| o.contains("evil.example.com")));
+            .any(|o| o.contains('*') || o.contains("evil.example.com")));
     }
 
     #[test]

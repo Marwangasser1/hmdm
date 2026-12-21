@@ -191,6 +191,9 @@ function renderResultBanner() {
 function applyTheme(theme) {
   currentTheme = VALID_THEMES.includes(theme) ? theme : 'auto';
   document.documentElement.setAttribute('data-theme', currentTheme);
+  try {
+    localStorage.setItem('hmdm_ui_theme', currentTheme);
+  } catch (_) {}
 
   themeAutoBtn.classList.toggle('active', currentTheme === 'auto');
   themeDaylightBtn.classList.toggle('active', currentTheme === 'daylight');
@@ -201,6 +204,9 @@ function applyLanguage(lang) {
   currentLang = lang === 'ar' ? 'ar' : 'en';
   document.documentElement.lang = currentLang;
   document.documentElement.dir = currentLang === 'ar' ? 'rtl' : 'ltr';
+  try {
+    localStorage.setItem('hmdm_ui_lang', currentLang);
+  } catch (_) {}
 
   langEnBtn.classList.toggle('active', currentLang === 'en');
   langArBtn.classList.toggle('active', currentLang === 'ar');

@@ -397,7 +397,11 @@ pub fn is_https_downgrade_redirect(from_url: &str, to_url: &str) -> bool {
     from.scheme().eq_ignore_ascii_case("https") && to.scheme().eq_ignore_ascii_case("http")
 }
 
-pub fn build_platform_http_client_with_connect_timeout(
+static SHARED_DEFAULT_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> =
+    std::sync::OnceLock::new();
+const DEFAULT_SHARED_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn build_fresh_platform_http_client(
     connect_timeout: std::time::Duration,
 ) -> Result<reqwest::Client, ToolError> {
     // ADR-002 locks pure-Rust `ring` crypto (instead of `aws-lc-rs`) to avoid CMake/NASM build friction on Windows.
@@ -426,11 +430,28 @@ pub fn build_platform_http_client_with_connect_timeout(
 
     reqwest::Client::builder()
         .use_preconfigured_tls(tls)
+        .http1_only()
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .pool_max_idle_per_host(32)
         .redirect(redirect_policy)
         .connect_timeout(connect_timeout)
         .user_agent(concat!("HMDM/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| ToolError::Http(format!("HTTP client init failed: {e}")))
+}
+
+pub fn build_platform_http_client_with_connect_timeout(
+    connect_timeout: std::time::Duration,
+) -> Result<reqwest::Client, ToolError> {
+    if connect_timeout == DEFAULT_SHARED_CONNECT_TIMEOUT {
+        if let Some(client) = SHARED_DEFAULT_HTTP_CLIENT.get() {
+            return Ok(client.clone());
+        }
+        let client = build_fresh_platform_http_client(connect_timeout)?;
+        let _ = SHARED_DEFAULT_HTTP_CLIENT.set(client.clone());
+        return Ok(client);
+    }
+    build_fresh_platform_http_client(connect_timeout)
 }
 
 fn validate_tool_download_url(
