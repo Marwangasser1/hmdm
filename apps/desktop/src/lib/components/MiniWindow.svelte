@@ -156,7 +156,7 @@
       <img
         src="/hmdm-logo.png"
         alt="HMDM"
-        class="pointer-events-none h-6 w-6 shrink-0 rounded-full object-cover ring-1 ring-[var(--hmdm-accent)]/35"
+        class="pointer-events-none h-6 w-6 shrink-0 object-contain drop-shadow-sm"
       />
       <span class="pointer-events-none truncate text-[11px] font-bold">
         {dict.miniTitle}

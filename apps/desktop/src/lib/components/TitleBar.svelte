@@ -105,7 +105,7 @@
     <img
       src="/hmdm-logo.png"
       alt="HMDM"
-      class="pointer-events-none h-7 w-7 shrink-0 rounded-full object-cover ring-1 ring-[var(--hmdm-accent)]/35"
+      class="pointer-events-none h-7 w-7 shrink-0 object-contain drop-shadow-sm"
     />
     <span class="pointer-events-none truncate text-xs font-bold tracking-tight text-[var(--hmdm-text)]">
       <bdi dir="ltr">{appName}</bdi>

@@ -1673,7 +1673,7 @@
             <img
               src="/hmdm-logo.png"
               alt="HMDM"
-              class="mb-3 h-24 w-24 rounded-full object-cover ring-2 ring-[var(--hmdm-accent)]/30 shadow-md"
+              class="mb-3 h-28 w-28 object-contain drop-shadow-[0_4px_14px_rgba(0,0,0,0.38)]"
             />
             <p class="text-sm font-bold text-[var(--hmdm-text)]">{t.emptyTitle}</p>
             <p class="mt-1 max-w-md text-xs text-[var(--hmdm-text-muted)]">{t.emptyDesc}</p>

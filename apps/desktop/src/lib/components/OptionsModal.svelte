@@ -419,9 +419,9 @@
   aria-labelledby="optionsModalTitle"
 >
   <div
-    class="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] shadow-2xl"
+    class="flex h-[min(660px,88vh)] w-full max-w-3xl flex-col overflow-hidden rounded-[var(--hmdm-radius)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] shadow-2xl"
   >
-    <div class="flex items-center justify-between border-b border-[var(--hmdm-border)] px-4 py-3">
+    <div class="flex shrink-0 items-center justify-between border-b border-[var(--hmdm-border)] px-4 py-3">
       <h2 id="optionsModalTitle" class="text-sm font-bold">{t.optionsTitle}</h2>
       <button
         type="button"
@@ -437,7 +437,7 @@
     </div>
 
     <!-- 6 Organized Tabs -->
-    <div class="flex flex-wrap gap-1 border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-4 pt-2 text-xs">
+    <div class="flex shrink-0 flex-wrap gap-1 border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-4 pt-2 text-xs">
       {#each [
         ['general', t.tabGeneral],
         ['connection', t.tabConnection],
@@ -458,7 +458,7 @@
       {/each}
     </div>
 
-    <div class="space-y-3 overflow-y-auto p-4 text-xs">
+    <div class="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-xs">
       {#if errorMsg}
         <div
           class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] px-3 py-2 text-[11px] text-[var(--hmdm-danger)]"
@@ -1165,7 +1165,7 @@
             <img
               src="/hmdm-logo.png"
               alt="HMDM"
-              class="h-28 w-28 sm:h-32 sm:w-32 rounded-full object-cover ring-2 ring-[var(--hmdm-accent)]/45 shadow-lg"
+              class="h-32 w-32 sm:h-36 sm:w-36 object-contain drop-shadow-[0_6px_18px_rgba(0,0,0,0.45)]"
             />
             <div class="mt-3 text-base font-bold">
               <bdi dir="ltr">HMDM — {appInfo?.full_name ?? 'Hany Mansi Download Manager'}</bdi>

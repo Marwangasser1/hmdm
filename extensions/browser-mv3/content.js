@@ -415,8 +415,9 @@
     qualityPanel = document.createElement('div');
     qualityPanel.style.cssText = [
       'display: none',
+      'box-sizing: border-box',
       'margin-top: 6px',
-      'width: 270px',
+      'width: 280px',
       'padding: 8px',
       'border: 1px solid #d6d0c4',
       'border-radius: 7px',
@@ -430,12 +431,12 @@
 
     qualityListEl = document.createElement('div');
     qualityListEl.style.cssText =
-      'display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; margin-bottom: 6px;';
+      'display: flex; flex-direction: column; gap: 5px; max-height: 260px; overflow-y: auto; padding-inline-end: 2px; margin-bottom: 6px; box-sizing: border-box;';
 
     moreOptionsBtn = document.createElement('button');
     moreOptionsBtn.type = 'button';
     moreOptionsBtn.style.cssText =
-      'width: 100%; padding: 6px 8px; border: 1px solid #d6d0c4; border-radius: 5px; font-family: inherit; font-size: 11px; font-weight: 600; cursor: pointer;';
+      'box-sizing: border-box; flex: 0 0 auto; width: 100%; padding: 6px 8px; border: 1px solid #d6d0c4; border-radius: 5px; font-family: inherit; font-size: 11px; font-weight: 600; cursor: pointer;';
 
     qualityPanel.appendChild(qualityTitleEl);
     qualityPanel.appendChild(qualityListEl);
@@ -1352,9 +1353,12 @@
           ? rules.formatQualityOptionLabel(fmt)
           : String(fmt?.label || fmt?.yt_dlp_selector || 'Best Available');
       btn.style.cssText = [
+        'box-sizing: border-box',
+        'flex: 0 0 auto',
         'width: 100%',
+        'min-height: 30px',
         'text-align: start',
-        'padding: 6px 8px',
+        'padding: 6px 9px',
         `border: 1px solid ${p.border}`,
         'border-radius: 5px',
         `background: ${p.bgSubtle}`,
@@ -1362,6 +1366,7 @@
         'font-family: inherit',
         'font-size: 11px',
         'font-weight: 600',
+        'line-height: 1.35',
         'cursor: pointer',
         'white-space: nowrap',
         'overflow: hidden',
