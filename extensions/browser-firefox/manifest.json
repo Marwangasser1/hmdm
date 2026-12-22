@@ -39,7 +39,9 @@
   "content_scripts": [
     {
       "matches": [
-        "https://*.instagram.com/*"
+        "https://*.instagram.com/*",
+        "https://*.threads.net/*",
+        "https://*.threads.com/*"
       ],
       "js": [
         "ig_observer.js"

@@ -669,15 +669,42 @@ test('validateImageMagicBytes accepts raster formats and rejects HTML/empty', ()
 });
 
 test('detectSiteUiMode and extractInstagramShortcode identify minimal sites and post codes', () => {
-  assert.equal(rules.detectSiteUiMode('www.instagram.com'), 'minimal_icon');
-  assert.equal(rules.detectSiteUiMode('instagram.com'), 'minimal_icon');
-  assert.equal(rules.detectSiteUiMode('web.whatsapp.com'), 'minimal_icon');
-  assert.equal(rules.detectSiteUiMode('example.com'), 'capsule');
-  assert.equal(rules.detectSiteUiMode('vimeo.com'), 'capsule');
+  const minimalHosts = [
+    ['www.instagram.com', 'instagram'],
+    ['instagram.com', 'instagram'],
+    ['web.whatsapp.com', 'whatsapp'],
+    ['www.facebook.com', 'facebook'],
+    ['m.facebook.com', 'facebook'],
+    ['fb.watch', 'facebook'],
+    ['www.threads.net', 'threads'],
+    ['www.threads.com', 'threads'],
+    ['x.com', 'x'],
+    ['mobile.twitter.com', 'x'],
+    ['www.tiktok.com', 'tiktok'],
+    ['web.telegram.org', 'telegram'],
+    ['www.pinterest.com', 'pinterest'],
+    ['uk.pinterest.co.uk', 'pinterest'],
+    ['www.reddit.com', 'reddit'],
+    ['old.reddit.com', 'reddit'],
+  ];
+  for (const [host, key] of minimalHosts) {
+    assert.equal(rules.detectMinimalSiteKey(host), key, `expected key ${key} for ${host}`);
+    assert.equal(rules.detectSiteUiMode(host), 'minimal_icon', `expected minimal_icon for ${host}`);
+  }
+
+  for (const capsuleHost of ['example.com', 'vimeo.com', 'dailymotion.com', 'www.twitch.tv', 'udemy.com']) {
+    assert.equal(rules.detectMinimalSiteKey(capsuleHost), null, `expected null key for ${capsuleHost}`);
+    assert.equal(rules.detectSiteUiMode(capsuleHost), 'capsule', `expected capsule for ${capsuleHost}`);
+  }
 
   assert.deepEqual(rules.extractInstagramShortcode('https://www.instagram.com/p/C9Abc123_-/'), {
     kind: 'post',
     code: 'C9Abc123_-',
+    storyId: null,
+  });
+  assert.deepEqual(rules.extractInstagramShortcode('https://www.threads.net/@user/post/D7Thr3ads_/'), {
+    kind: 'post',
+    code: 'D7Thr3ads_',
     storyId: null,
   });
   assert.deepEqual(rules.extractInstagramShortcode('https://www.instagram.com/reel/D1XyZ987/'), {

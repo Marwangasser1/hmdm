@@ -208,14 +208,18 @@
   }
 
   function queueCount(queueId: string): number {
-    return downloads.filter((d) => (d.queue_id ?? 'main') === queueId).length;
+    return downloads.filter(
+      (d) => (d.queue_id ?? 'main') === queueId && d.status !== 'completed'
+    ).length;
   }
 
   let filteredDownloads = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
     return downloads.filter((item) => {
       if (selectedQueueFilter) {
-        if ((item.queue_id ?? 'main') !== selectedQueueFilter) return false;
+        if ((item.queue_id ?? 'main') !== selectedQueueFilter || item.status === 'completed') {
+          return false;
+        }
       } else {
         const catMatch =
           selectedCategory === 'all'

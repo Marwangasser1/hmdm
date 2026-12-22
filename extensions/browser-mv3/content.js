@@ -495,16 +495,20 @@
 
     shadowRootRef.appendChild(pillWrap);
 
-    pillWrap.addEventListener('mouseenter', () => {
+    const onPillEnter = () => {
       pointerInsidePill = true;
       clearHideTimers();
-    });
-    pillWrap.addEventListener('mouseleave', () => {
+    };
+    const onPillLeave = () => {
       pointerInsidePill = false;
-      if (!helpOpen && !qualityOpen && activeVideo) {
-        if (!activeVideo.paused) scheduleInactivityAutoHide(1800);
+      if (!helpOpen && !qualityOpen && activeVideo && !activeVideo.paused) {
+        scheduleInactivityAutoHide(1800);
       }
-    });
+    };
+    pillWrap.addEventListener('pointerenter', onPillEnter);
+    pillWrap.addEventListener('mouseenter', onPillEnter);
+    pillWrap.addEventListener('pointerleave', onPillLeave);
+    pillWrap.addEventListener('mouseleave', onPillLeave);
 
     pillBtn.addEventListener('click', (e) => {
       e.preventDefault();
@@ -1641,6 +1645,16 @@
     if (repositionRaf !== null) return;
     repositionRaf = requestAnimationFrame(() => {
       repositionRaf = null;
+      if (isMinimalSite) {
+        if (minHost && minHost.style.display !== 'none' && minActiveContainer && minActiveFrame) {
+          if (!minActiveFrame.isConnected) {
+            hideMinimalAnchor();
+            return;
+          }
+          applyMinimalAnchorPosition(minActiveContainer, minActiveFrame);
+        }
+        return;
+      }
       if (pillWrap && pillWrap.style.display !== 'none') {
         if (activeMediaKind === 'image' && activeImage) {
           positionForTarget(activeImage, 'image');
@@ -1707,13 +1721,22 @@
   // =========================================================================
   // Minimal Story-Arrow Adapter for Instagram & WhatsApp Web
   // =========================================================================
+  const rulesRef = globalThis.HmdmMediaRules;
+  const minimalSiteKey =
+    rulesRef && typeof rulesRef.detectMinimalSiteKey === 'function'
+      ? rulesRef.detectMinimalSiteKey(location.hostname)
+      : null;
   const siteUiMode =
-    globalThis.HmdmMediaRules && typeof globalThis.HmdmMediaRules.detectSiteUiMode === 'function'
-      ? globalThis.HmdmMediaRules.detectSiteUiMode(location.hostname)
+    rulesRef && typeof rulesRef.detectSiteUiMode === 'function'
+      ? rulesRef.detectSiteUiMode(location.hostname)
       : 'capsule';
   const isMinimalSite = siteUiMode === 'minimal_icon';
-  const isInstagramSite =
-    location.hostname === 'instagram.com' || location.hostname.endsWith('.instagram.com');
+  const isInstagramSite = minimalSiteKey === 'instagram';
+  const isThreadsSite = minimalSiteKey === 'threads';
+  const isWhatsAppSite = minimalSiteKey === 'whatsapp';
+  const isEncryptedMinimalHost = Boolean(
+    rulesRef && typeof rulesRef.isEncryptedWebAppHost === 'function' && rulesRef.isEncryptedWebAppHost(location.hostname)
+  );
 
   let minHost = null;
   let minShadow = null;
@@ -1837,35 +1860,147 @@
     }, 2600);
   }
 
-  function findMinimalContainer(target) {
-    if (!target || typeof target.closest !== 'function') return null;
-    if (minHost && target === minHost) return minActiveContainer;
-    if (isInstagramSite) {
-      const article = target.closest('article');
+  function closestAcrossShadow(target, event, selector) {
+    if (target && typeof target.closest === 'function') {
+      const hit = target.closest(selector);
+      if (hit) return hit;
+    }
+    if (event && typeof event.composedPath === 'function') {
+      const path = event.composedPath();
+      for (const node of path) {
+        if (node && node.nodeType === 1 && typeof node.matches === 'function') {
+          try {
+            if (node.matches(selector)) return node;
+          } catch (_) {}
+        }
+      }
+    }
+    return null;
+  }
+
+  function isWhatsAppStatusViewer(el) {
+    if (!isWhatsAppSite || !el || typeof el.querySelectorAll !== 'function') return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < window.innerWidth * 0.55 || rect.height < window.innerHeight * 0.55) {
+      return false;
+    }
+    if (el.querySelector('[role="progressbar"], [data-testid*="status-progress"], [data-testid*="status-v3"]')) {
+      return true;
+    }
+    // Heuristic for Status/Story top segmented progress bars
+    const topBars = Array.from(el.querySelectorAll('div, span')).filter((n) => {
+      if (minHost && minHost.contains(n)) return false;
+      const r = n.getBoundingClientRect();
+      return (
+        r.height >= 1 &&
+        r.height <= 8 &&
+        r.width >= 40 &&
+        r.top - rect.top >= 0 &&
+        r.top - rect.top <= 48
+      );
+    });
+    if (topBars.length >= 2) return true;
+
+    // Or a compact horizontal top-controls row (menu / mute / pause) under the progress bar
+    const rowBtns = Array.from(el.querySelectorAll('button, [role="button"], a[role="button"]')).filter((b) => {
+      if (minHost && minHost.contains(b)) return false;
+      const r = b.getBoundingClientRect();
+      const topRel = r.top - rect.top;
+      return r.width >= 18 && r.width <= 56 && r.height >= 18 && r.height <= 56 && topRel >= 12 && topRel <= 130;
+    });
+    return rowBtns.length >= 2;
+  }
+
+  function findMinimalContainer(target, event) {
+    if (!target) return null;
+    if (minHost && (target === minHost || (typeof minHost.contains === 'function' && minHost.contains(target)))) {
+      return minActiveContainer;
+    }
+    const c = (sel) => closestAcrossShadow(target, event, sel);
+
+    if (minimalSiteKey === 'instagram') {
+      const article = c('article');
       if (article) return article;
-      const dialog = target.closest('[role="dialog"]');
+      const dialog = c('[role="dialog"]');
       if (dialog) return dialog;
-      const sec = target.closest('section');
+      const sec = c('section');
       if (sec) {
         const r = sec.getBoundingClientRect();
         if (r.width >= 240 && r.height >= 260) return sec;
       }
-      const media = target.closest('video, img');
-      if (media) return media.parentElement;
+      const media = c('video, img');
+      return media ? media.parentElement : null;
+    }
+
+    if (minimalSiteKey === 'whatsapp') {
+      const viewer = c('[data-animate-media-viewer], [data-testid="media-viewer"], [data-testid="status-v3-viewer"], [role="dialog"]');
+      if (viewer && isWhatsAppStatusViewer(viewer)) return viewer;
+      const media = c('video, img');
+      if (media && (isVideoEligible(media) || isImageEligible(media))) {
+        return media.parentElement || media;
+      }
+      if (viewer) return viewer;
       return null;
     }
-    // WhatsApp Web: chat media bubble, full-screen viewer, or status viewer
-    const media = target.closest('video, img');
-    if (media && (isVideoEligible(media) || isImageEligible(media))) {
-      return media.parentElement || media;
+
+    if (minimalSiteKey === 'facebook') {
+      const el = c('[role="dialog"], [data-pagelet*="Reel"], [role="article"], article');
+      if (el) return el;
+      const media = c('video, img');
+      return media ? media.parentElement : null;
     }
-    const viewer = target.closest('[data-animate-media-viewer], [data-testid="media-viewer"], [role="dialog"]');
-    if (viewer) return viewer;
-    return null;
+
+    if (minimalSiteKey === 'threads') {
+      const el = c('[data-pressable-container="true"], [role="dialog"], article');
+      if (el) return el;
+      const media = c('video, img');
+      return media ? media.parentElement : null;
+    }
+
+    if (minimalSiteKey === 'x') {
+      const el = c('[data-testid="tweetPhoto"], [data-testid="videoPlayer"], [role="dialog"], article[data-testid="tweet"]');
+      if (el) return el;
+      const media = c('video, img');
+      return media ? media.parentElement : null;
+    }
+
+    if (minimalSiteKey === 'tiktok') {
+      const el = c('[class*="DivVideoContainer"], [class*="VideoWrapper"], [data-e2e="browse-video"], [data-e2e="recommend-list-item-container"], [role="dialog"], article');
+      if (el) return el;
+      const media = c('video, img');
+      return media ? media.parentElement : null;
+    }
+
+    if (minimalSiteKey === 'telegram') {
+      const el = c('.media-viewer-whole, #MediaViewer, .MediaViewer, [class*="MediaViewer"], [role="dialog"], .media-container, .attachment');
+      if (el) return el;
+      const media = c('video, img');
+      return media ? media.parentElement : null;
+    }
+
+    if (minimalSiteKey === 'pinterest') {
+      const el = c('[data-test-id="closeup-body-image-container"], [data-test-id="closeup-image"], [data-test-id="pinWrapper"], [data-test-id="pin"], [role="listitem"]');
+      if (el) return el;
+      const media = c('video, img');
+      return media ? media.parentElement : null;
+    }
+
+    if (minimalSiteKey === 'reddit') {
+      const el = c('shreddit-media-lightbox, gallery-carousel, shreddit-player, shreddit-post, [data-testid="post-container"], [role="dialog"], article');
+      if (el) return el;
+      const media = c('video, img');
+      return media ? media.parentElement : null;
+    }
+
+    const media = c('video, img');
+    return media ? media.parentElement : null;
   }
 
   function getClippingFrame(container) {
     if (!container || typeof container.querySelector !== 'function') return null;
+    if (isWhatsAppSite && isWhatsAppStatusViewer(container)) {
+      return container;
+    }
     // Prefer the largest visible media element inside the container, then climb to its overflow:hidden clipping frame.
     const candidates = Array.from(container.querySelectorAll('video, img')).filter((el) => {
       const r = el.getBoundingClientRect();
@@ -1905,36 +2040,225 @@
     return bestMedia.parentElement || container;
   }
 
-  function computeCornerOffset(frame) {
-    // Avoid Instagram Reels `•••` / Stories mute+pause+`•••` / WhatsApp viewer buttons in top-end corner.
-    let offsetTop = 10;
-    let offsetEnd = 10;
-    try {
-      const fRect = frame.getBoundingClientRect();
-      const buttons = frame.querySelectorAll('button, [role="button"], a[role="button"]');
-      let maxOccupiedFromRight = 0;
-      let storyBarDetected = false;
-      for (const b of buttons) {
-        if (minHost && minHost.contains(b)) continue;
+  function rectsOverlapWithMargin(a, b, margin) {
+    return !(
+      a.right + margin <= b.left ||
+      a.left - margin >= b.right ||
+      a.bottom + margin <= b.top ||
+      a.top - margin >= b.bottom
+    );
+  }
+
+  function collectFrameObstacles(container, frame, fRect) {
+    const sel =
+      'button, [role="button"], a[role="button"], [data-test-id*="Save"], [data-test-id*="save"], [data-testid*="close"], [class*="counter"]';
+    const seen = new Set();
+    const out = [];
+    const roots = [frame];
+    if (container && container !== frame && (minimalSiteKey === 'telegram' || minimalSiteKey === 'facebook' || minimalSiteKey === 'x' || minimalSiteKey === 'reddit' || minimalSiteKey === 'pinterest')) {
+      roots.push(container);
+    }
+    for (const root of roots) {
+      let nodes = [];
+      try {
+        nodes = Array.from(root.querySelectorAll(sel));
+      } catch (_) {}
+      for (const n of nodes) {
+        if (seen.has(n)) continue;
+        seen.add(n);
+        if (minHost && (n === minHost || minHost.contains(n))) continue;
+        const r = n.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) continue;
+        if (r.width > fRect.width * 0.65 || r.height > fRect.height * 0.65) continue;
+        if (r.bottom <= fRect.top || r.top >= fRect.bottom || r.right <= fRect.left || r.left >= fRect.right) {
+          continue;
+        }
+        out.push({
+          left: r.left - fRect.left,
+          top: r.top - fRect.top,
+          right: r.right - fRect.left,
+          bottom: r.bottom - fRect.top,
+          width: r.width,
+          height: r.height,
+        });
+      }
+    }
+    return out;
+  }
+
+  function computeWhatsAppStatusPosition(container, fRect) {
+    const btns = Array.from(container.querySelectorAll('button, [role="button"], a[role="button"]'))
+      .filter((b) => {
+        if (minHost && minHost.contains(b)) return false;
         const r = b.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0 || r.width > 120 || r.height > 72) continue;
-        const distFromRight = fRect.right - r.left;
-        const distFromTop = r.top - fRect.top;
-        if (distFromTop >= -4 && distFromTop <= 64 && r.right >= fRect.right - 160 && r.left <= fRect.right) {
-          if (distFromRight > maxOccupiedFromRight && distFromRight < fRect.width * 0.6) {
-            maxOccupiedFromRight = distFromRight;
-          }
-          if (distFromTop > 14 && distFromTop < 48) {
-            storyBarDetected = true;
-          }
+        const topRel = r.top - fRect.top;
+        return r.width >= 18 && r.width <= 56 && r.height >= 18 && r.height <= 56 && topRel >= 12 && topRel <= 130;
+      })
+      .map((b) => {
+        const r = b.getBoundingClientRect();
+        return {
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          bottom: r.bottom,
+          cx: r.left + r.width / 2,
+          cy: r.top + r.height / 2,
+        };
+      });
+
+    if (btns.length === 0) {
+      return { mode: 'physical', top: 44, left: Math.max(8, Math.round(fRect.width - 44)) };
+    }
+
+    // Group buttons into horizontal rows (within ±18px centerY)
+    const clusters = [];
+    for (const btn of btns) {
+      let group = clusters.find((g) => Math.abs(g.cy - btn.cy) <= 18);
+      if (!group) {
+        group = { items: [], cy: btn.cy };
+        clusters.push(group);
+      }
+      group.items.push(btn);
+      group.cy = group.items.reduce((sum, x) => sum + x.cy, 0) / group.items.length;
+    }
+    // Prefer the top-most row with >= 2 icons (e.g. [⋮][🔊][⏸]), else top-most cluster
+    clusters.sort((a, b) => {
+      const aMulti = a.items.length >= 2 ? 0 : 1;
+      const bMulti = b.items.length >= 2 ? 0 : 1;
+      if (aMulti !== bMulti) return aMulti - bMulti;
+      return a.cy - b.cy;
+    });
+    const row = clusters[0];
+    const clusterLeft = Math.min(...row.items.map((i) => i.left));
+    const clusterRight = Math.max(...row.items.map((i) => i.right));
+    const clusterCenterX = (clusterLeft + clusterRight) / 2;
+    const top = Math.round(Math.max(8, Math.min(fRect.height - 42, row.cy - fRect.top - 17)));
+
+    const onLeftHalf = clusterCenterX < fRect.left + fRect.width / 2;
+    let left;
+    if (onLeftHalf) {
+      // Arabic RTL: [⋮] [🔊] [⏸] on the left side -> sit ~10px to the left of ⋮; fallback right of ⏸ if tight
+      if (clusterLeft - fRect.left >= 50) {
+        left = Math.round(clusterLeft - fRect.left - 44);
+      } else {
+        left = Math.round(clusterRight - fRect.left + 10);
+      }
+    } else {
+      // English LTR: [⏸] [🔊] [⋮] on the right side -> sit ~10px to the right of ⋮; fallback left of ⏸ if tight
+      if (fRect.right - clusterRight >= 50) {
+        left = Math.round(clusterRight - fRect.left + 10);
+      } else {
+        left = Math.round(clusterLeft - fRect.left - 44);
+      }
+    }
+    left = Math.max(8, Math.min(Math.round(fRect.width - 42), left));
+    return { mode: 'physical', top, left };
+  }
+
+  function computeAnchorPosition(siteKey, container, frame) {
+    // Keep regular WhatsApp chat media button placement unchanged.
+    if (siteKey === 'whatsapp' && !isWhatsAppStatusViewer(container)) {
+      return { mode: 'logical', offsetTop: 10, offsetEnd: 10 };
+    }
+    const fRect = frame.getBoundingClientRect();
+    if (siteKey === 'whatsapp') {
+      return computeWhatsAppStatusPosition(container, fRect);
+    }
+
+    const size = 34;
+    const margin = 6;
+    const w = fRect.width;
+    const h = fRect.height;
+    const obstacles = collectFrameObstacles(container, frame, fRect);
+
+    const clamp = (left, top) => ({
+      left: Math.round(Math.max(8, Math.min(w - size - 8, left))),
+      top: Math.round(Math.max(8, Math.min(h - size - 8, top))),
+    });
+    const isClear = (left, top) => {
+      if (left < 6 || top < 6 || left + size > w - 6 || top + size > h - 6) return false;
+      const cand = { left, top, right: left + size, bottom: top + size };
+      return obstacles.every((o) => !rectsOverlapWithMargin(cand, o, margin));
+    };
+
+    const topRightObs = obstacles.filter(
+      (o) => o.top <= 72 && o.right >= w - 280 && o.left <= w && o.width <= 180
+    );
+    const trClusterLeft = topRightObs.length > 0 ? Math.min(...topRightObs.map((o) => o.left)) : w - 10;
+    const trClusterTop =
+      topRightObs.length > 0
+        ? Math.max(8, Math.min(h - size - 8, Math.round(topRightObs[0].top + topRightObs[0].height / 2 - size / 2)))
+        : 10;
+
+    const topLeftObs = obstacles.filter(
+      (o) => o.top <= 72 && o.left <= 180 && o.right >= 0 && o.width <= 180
+    );
+    const tlClusterRight = topLeftObs.length > 0 ? Math.max(...topLeftObs.map((o) => o.right)) : 0;
+
+    const candidates = [];
+    if (siteKey === 'pinterest') {
+      // Avoid Pinterest's big top-right red Save button first.
+      candidates.push(clamp(12, 12));
+      if (tlClusterRight > 0) candidates.push(clamp(tlClusterRight + 10, 12));
+      if (topRightObs.length > 0) candidates.push(clamp(trClusterLeft - size - 10, trClusterTop));
+      candidates.push(clamp(12, h - size - 12));
+      candidates.push(clamp(w - size - 10, 10));
+    } else {
+      candidates.push(clamp(w - size - 10, 10));
+      if (topRightObs.length > 0) {
+        candidates.push(clamp(trClusterLeft - size - 10, trClusterTop));
+        candidates.push(clamp(trClusterLeft - size - 10, 10));
+      }
+      candidates.push(clamp(10, 10));
+      if (tlClusterRight > 0) candidates.push(clamp(tlClusterRight + 10, 10));
+      candidates.push(clamp(10, h - size - 12));
+      if (topRightObs.length > 0) {
+        const belowTop = Math.max(...topRightObs.map((o) => o.bottom)) + 10;
+        candidates.push(clamp(w - size - 10, belowTop));
+      }
+    }
+
+    for (const c of candidates) {
+      if (isClear(c.left, c.top)) {
+        return { mode: 'physical', top: c.top, left: c.left };
+      }
+    }
+    const fallback = candidates[0] || clamp(10, 10);
+    return { mode: 'physical', top: fallback.top, left: fallback.left };
+  }
+
+  function applyMinimalAnchorPosition(container, frame) {
+    if (!minHost || !frame) return;
+    const fRect = frame.getBoundingClientRect();
+    const pos = computeAnchorPosition(minimalSiteKey, container, frame);
+    if (pos.mode === 'logical') {
+      minHost.style.top = '';
+      minHost.style.left = '';
+      minHost.style.right = '';
+      minHost.style.insetBlockStart = `${pos.offsetTop}px`;
+      minHost.style.insetInlineEnd = `${pos.offsetEnd}px`;
+      if (minToast) {
+        minToast.style.insetInlineEnd = '0';
+        minToast.style.left = '';
+        minToast.style.right = '';
+      }
+    } else {
+      minHost.style.insetBlockStart = '';
+      minHost.style.insetInlineEnd = '';
+      minHost.style.right = 'auto';
+      minHost.style.top = `${pos.top}px`;
+      minHost.style.left = `${pos.left}px`;
+      if (minToast) {
+        minToast.style.insetInlineEnd = '';
+        if (pos.left < fRect.width / 2) {
+          minToast.style.left = '0';
+          minToast.style.right = 'auto';
+        } else {
+          minToast.style.left = 'auto';
+          minToast.style.right = '0';
         }
       }
-      if (maxOccupiedFromRight > 0) {
-        offsetEnd = Math.round(Math.min(fRect.width - 46, maxOccupiedFromRight + 10));
-        if (storyBarDetected) offsetTop = 16;
-      }
-    } catch (_) {}
-    return { offsetTop, offsetEnd };
+    }
   }
 
   function mountMinimalAnchor(container, frame) {
@@ -1950,9 +2274,7 @@
     if (minHost.parentElement !== frame) {
       frame.appendChild(minHost);
     }
-    const { offsetTop, offsetEnd } = computeCornerOffset(frame);
-    minHost.style.insetBlockStart = `${offsetTop}px`;
-    minHost.style.insetInlineEnd = `${offsetEnd}px`;
+    applyMinimalAnchorPosition(container, frame);
     minHost.style.display = 'block';
     const dict = STRINGS[uiLang] || STRINGS.en;
     minBtn.title = dict.download;
@@ -2008,6 +2330,178 @@
     });
   }
 
+  function resolveSocialPermalink(container) {
+    if (!container || typeof container.querySelector !== 'function') return location.href;
+    const pick = (sel) => {
+      const a = container.querySelector(sel);
+      if (a && a.href && /^https?:\/\//i.test(a.href)) return a.href;
+      return null;
+    };
+    if (minimalSiteKey === 'facebook') {
+      return (
+        pick('a[href*="/reel/"], a[href*="/videos/"], a[href*="/watch"], a[href*="/share/v/"], a[href*="/share/r/"]') ||
+        location.href
+      );
+    }
+    if (minimalSiteKey === 'x') {
+      return pick('a[href*="/status/"]') || location.href;
+    }
+    if (minimalSiteKey === 'tiktok') {
+      return pick('a[href*="/video/"], a[href*="/photo/"]') || location.href;
+    }
+    if (minimalSiteKey === 'pinterest') {
+      return pick('a[href*="/pin/"]') || location.href;
+    }
+    if (minimalSiteKey === 'reddit') {
+      const post = container.closest?.('shreddit-post') || container.querySelector('shreddit-post[permalink]');
+      const perma = post && typeof post.getAttribute === 'function' ? post.getAttribute('permalink') : '';
+      if (perma) {
+        try {
+          return new URL(perma, location.origin).href;
+        } catch (_) {}
+      }
+      return pick('a[href*="/comments/"]') || location.href;
+    }
+    return location.href;
+  }
+
+  async function resolveSocialImageClick(active) {
+    const rules = globalThis.HmdmMediaRules;
+    const dict = STRINGS[uiLang] || STRINGS.en;
+    const url = resolveBestImageUrl(active.el);
+    if (url && /^https?:\/\//i.test(url)) {
+      const filename =
+        rules && typeof rules.buildSmartMediaFilename === 'function'
+          ? rules.buildSmartMediaFilename(location.href, document.title || '', url, '', 'image', new Date())
+          : makeLocalFilename('image/jpeg', 'image');
+      const directRes = await new Promise((resolve) => {
+        chrome.runtime.sendMessage(
+          {
+            action: 'download_media',
+            url,
+            page_url: location.href,
+            title: document.title || '',
+            filename,
+            source_kind: 'direct',
+            headers: { Referer: `${location.origin}/` },
+            subtitles: [],
+          },
+          (reply) => {
+            if (chrome.runtime.lastError || !reply || !reply.ok || reply.response?.type === 'error') {
+              resolve({ ok: false });
+            } else {
+              resolve({ ok: true, savedInHmdm: true });
+            }
+          }
+        );
+      });
+      if (directRes.ok) return directRes;
+    }
+    const fallback = await saveImageFromTabContext(active.el, url);
+    if (fallback && fallback.ok) return fallback;
+    return { ok: false, error: dict.failedImage };
+  }
+
+  async function resolveSocialVideoClick(container, active) {
+    const rules = globalThis.HmdmMediaRules;
+    const dict = STRINGS[uiLang] || STRINGS.en;
+    const videoSrc = resolveVideoSourceUrl(active.el);
+    const postUrl = resolveSocialPermalink(container);
+
+    const sendReq = (payload) =>
+      new Promise((resolve) => {
+        chrome.runtime.sendMessage(payload, (reply) => {
+          if (chrome.runtime.lastError || !reply || !reply.ok || reply.response?.type === 'error') {
+            resolve({ ok: false, error: dict.failed });
+          } else {
+            resolve({ ok: true, savedInHmdm: true });
+          }
+        });
+      });
+
+    // 1. Direct progressive http(s) video src
+    if (videoSrc && /^https?:\/\//i.test(videoSrc)) {
+      const filename =
+        rules && typeof rules.buildSmartMediaFilename === 'function'
+          ? rules.buildSmartMediaFilename(postUrl, document.title || '', videoSrc, 'video/mp4', 'video', new Date())
+          : makeLocalFilename('video/mp4', 'video');
+      return await sendReq({
+        action: 'download_media',
+        url: videoSrc,
+        page_url: postUrl,
+        title: document.title || '',
+        filename,
+        source_kind: 'direct',
+        headers: { Referer: `${location.origin}/` },
+        subtitles: [],
+      });
+    }
+
+    // 2. Facebook /stories/: prefer newest non-DRM paired Meta stream from tabMedia
+    if (minimalSiteKey === 'facebook' && location.pathname.includes('/stories/')) {
+      const tabInfo = await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ action: 'get_tab_media' }, (res) => {
+          if (chrome.runtime.lastError) resolve({ ok: false });
+          else resolve(res || { ok: false });
+        });
+      });
+      const hit = (Array.isArray(tabInfo?.media) ? tabInfo.media : []).find((m) => m && !m.isDrm && m.url);
+      if (hit) {
+        const filename =
+          rules && typeof rules.buildSmartMediaFilename === 'function'
+            ? rules.buildSmartMediaFilename(postUrl, document.title || '', hit.url, 'video/mp4', 'video', new Date())
+            : makeLocalFilename('video/mp4', 'video');
+        return await sendReq({
+          action: 'download_media',
+          url: hit.url,
+          audio_url: hit.audioUrl || null,
+          page_url: postUrl,
+          title: document.title || '',
+          filename,
+          source_kind: hit.kind || 'direct',
+          headers: Object.assign({ Referer: `${location.origin}/` }, hit.headers || {}),
+          subtitles: hit.subtitles || [],
+        });
+      }
+    }
+
+    // 3. Per-site permalink (routes through HMDM's video engine cleanly)
+    if (postUrl && /^https?:\/\//i.test(postUrl)) {
+      const res = await sendReq({
+        action: 'download_media',
+        url: postUrl,
+        page_url: postUrl,
+        title: document.title || '',
+        source_kind: null,
+        headers: { Referer: `${location.origin}/` },
+        subtitles: [],
+      });
+      if (res.ok) return res;
+    }
+
+    // 4. Fallback: newest non-DRM tabMedia manifest/stream
+    const tabInfo = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ action: 'get_tab_media' }, (res) => {
+        if (chrome.runtime.lastError) resolve({ ok: false });
+        else resolve(res || { ok: false });
+      });
+    });
+    const fallbackMedia = (Array.isArray(tabInfo?.media) ? tabInfo.media : []).find((m) => m && !m.isDrm && m.url);
+    if (fallbackMedia) {
+      return await sendReq({
+        action: 'download_media',
+        url: fallbackMedia.url,
+        audio_url: fallbackMedia.audioUrl || null,
+        page_url: postUrl || location.href,
+        title: document.title || '',
+        source_kind: fallbackMedia.kind || null,
+        headers: Object.assign({ Referer: `${location.origin}/` }, fallbackMedia.headers || {}),
+        subtitles: fallbackMedia.subtitles || [],
+      });
+    }
+    return { ok: false, error: dict.failed };
+  }
+
   async function resolveInstagramClick(container, frame, active) {
     const rules = globalThis.HmdmMediaRules;
     const dict = STRINGS[uiLang] || STRINGS.en;
@@ -2028,7 +2522,7 @@
             title: document.title || '',
             filename,
             source_kind: 'direct',
-            headers: { Referer: 'https://www.instagram.com/' },
+            headers: { Referer: `${location.origin}/` },
             subtitles: [],
           },
           (reply) => {
@@ -2044,7 +2538,7 @@
 
     // Video: element-first via shortcode/storyId + ig_observer.js progressive video_versions[0].url
     let postHref = location.href;
-    const postLink = container && container.querySelector ? container.querySelector('a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"]') : null;
+    const postLink = container && container.querySelector ? container.querySelector('a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"], a[href*="/post/"]') : null;
     if (postLink && postLink.href) postHref = postLink.href;
     const parsedCode =
       rules && typeof rules.extractInstagramShortcode === 'function'
@@ -2063,6 +2557,13 @@
       if (!videoUrl && obsItem.videoUrl) videoUrl = obsItem.videoUrl;
     }
 
+    if (!videoUrl) {
+      const directSrc = resolveVideoSourceUrl(active.el);
+      if (directSrc && /^https?:\/\//i.test(directSrc)) {
+        videoUrl = directSrc;
+      }
+    }
+
     if (videoUrl) {
       minResolvedCache.set(container, { url: videoUrl });
       const filename =
@@ -2078,7 +2579,7 @@
             title: document.title || '',
             filename,
             source_kind: 'direct',
-            headers: { Referer: 'https://www.instagram.com/' },
+            headers: { Referer: `${location.origin}/` },
             subtitles: [],
           },
           (reply) => {
@@ -2118,7 +2619,7 @@
             title: document.title || '',
             filename,
             source_kind: exactMatch.kind || 'direct',
-            headers: Object.assign({ Referer: 'https://www.instagram.com/' }, exactMatch.headers || {}),
+            headers: Object.assign({ Referer: `${location.origin}/` }, exactMatch.headers || {}),
             subtitles: exactMatch.subtitles || [],
           },
           (reply) => {
@@ -2149,20 +2650,26 @@
       }
 
       let res;
-      if (isInstagramSite) {
+      if (isInstagramSite || isThreadsSite) {
         res = await resolveInstagramClick(minActiveContainer, minActiveFrame, active);
-      } else if (active.kind === 'image') {
-        res = await saveImageFromTabContext(active.el, resolveBestImageUrl(active.el));
-      } else {
-        const videoSrc = resolveVideoSourceUrl(active.el);
-        const saved = await tryInTabDirectSave(videoSrc, 'video');
-        if (saved.ok) {
-          res = await sendBlobToHmdm(saved.blob, saved.filename, saved.mimeType, 'video', (txt, tone) => {
-            showMinimalToast(txt, tone);
-          });
+      } else if (isEncryptedMinimalHost) {
+        if (active.kind === 'image') {
+          res = await saveImageFromTabContext(active.el, resolveBestImageUrl(active.el));
         } else {
-          res = { ok: false, error: dict.encryptedFallback };
+          const videoSrc = resolveVideoSourceUrl(active.el);
+          const saved = await tryInTabDirectSave(videoSrc, 'video');
+          if (saved.ok) {
+            res = await sendBlobToHmdm(saved.blob, saved.filename, saved.mimeType, 'video', (txt, tone) => {
+              showMinimalToast(txt, tone);
+            });
+          } else {
+            res = { ok: false, error: dict.encryptedFallback };
+          }
         }
+      } else if (active.kind === 'image') {
+        res = await resolveSocialImageClick(active);
+      } else {
+        res = await resolveSocialVideoClick(minActiveContainer, active);
       }
 
       if (res && res.ok) {
@@ -2188,7 +2695,7 @@
     }
   }
 
-  function evaluatePointerAt(x, y) {
+  function evaluateCapsuleHover(event) {
     syncSpaNavigation();
     if (isMinimalSite) return;
     if (isCurrentSiteHidden()) {
@@ -2196,26 +2703,39 @@
       return;
     }
 
-    if (pillWrap && pillWrap.style.display !== 'none') {
-      const pRect = pillWrap.getBoundingClientRect();
-      if (pRect.width > 0 && isPointInRect(x, y, pRect)) {
-        pointerInsidePill = true;
-        clearHideTimers();
-        return;
-      }
+    const t = event && event.target;
+    const path = event && typeof event.composedPath === 'function' ? event.composedPath() : null;
+    if (
+      hostEl &&
+      (t === hostEl || (typeof hostEl.contains === 'function' && hostEl.contains(t)) || (path && path.includes(hostEl)))
+    ) {
+      pointerInsidePill = true;
+      clearHideTimers();
+      return;
     }
+
     pointerInsidePill = false;
     if (helpOpen || qualityOpen || busy) return;
 
-    let hitVideo = null;
-    const videos = document.querySelectorAll('video');
-    for (const v of videos) {
-      bindVideo(v);
-      if (!isVideoEligible(v)) continue;
-      const rect = v.getBoundingClientRect();
-      if (isPointInRect(x, y, rect)) {
-        hitVideo = v;
-        break;
+    const x = event.clientX;
+    const y = event.clientY;
+    const pillVisible = Boolean(pillWrap && pillWrap.style.display !== 'none');
+
+    // Element-anchored lookup (videos first, then images)
+    let hitVideo = closestAcrossShadow(t, event, 'video');
+    if (hitVideo) {
+      bindVideo(hitVideo);
+      if (!isVideoEligible(hitVideo)) hitVideo = null;
+    }
+    if (!hitVideo) {
+      const videos = document.querySelectorAll('video');
+      for (const v of videos) {
+        bindVideo(v);
+        if (!isVideoEligible(v)) continue;
+        if (isPointInRect(x, y, v.getBoundingClientRect())) {
+          hitVideo = v;
+          break;
+        }
       }
     }
 
@@ -2230,6 +2750,10 @@
         clearTimeout(hideTimeout);
         hideTimeout = null;
       }
+      // Stability lock: do not re-anchor or flicker when cursor moves inside the already-anchored video.
+      if (pillVisible && activeMediaKind === 'video' && activeVideo === hitVideo) {
+        return;
+      }
       positionForTarget(hitVideo, 'video');
       scheduleProbePrewarm(hitVideo);
       if (!hitVideo.paused) {
@@ -2238,18 +2762,20 @@
       return;
     }
 
-    // No video under cursor: scan eligible images by bounding rect (pierces transparent overlays like Instagram _aagw).
-    let hitImage = null;
-    let bestImgArea = 0;
-    const images = document.querySelectorAll('img');
-    for (const img of images) {
-      if (!isImageEligible(img)) continue;
-      const rect = img.getBoundingClientRect();
-      if (isPointInRect(x, y, rect)) {
-        const area = rect.width * rect.height;
-        if (area >= bestImgArea) {
-          bestImgArea = area;
-          hitImage = img;
+    let hitImage = closestAcrossShadow(t, event, 'img');
+    if (hitImage && !isImageEligible(hitImage)) hitImage = null;
+    if (!hitImage) {
+      let bestImgArea = 0;
+      const images = document.querySelectorAll('img');
+      for (const img of images) {
+        if (!isImageEligible(img)) continue;
+        const rect = img.getBoundingClientRect();
+        if (isPointInRect(x, y, rect)) {
+          const area = rect.width * rect.height;
+          if (area >= bestImgArea) {
+            bestImgArea = area;
+            hitImage = img;
+          }
         }
       }
     }
@@ -2265,8 +2791,23 @@
         clearTimeout(hideTimeout);
         hideTimeout = null;
       }
+      if (pillVisible && activeMediaKind === 'image' && activeImage === hitImage) {
+        return;
+      }
       positionForTarget(hitImage, 'image');
-    } else if (pillWrap && pillWrap.style.display !== 'none') {
+      return;
+    }
+
+    if (pillVisible) {
+      // Keep anchored when moving across overlaid player controls/subtitles inside active media rect.
+      const currentEl = activeMediaKind === 'image' ? activeImage : activeVideo;
+      if (currentEl && currentEl.isConnected && isPointInRect(x, y, currentEl.getBoundingClientRect())) {
+        if (hideTimeout) {
+          clearTimeout(hideTimeout);
+          hideTimeout = null;
+        }
+        return;
+      }
       if (!hideTimeout) {
         hideTimeout = setTimeout(() => {
           hideTimeout = null;
@@ -2291,7 +2832,7 @@
         if (dismissedForKey === key || downloadedForKey === key) return;
         if (!isVideoEligible(video)) return;
         if (isMinimalSite) {
-          const container = findMinimalContainer(video);
+          const container = findMinimalContainer(video, null);
           const frame = container ? getClippingFrame(container) : null;
           if (container && frame) mountMinimalAnchor(container, frame);
           return;
@@ -2353,7 +2894,7 @@
         if (isCurrentSiteHidden() || minBusy) return;
         const t = e.target;
         if (minHost && (t === minHost || minHost.contains(t))) return;
-        const container = findMinimalContainer(t);
+        const container = findMinimalContainer(t, e);
         if (!container) return;
         const frame = getClippingFrame(container);
         if (!frame) return;
@@ -2363,15 +2904,9 @@
     );
   } else {
     document.addEventListener(
-      'pointermove',
+      'pointerover',
       (e) => {
-        lastPointer.x = e.clientX;
-        lastPointer.y = e.clientY;
-        if (pointerRaf !== null) return;
-        pointerRaf = requestAnimationFrame(() => {
-          pointerRaf = null;
-          evaluatePointerAt(lastPointer.x, lastPointer.y);
-        });
+        evaluateCapsuleHover(e);
       },
       { passive: true, capture: true }
     );

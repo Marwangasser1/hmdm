@@ -962,17 +962,52 @@
     return out;
   }
 
-  function detectSiteUiMode(hostname) {
+  function detectMinimalSiteKey(hostname) {
     var h = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+    if (!h) return null;
+    if (h === 'instagram.com' || h.endsWith('.instagram.com')) return 'instagram';
+    if (h === 'whatsapp.com' || h.endsWith('.whatsapp.com')) return 'whatsapp';
     if (
-      h === 'instagram.com' ||
-      h.endsWith('.instagram.com') ||
-      h === 'web.whatsapp.com' ||
-      h.endsWith('.whatsapp.com')
+      h === 'facebook.com' ||
+      h.endsWith('.facebook.com') ||
+      h === 'fb.watch' ||
+      h.endsWith('.fb.watch') ||
+      h === 'fb.com' ||
+      h.endsWith('.fb.com')
     ) {
-      return 'minimal_icon';
+      return 'facebook';
     }
-    return 'capsule';
+    if (
+      h === 'threads.net' ||
+      h.endsWith('.threads.net') ||
+      h === 'threads.com' ||
+      h.endsWith('.threads.com')
+    ) {
+      return 'threads';
+    }
+    if (
+      h === 'x.com' ||
+      h.endsWith('.x.com') ||
+      h === 'twitter.com' ||
+      h.endsWith('.twitter.com')
+    ) {
+      return 'x';
+    }
+    if (h === 'tiktok.com' || h.endsWith('.tiktok.com')) return 'tiktok';
+    if (h === 'web.telegram.org' || h.endsWith('.web.telegram.org')) return 'telegram';
+    if (
+      h === 'pinterest.com' ||
+      h.endsWith('.pinterest.com') ||
+      /^([a-z0-9-]+\.)*pinterest\.[a-z]{2,3}(\.[a-z]{2})?$/.test(h)
+    ) {
+      return 'pinterest';
+    }
+    if (h === 'reddit.com' || h.endsWith('.reddit.com')) return 'reddit';
+    return null;
+  }
+
+  function detectSiteUiMode(hostname) {
+    return detectMinimalSiteKey(hostname) ? 'minimal_icon' : 'capsule';
   }
 
   function extractInstagramShortcode(rawUrl) {
@@ -981,6 +1016,8 @@
     var path = parsed.pathname || '';
     var mPost = /\/p\/([A-Za-z0-9_-]+)/.exec(path);
     if (mPost) return { kind: 'post', code: mPost[1], storyId: null };
+    var mThreads = /\/post\/([A-Za-z0-9_-]+)/.exec(path);
+    if (mThreads) return { kind: 'post', code: mThreads[1], storyId: null };
     var mReel = /\/reels?\/([A-Za-z0-9_-]+)/.exec(path);
     if (mReel) return { kind: 'reel', code: mReel[1], storyId: null };
     var mStory = /\/stories\/[^/]+\/(\d+)/.exec(path);
@@ -1161,6 +1198,7 @@
     isHostHidden: isHostHidden,
     isEncryptedWebAppHost: isEncryptedWebAppHost,
     isEncryptedSwMediaUrl: isEncryptedSwMediaUrl,
+    detectMinimalSiteKey: detectMinimalSiteKey,
     detectSiteUiMode: detectSiteUiMode,
     extractInstagramShortcode: extractInstagramShortcode,
     validateMp4BufferBoxes: validateMp4BufferBoxes,
