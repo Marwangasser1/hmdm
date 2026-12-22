@@ -3010,6 +3010,7 @@ name = "nmh-bridge"
 version = "0.3.0"
 dependencies = [
  "core-engine",
+ "serde_json",
  "tokio",
  "windows 0.58.0",
 ]

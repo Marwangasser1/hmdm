@@ -14,7 +14,7 @@ use core_engine::batch::{
 };
 use core_engine::db::{
     Database, DownloadDialogUpdate, DownloadRecord, DownloadSourceKind, DownloadStatus,
-    DownloadWithSegments, NewDownload, QueueRecord, SegmentInput, SegmentState,
+    DownloadWithSegments, NewDownload, QueueRecord, SegmentInput, SegmentRecord, SegmentState,
     SiteConnectionRecord, StreamInput, StreamType,
 };
 use core_engine::defender::{scan_file_with_defender, AvScanOutcome};
@@ -31,6 +31,9 @@ use core_engine::ipc::{
     IpcResponse, IpcSubtitle,
 };
 use core_engine::motw::apply_mark_of_the_web;
+use core_engine::mp4_check::{
+    strip_meta_byte_range_params, validate_image_magic, validate_mp4_file,
+};
 use core_engine::pipe::{send_pipe_request, PipeServer};
 use core_engine::power::{
     abort_scheduled_shutdown as abort_system_shutdown, execute_system_power_action, PostAction,
@@ -95,6 +98,7 @@ struct BlobTransferSession {
     part_path: PathBuf,
     final_dir: PathBuf,
     filename: String,
+    mime_type: Option<String>,
     page_url: Option<String>,
     title: Option<String>,
     category_id: Option<String>,
@@ -368,9 +372,47 @@ fn set_setting(
 }
 
 #[tauri::command]
-fn list_downloads(state: tauri::State<'_, AppState>) -> Result<Vec<DownloadWithSegments>, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.list_downloads().map_err(|e| e.to_string())
+async fn list_downloads(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<DownloadWithSegments>, String> {
+    let db_arc = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let db = db_arc.lock().map_err(|e| e.to_string())?;
+        db.list_downloads_light().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("list_downloads task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn get_download_segments(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+) -> Result<Vec<SegmentRecord>, String> {
+    let db_arc = Arc::clone(&state.db);
+    tokio::task::spawn_blocking(move || {
+        let db = db_arc.lock().map_err(|e| e.to_string())?;
+        db.list_segments(id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("get_download_segments task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn clear_stale_queued_downloads(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<usize, String> {
+    let db_arc = Arc::clone(&state.db);
+    let removed = tokio::task::spawn_blocking(move || {
+        let db = db_arc.lock().map_err(|e| e.to_string())?;
+        db.delete_stale_queued_downloads()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("clear_stale_queued_downloads task failed: {e}"))??;
+    let _ = app.emit("hmdm://downloads-changed", 0i64);
+    Ok(removed)
 }
 
 fn default_download_dir() -> PathBuf {
@@ -410,14 +452,30 @@ fn resolve_effective_download_dir(db: &Database, category_id: Option<&str>) -> P
 
 fn read_http_settings(db: &Database) -> (usize, Option<u64>) {
     let max_connections = match db.get_setting_json("max_connections") {
-        Ok(Some(serde_json::Value::Number(n))) => n.as_u64().unwrap_or(16).clamp(1, 32) as usize,
-        _ => 16,
+        // 0 means Auto Smart Dynamic (scales automatically up to 32 with time-bounded leases).
+        Ok(Some(serde_json::Value::Number(n))) => match n.as_u64() {
+            Some(0) | None => 32,
+            Some(v) => v.clamp(1, 32) as usize,
+        },
+        Ok(Some(serde_json::Value::String(s))) if s.eq_ignore_ascii_case("auto") => 32,
+        _ => 32,
     };
     let speed_limit_bps = match db.get_setting_json("speed_limit_bps") {
         Ok(Some(serde_json::Value::Number(n))) => n.as_u64().filter(|&v| v > 0),
         _ => None,
     };
     (max_connections, speed_limit_bps)
+}
+
+fn emit_download_upserted(app: &AppHandle, db_arc: &Arc<Mutex<Database>>, download_id: i64) {
+    let row_opt = db_arc.lock().ok().and_then(|db| {
+        let download = db.get_download(download_id).ok().flatten()?;
+        let segments = db.list_segments(download_id).unwrap_or_default();
+        Some(DownloadWithSegments { download, segments })
+    });
+    if let Some(row) = row_opt {
+        let _ = app.emit("hmdm://download-upserted", &row);
+    }
 }
 
 fn is_auto_update_tools_enabled(db: &Database) -> bool {
@@ -1020,6 +1078,7 @@ fn process_blob_chunk(
                 part_path,
                 final_dir,
                 filename: sanitized,
+                mime_type: params.mime_type,
                 page_url: params.page_url,
                 title: params.title,
                 category_id,
@@ -1086,6 +1145,39 @@ fn process_blob_chunk(
         .remove(&params.transfer_id)
         .ok_or_else(|| "Blob session missing on finalize".to_string())?;
     drop(sessions);
+
+    // Validate media structure BEFORE moving/recording so broken/0xc00d36c4 files never land in Downloads.
+    let lower_name = session.filename.to_ascii_lowercase();
+    let lower_mime = session
+        .mime_type
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_mp4 = lower_name.ends_with(".mp4")
+        || lower_name.ends_with(".m4v")
+        || lower_mime.contains("video/mp4");
+    let is_image = session.category_id.as_deref() == Some("images")
+        || lower_mime.starts_with("image/")
+        || lower_name.ends_with(".jpg")
+        || lower_name.ends_with(".jpeg")
+        || lower_name.ends_with(".png")
+        || lower_name.ends_with(".webp")
+        || lower_name.ends_with(".gif");
+    if is_mp4 {
+        if let Err(err) = validate_mp4_file(&session.part_path) {
+            let _ = std::fs::remove_file(&session.part_path);
+            return Err(format!("Incomplete or corrupt MP4 video: {err}"));
+        }
+    } else if is_image {
+        let mut head = [0u8; 32];
+        let read_len = std::fs::File::open(&session.part_path)
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+            .unwrap_or(0);
+        if let Err(err) = validate_image_magic(&head[..read_len]) {
+            let _ = std::fs::remove_file(&session.part_path);
+            return Err(format!("Invalid image data: {err}"));
+        }
+    }
 
     let safe_target =
         build_safe_output_path(&session.final_dir, &session.filename).map_err(|e| {
@@ -1425,9 +1517,10 @@ fn add_download_url(
     raw_url: String,
     format_preset: Option<String>,
 ) -> Result<DownloadWithSegments, String> {
+    let cleaned_url = strip_meta_byte_range_params(&raw_url);
     let mut db = state.db.lock().map_err(|e| e.to_string())?;
     let base_dir = resolve_effective_download_dir(&db, None);
-    add_download_to_db(&mut db, &raw_url, format_preset.as_deref(), &base_dir)
+    add_download_to_db(&mut db, &cleaned_url, format_preset.as_deref(), &base_dir)
 }
 
 #[tauri::command]
@@ -4194,7 +4287,18 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                     let _ = forwarder.await;
 
                     match http_res {
-                        Ok(_) => Ok(()),
+                        Ok(outcome) => {
+                            if outcome.peak_workers_used > 0 {
+                                if let Ok(db_guard) = db_arc.lock() {
+                                    let _ = db_guard.set_setting_json(
+                                        "last_used_connections",
+                                        &serde_json::json!(outcome.peak_workers_used),
+                                    );
+                                }
+                            }
+                            emit_download_upserted(&app_handle, &db_arc, download_id);
+                            Ok(())
+                        }
                         Err(HttpEngineError::Paused) => {
                             Err((DownloadStatus::Paused, "PAUSED", String::new()))
                         }
@@ -4720,6 +4824,8 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
             one_click,
         } => {
             let state = app_handle.state::<AppState>();
+            let url = strip_meta_byte_range_params(&url);
+            let audio_url = audio_url.map(|a| strip_meta_byte_range_params(&a));
             let clean_filename = derive_meta_media_filename(&url, page_url.as_deref(), filename);
             let plan_headers: BTreeMap<String, String> = headers
                 .iter()
@@ -4774,6 +4880,7 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
                             }
                         }
                     }
+                    emit_download_upserted(&app_handle, &state.db, dl_id);
                     let _ = app_handle.emit("hmdm://downloads-changed", dl_id);
                     if should_autostart {
                         spawn_download_job(&app_handle, dl_id, cookies);
@@ -5300,6 +5407,8 @@ pub fn run() {
             probe_download_url,
             confirm_and_start_download,
             list_downloads,
+            get_download_segments,
+            clear_stale_queued_downloads,
             add_download_url,
             delete_download_entry,
             start_or_resume_download,
@@ -5692,7 +5801,11 @@ mod tests {
             .unwrap();
         db.set_setting_json("speed_limit_bps", &serde_json::json!(0))
             .unwrap();
-        assert_eq!(read_http_settings(&db), (1, None));
+        assert_eq!(read_http_settings(&db), (32, None));
+
+        db.set_setting_json("max_connections", &serde_json::json!(4))
+            .unwrap();
+        assert_eq!(read_http_settings(&db), (4, None));
     }
 
     #[test]
@@ -5887,7 +6000,14 @@ mod tests {
         let db = Arc::new(Mutex::new(Database::open_in_memory().expect("db")));
         let transfers = Arc::new(Mutex::new(HashMap::new()));
 
-        // Chunk 0: "Hello " -> "SGVsbG8g", Chunk 1: "HMDM!" -> "SE1ETSE="
+        // Valid JPEG bytes split across 2 chunks: [FF D8 FF E0 00 10] + [4A 46 49 46 00]
+        let c0 = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let c1 = vec![b'J', b'F', b'I', b'F', 0x00];
+        let b64_c0 = "/9j/4AAQ".to_string(); // [FF D8 FF E0 00 10]
+        let b64_c1 = "SkZJRgA=".to_string(); // [4A 46 49 46 00]
+        let mut expected = c0;
+        expected.extend_from_slice(&c1);
+
         let ack = process_blob_chunk(
             &db,
             &transfers,
@@ -5896,7 +6016,7 @@ mod tests {
                 transfer_id: "tx_test_01".to_string(),
                 seq: 0,
                 is_last: false,
-                data_base64: "SGVsbG8g".to_string(),
+                data_base64: b64_c0,
                 filename: Some("story_photo.jpg".to_string()),
                 mime_type: Some("image/jpeg".to_string()),
                 page_url: Some("https://web.whatsapp.com/".to_string()),
@@ -5922,7 +6042,7 @@ mod tests {
                 transfer_id: "tx_test_01".to_string(),
                 seq: 1,
                 is_last: true,
-                data_base64: "SE1ETSE=".to_string(),
+                data_base64: b64_c1,
                 filename: Some("story_photo.jpg".to_string()),
                 mime_type: Some("image/jpeg".to_string()),
                 page_url: Some("https://web.whatsapp.com/".to_string()),
@@ -5939,7 +6059,7 @@ mod tests {
                 assert_eq!(download.downloaded_bytes, 11);
                 assert_eq!(download.total_bytes, Some(11));
                 let saved = PathBuf::from(&download.save_path);
-                assert_eq!(std::fs::read(&saved).unwrap(), b"Hello HMDM!");
+                assert_eq!(std::fs::read(&saved).unwrap(), expected);
                 let motw = core_engine::motw::read_mark_of_the_web(&saved)
                     .expect("read motw")
                     .unwrap_or_default();
@@ -5986,6 +6106,57 @@ mod tests {
         )
         .is_err());
 
+        // Rejects bare moof MP4 fragment cleanly
+        assert!(process_blob_chunk(
+            &db,
+            &transfers,
+            Some(&dir),
+            BlobChunkParams {
+                transfer_id: "tx_moof".to_string(),
+                seq: 0,
+                is_last: true,
+                data_base64: "AAAAEG1vb2Z0ZXN0ZGF0YTE=".to_string(),
+                filename: Some("frag.mp4".to_string()),
+                mime_type: Some("video/mp4".to_string()),
+                page_url: Some("https://web.whatsapp.com/".to_string()),
+                title: None,
+                category_hint: Some("video".to_string()),
+            },
+        )
+        .is_err());
+
+        // Rejects HTML bytes disguised as JPG
+        assert!(process_blob_chunk(
+            &db,
+            &transfers,
+            Some(&dir),
+            BlobChunkParams {
+                transfer_id: "tx_html_img".to_string(),
+                seq: 0,
+                is_last: true,
+                data_base64: "PCFET0NUWVBFIGh0bWw+".to_string(),
+                filename: Some("bad.jpg".to_string()),
+                mime_type: Some("image/jpeg".to_string()),
+                page_url: None,
+                title: None,
+                category_hint: Some("images".to_string()),
+            },
+        )
+        .is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_meta_byte_range_params_cleans_fbcdn_and_keeps_other_hosts() {
+        let ig = "https://instagram.fcai19-7.fna.fbcdn.net/o1/v/clip.mp4?oh=abc&oe=123&bytestart=0&byteend=999";
+        let cleaned = strip_meta_byte_range_params(ig);
+        assert!(cleaned.contains("oh=abc"));
+        assert!(cleaned.contains("oe=123"));
+        assert!(!cleaned.contains("bytestart"));
+        assert!(!cleaned.contains("byteend"));
+
+        let other = "https://cdn.example.com/file.mp4?bytestart=0&byteend=99";
+        assert_eq!(strip_meta_byte_range_params(other), other);
     }
 }

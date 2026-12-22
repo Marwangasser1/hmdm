@@ -1,8 +1,32 @@
-# HMDM — هاني منسي لإدراة التحميل (Hany Mansi Download Manager)
+<p align="center">
+  <img src="apps/desktop/src-tauri/icons/icon.png" width="200" alt="HMDM — Hany Mansi Download Manager" />
+</p>
 
-**HMDM** (*Hany Mansi Download Manager* — **هاني منسي داونلود مانجر**) هو مدير تحميلات مجاني ومفتوح المصدر لنظام Windows (`v0.3.0`) يعمل **عملية واحدة فقط (`hmdm.exe`)** دون خوادم خارجية أو تتبع، ويجمع بين واجهة IDM الكلاسيكية الحديثة وأحدث محركات التحميل المفتوحة المصدر مع دعم كامل للعربية (`RTL`) والإنجليزية (`LTR`).
+<h1 align="center">HMDM — هاني منسي لإدارة التحميل<br/><sub>Hany Mansi Download Manager</sub></h1>
+
+<p align="center">
+  مدير تحميلات مجاني ومفتوح المصدر لنظام Windows (<code>v0.3.0</code>) يعمل <strong>عملية واحدة فقط (<code>hmdm.exe</code>)</strong> بدون خوادم خارجية أو تتبع، ويجمع بين واجهة IDM الكلاسيكية الحديثة وأحدث محركات التحميل المفتوحة المصدر مع دعم كامل للعربية (<code>RTL</code>) والإنجليزية (<code>LTR</code>).
+</p>
 
 > **ملحوظة قانونية وتقنية:** المشروع مخصص لتحميل الملفات والفيديوهات المتاحة للمستخدم فقط؛ **ولا يدعم أو يتجاوز** أي محتوى محمي بتشفير **DRM** (مثل Netflix أو Shahid VIP أو WatchIt)، ويكشف الحماية مبكرًا ليُظهر رسالة عربية واضحة.
+
+---
+
+## صور من البرنامج / Screenshots
+
+### التطبيق الرئيسي والإعدادات
+<p align="center">
+  <img src="docs/screenshots/app-main-dark.png" width="88%" alt="HMDM Main Window (Dark Theme)" />
+</p>
+
+| السرعة والمحرك (`Speed & Engine`) | المتصفح (`Browser`) | عن البرنامج والدعم (`About & Support`) |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/app-options-speed.png" alt="Speed & Engine" /> | <img src="docs/screenshots/app-options-browser.png" alt="Browser Tab" /> | <img src="docs/screenshots/app-about-hero.png" alt="About & Support Hero" /> |
+
+### إضافة المتصفح (جودة الفيديو، زر إنستجرام/واتساب المصغّر، والنافذة المنبثقة)
+| قائمة الجودة الحية (`▾`) مع التسخين المسبق | سهم إنستجرام/واتساب المصغّر (يتجنب `•••`) | النافذة المنبثقة (الوضع الداكن RTL) |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/ext-video-qualities.png" alt="Live Quality Dropdown" /> | <img src="docs/screenshots/ext-minimal-arrow.png" alt="Minimal Story Arrow" /> | <img src="docs/screenshots/ext-popup-dark-ar.png" alt="Extension Popup Dark Arabic RTL" /> |
 
 ---
 
@@ -15,21 +39,27 @@
 - **نافذة مصغّرة عائمة (`Mini Window`):** متابعة سريعة للتحميلات دون إشغال الشاشة.
 
 ### 2. محركات التحميل والأمان
-- **محرك HTTP/HTTPS مخصص بـ Rust (`reqwest` + `rustls`):** تقسيم ديناميكي أثناء التحميل، وكتابة متناثرة مباشرة على NTFS (**`FSCTL_SET_SPARSE`**)، وذاكرة اتصالات لكل موقع (`site_connections`)، وحظر حذف ملفات `.hmdm.part` عند الأخطاء.
+- **محرك HTTP/HTTPS ديناميكي بـ Rust (`reqwest` + `rustls`):**
+  - جدول **Lanes + Time-Bounded Leases + `done_ranges`** (مخطط SQLite `V6`) لكل الملفات من الصغيرة وحتى الضخمة (`10`–`100+` ساعة) مع **اتصالات ديناميكية ذكية تلقائية (`Auto` حتى `32`)** وتقليل تلقائي عند `429`/`403` وحفظ آخر عدد اتصالات مستخدم (`Last download used X connections`).
+  - كتابة متناثرة مباشرة على NTFS (**`FSCTL_SET_SPARSE`**) مع إزالة الوسم بعد الاكتمال، ودفعات كتابة تكيفية (`256 KB` / `1 MB` / `2 MB`)، وذاكرة اتصالات لكل موقع (`site_connections`)، وحظر حذف ملفات `.hmdm.part` عند الأخطاء.
 - **تجديد الرابط (`Refresh Link`) بتحقق تداخل `64 KB`:** يستكمل التحميلات المنتهية الصلاحية من نفس البايت بدقة دون فقدان التقدم.
+- **مدقق حاويات MP4 والصور (`mp4_check`):** فحص صناديق ISO-BMFF (`ftyp`/`moov`/`mdat`) وبصمات الصور لمنع حفظ مقاطع `moof` الناقصة (`0xc00d36c4`) أو صفحات HTML، مع إزالة معاملات `bytestart`/`byteend` على روابط Meta CDN تلقائيًا.
 - **BitTorrent / Magnet نقي بـ Rust (`librqbit`):** اختيار الملفات داخل التورنت + **إيقاف الرفع (Seeding) تلقائيًا عند 100%** مفعّل افتراضيًا.
-- **بث الفيديو والمنصات:** `yt-dlp` + `Deno ≥ 2.3` + `N_m3u8DL-RE` + `FFmpeg` (مُدارة ومُتحقَّق من بصمتها `SHA-256` عبر `tools.json`).
+- **بث الفيديو والمنصات:** `yt-dlp` + `Deno ≥ 2.3` + `N_m3u8DL-RE` (`-M format=mp4`) + `FFmpeg` (مُدارة ومُتحقَّق من بصمتها `SHA-256` عبر `tools.json`).
 - **أدوات الوسائط (FFmpeg Convert / Compress):** تحويل وضغط مباشر للملفات (MP4 H.264/AAC، MKV Copy، MP3 192k، M4A، ضغط Light/Balanced/WhatsApp).
 - **حماية حسابات التواصل (`ACCOUNT_LOCK_SITES`):** نزع الكوكيز والترويسات تلقائيًا قبل `yt-dlp` على Instagram وFacebook وMessenger وLinkedIn وThreads.
 - **أمان ويندوز:** تشفير الكوكيز والترويسات المؤقتة بـ **Windows DPAPI** ومسحها بعد الاكتمال، ووسم **Mark-of-the-Web (`Zone.Identifier`)** لكل ملف مكتمل، وفحص **Windows Defender** غير معطِّل (`MpCmdRun.exe -Scan -ScanType 3`, اختياري).
 
 ### 3. الأدوات المتقدمة وإضافة المتصفح
+- **أداء الواجهة وسلاسة التحديثات:** جلب خفيف وغير متزامن (`list_downloads_light` + covering index)، وتحديث صفوف فوري (`hmdm://download-upserted`)، وتجميع أحداث التقدم بسرعة `4 Hz`، وزر اختياري `Clear queued (N)` لتنظيف الانتظار القديم بأمان.
 - **التحميل المتعدد (`Batch Download`):** أنماط `[001-100]` و`[1-50]` و`[01-20:2]` و`[a-z]` مع **كشف تلقائي للأصفار (`Auto-Padding`)** و**فحص ذكي (`Smart Probe`)** وتبويب لصق قائمة روابط.
 - **ساحب الموقع من 4 خطوات (`Site Grabber`):** `URL & Depth` ← `Filters` ← `Select Links` ← `Folder/Queue & Enqueue`، مع استقبال روابط الصفحات المولَّدة بـ **JavaScript** مباشرة من المتصفح.
 - **إضافة متصفح موحدة (`MV3`, صفر كود خاص بمنصات مقيَّدة):**
-  - قائمة **اختيار الجودة المدمجة** داخل زر التحميل العائم والنافذة المنبثقة عبر Native Messaging.
-  - **`Alt+Click`** لتجاوز الالتقاط مؤقتًا + دعم التحميل الرجعي للمتصفح.
-  - الحفاظ على تنزيل ملفات **`blob:` / Service Worker** مباشرة داخل التبويب (مثل WhatsApp Web وTelegram Web).
+  - قائمة **اختيار الجودة المدمجة (`▾`)** مع **تسخين مسبق في الخلفية (`probe_media` pre-warming)** وتظهر حتى عند استخدام مشغّلات `blob:` MSE القياسية.
+  - **زر سهم دائري مصغّر (`minimal_icon`)** داخل Instagram وWhatsApp Web (عنصر Shadow DOM مغلق يثبت داخل الإطار المرئي ولا يطارد الماوس أو يغطي `•••`)، وقراءة سلبية آمنة (`ig_observer.js`) لا تعدّل الطلبات ولا تقرأ الكوكيز.
+  - ربط **`request_id`** عبر Native Messaging ومهلة استيقاظ **20 ثانية** لتفادي تضارب الردود أو السقوط خارج مجلد `Downloads\HMDM\`.
+  - تبويبا **Speed & Engine** و**Browser** مبسّطان من بطاقات واضحة مع قسم `Advanced` / `Technical details` مطوي.
+  - **`Alt+Click`** لتجاوز الالتقاط مؤقتًا + الحفاظ على تنزيل ملفات **`blob:` / Service Worker** مباشرة داخل التبويب مع تحقق MP4 قبل الحفظ.
 - **الوضع المحمول (`Portable Mode`):** وجود ملف `portable.flag` بجانب `hmdm.exe` يحوّل قاعدة البيانات والإعدادات والأدوات إلى `<exe_dir>\data\` للاستخدام من فلاشة USB.
 
 ---

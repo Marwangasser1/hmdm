@@ -70,6 +70,7 @@
     onToggleAvScan?: (checked: boolean) => void;
     torrentStopSeedingDefault?: boolean;
     onToggleTorrentStopSeedingDefault?: (checked: boolean) => void;
+    lastUsedConnections?: number | null;
   }
 
   let {
@@ -118,6 +119,7 @@
     onToggleAvScan,
     torrentStopSeedingDefault,
     onToggleTorrentStopSeedingDefault,
+    lastUsedConnections = null,
   }: Props = $props();
 
   const USDT_BEP20_ADDRESS = '0x8ae68fa5c840e90503f6b8c1f81ad4a45db91cfc';
@@ -665,38 +667,31 @@
 
       <!-- TAB 2: SPEED & ENGINE -->
       {:else if activeTab === 'connection'}
-        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
-          <div class="flex items-center justify-between gap-2">
-            <div class="font-bold">{t.optConnectionsLabel}</div>
-            <span class="rounded bg-[var(--hmdm-accent-soft)] px-2 py-0.5 text-[11px] font-bold text-[var(--hmdm-accent)]">
-              <bdi dir="ltr">{maxConnections}</bdi>
+        <!-- Smart Dynamic Connections (Auto) -->
+        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-accent)]/35 bg-[var(--hmdm-accent-soft)] p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="font-bold text-[var(--hmdm-text)]">
+              {lang === 'ar' ? 'التقسيم الذكي التلقائي للسرعة' : 'Smart Dynamic Connections'}
+            </div>
+            <span class="rounded-[4px] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-2 py-0.5 text-[10.5px] font-bold text-[var(--hmdm-seg-done)]">
+              {maxConnections === 0
+                ? (lang === 'ar' ? 'تلقائي (موصى به • حتى 32)' : 'Auto (Recommended • up to 32)')
+                : (lang === 'ar' ? `يدوي • حتى ${maxConnections}` : `Custom • up to ${maxConnections}`)}
             </span>
           </div>
-          <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optConnectionsDesc}</p>
-          <div class="mt-2.5 flex flex-wrap items-center gap-3">
-            <div class="inline-flex overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]">
-              {#each CONNECTION_PRESETS as count}
-                <button
-                  type="button"
-                  class="px-3.5 py-1.5 text-xs font-bold transition {maxConnections === count
-                    ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
-                    : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]'}"
-                  onclick={() => onChangeMaxConnections(count)}
-                >
-                  <bdi dir="ltr">{count}</bdi>
-                </button>
-              {/each}
+          <p class="mt-1.5 text-[11px] leading-relaxed text-[var(--hmdm-text-muted)]">
+            {lang === 'ar'
+              ? 'يختار HMDM عدد الاتصالات تلقائيًا لكل ملف: الملفات الصغيرة تستخدم 1–4 اتصالات، والكبيرة تتوسع ديناميكيًا بأجزاء زمنية ذكية حتى 32 اتصالًا فقط عندما يسرّع التحميل فعليًا، ثم تنسحب تدريجيًا قرب النهاية.'
+              : 'HMDM decides automatically for every file: small files use 1–4 connections, while larger files scale dynamically with time-bounded leases up to 32 only when it genuinely speeds up the transfer, then taper smoothly at the tail.'}
+          </p>
+          {#if lastUsedConnections && lastUsedConnections > 0}
+            <div class="mt-2 inline-flex items-center gap-1.5 rounded bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold text-[var(--hmdm-text-muted)]">
+              <span class="h-1.5 w-1.5 rounded-full bg-[var(--hmdm-accent)]"></span>
+              {lang === 'ar'
+                ? `آخر تحميل استخدم ${lastUsedConnections} ${lastUsedConnections === 1 ? 'اتصال' : 'اتصالات'}`
+                : `Last download used ${lastUsedConnections} ${lastUsedConnections === 1 ? 'connection' : 'connections'}`}
             </div>
-            <input
-              type="range"
-              min="1"
-              max="32"
-              step="1"
-              value={maxConnections}
-              oninput={(e) => onChangeMaxConnections(parseInt((e.currentTarget as HTMLInputElement).value, 10))}
-              class="min-w-[140px] flex-1 accent-[var(--hmdm-accent)]"
-            />
-          </div>
+          {/if}
         </div>
 
         <div class="grid gap-3 sm:grid-cols-2">
@@ -719,134 +714,183 @@
           </div>
 
           <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
-            <label class="block font-bold" for="optDebridTimeout">{t.optDebridTimeoutLabel}</label>
-            <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optDebridTimeoutDesc}</p>
-            <div class="mt-2 flex items-center gap-2">
+            <label class="block font-bold" for="optSpeedLimitInput">{t.optSpeedLimitLabel}</label>
+            <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optSpeedLimitDesc}</p>
+            <div class="mt-2 flex flex-wrap items-center gap-1.5">
               <input
-                id="optDebridTimeout"
+                id="optSpeedLimitInput"
                 type="number"
-                min="15"
-                max="600"
-                step="15"
+                min="0"
+                step="128"
                 dir="ltr"
-                value={effectiveDebridTimeout}
-                onchange={(e) => handleDebridTimeoutChange(parseInt((e.currentTarget as HTMLInputElement).value || '120', 10))}
-                class="w-24 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)]"
+                value={speedLimitKbps}
+                onchange={(e) => {
+                  const raw = parseInt((e.currentTarget as HTMLInputElement).value || '0', 10);
+                  onChangeSpeedLimitKbps(Number.isFinite(raw) && raw > 0 ? raw : 0);
+                }}
+                class="w-28 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)]"
               />
-              <span class="text-[11px] text-[var(--hmdm-text-muted)]">{t.optSecondsUnit}</span>
+              <span class="text-[11px] text-[var(--hmdm-text-muted)]">KB/s</span>
+              {#if speedLimitKbps > 0}
+                <button
+                  type="button"
+                  class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold hover:bg-[var(--hmdm-surface-hover)]"
+                  onclick={() => onChangeSpeedLimitKbps(0)}
+                >
+                  {t.optSpeedUnlimited}
+                </button>
+              {/if}
             </div>
           </div>
         </div>
 
-        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
-          <label class="block font-bold" for="optSpeedLimitInput">{t.optSpeedLimitLabel}</label>
-          <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optSpeedLimitDesc}</p>
-          <div class="mt-2 flex flex-wrap items-center gap-2">
-            <input
-              id="optSpeedLimitInput"
-              type="number"
-              min="0"
-              step="128"
-              dir="ltr"
-              value={speedLimitKbps}
-              onchange={(e) => {
-                const raw = parseInt((e.currentTarget as HTMLInputElement).value || '0', 10);
-                onChangeSpeedLimitKbps(Number.isFinite(raw) && raw > 0 ? raw : 0);
-              }}
-              class="w-36 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)]"
-            />
-            <span class="text-[11px] text-[var(--hmdm-text-muted)]">{t.optSpeedUnitKbps}</span>
-            {#if speedLimitKbps > 0}
-              <button
-                type="button"
-                class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)]"
-                onclick={() => onChangeSpeedLimitKbps(0)}
-              >
-                {t.optSpeedUnlimited}
-              </button>
-            {/if}
-          </div>
-        </div>
-
-        <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
-          <input
-            type="checkbox"
-            class="mt-0.5 accent-[var(--hmdm-accent)]"
-            checked={effectivePreferH264}
-            onchange={(e) => handlePreferH264Change((e.currentTarget as HTMLInputElement).checked)}
-          />
-          <div>
-            <div class="font-bold">{t.optH264CompatTitle}</div>
-            <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optH264CompatDesc}</div>
-          </div>
-        </label>
-
-        <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
-          <input
-            type="checkbox"
-            class="mt-0.5 accent-[var(--hmdm-accent)]"
-            checked={effectiveFallback404}
-            onchange={(e) => handleFallback404Change((e.currentTarget as HTMLInputElement).checked)}
-          />
-          <div>
-            <div class="font-bold">{t.optFallback404Title}</div>
-            <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optFallback404Desc}</div>
-          </div>
-        </label>
-
-        <!-- Learned Per-Site Limits Table -->
-        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
-          <div class="mb-2 flex items-center justify-between gap-2">
-            <div>
-              <div class="font-bold">{t.optSiteLimitsHeading}</div>
-              <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optSiteLimitsDesc}</p>
+        <!-- Collapsed Advanced Section (most users never need this) -->
+        <details class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)]">
+          <summary class="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 text-[11.5px] font-bold text-[var(--hmdm-text)]">
+            <span>{lang === 'ar' ? 'إعدادات متقدمة (معظم المستخدمين لا يحتاجون لتغييرها)' : 'Advanced (most people never need this)'}</span>
+            <span class="text-[10px] text-[var(--hmdm-text-muted)]">▾</span>
+          </summary>
+          <div class="space-y-3 border-t border-[var(--hmdm-border-subtle)] p-3">
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="font-bold">{lang === 'ar' ? 'تجاوز يدوي للحد الأقصى للاتصالات' : 'Manual Max Connections Ceiling'}</div>
+                <button
+                  type="button"
+                  class="text-[10.5px] font-semibold text-[var(--hmdm-accent)] hover:underline"
+                  onclick={() => {
+                    onChangeMaxConnections(0);
+                    handleDebridTimeoutChange(120);
+                    handlePreferH264Change(true);
+                    handleFallback404Change(true);
+                  }}
+                >
+                  {lang === 'ar' ? 'إعادة للوضع الموصى به' : 'Reset to recommended'}
+                </button>
+              </div>
+              <div class="mt-2 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  class="rounded-[var(--hmdm-radius-sm)] border px-2.5 py-1 text-[11px] font-bold transition {maxConnections === 0
+                    ? 'border-[var(--hmdm-accent)] bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+                    : 'border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]'}"
+                  onclick={() => onChangeMaxConnections(0)}
+                >
+                  {lang === 'ar' ? 'تلقائي' : 'Auto'}
+                </button>
+                {#each CONNECTION_PRESETS as count}
+                  <button
+                    type="button"
+                    class="rounded-[var(--hmdm-radius-sm)] border px-2.5 py-1 text-[11px] font-bold transition {maxConnections === count
+                      ? 'border-[var(--hmdm-accent)] bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+                      : 'border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]'}"
+                    onclick={() => onChangeMaxConnections(count)}
+                  >
+                    <bdi dir="ltr">{count}</bdi>
+                  </button>
+                {/each}
+              </div>
             </div>
-            <button
-              type="button"
-              disabled={loadingSites}
-              class="shrink-0 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-50"
-              onclick={() => void loadSiteConnections()}
-            >
-              {t.refreshBtn}
-            </button>
-          </div>
-          {#if siteConnections.length === 0}
-            <p class="rounded-[var(--hmdm-radius-sm)] border border-dashed border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-3 text-center text-[11px] text-[var(--hmdm-text-muted)]">
-              {t.optSiteLimitsEmpty}
-            </p>
-          {:else}
-            <div class="max-h-44 overflow-y-auto rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)]">
-              <table class="w-full border-collapse text-[11px]">
-                <thead>
-                  <tr class="border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] text-[var(--hmdm-text-muted)]">
-                    <th class="px-2.5 py-1.5 text-start font-semibold">{t.optSiteColHost}</th>
-                    <th class="px-2.5 py-1.5 text-start font-semibold">{t.optSiteColMaxConn}</th>
-                    <th class="px-2.5 py-1.5 text-start font-semibold">{t.optSiteColOkCount}</th>
-                    <th class="px-2.5 py-1.5 text-end font-semibold"></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {#each siteConnections as rec (rec.host)}
-                    <tr class="border-b border-[var(--hmdm-border-subtle)] last:border-b-0">
-                      <td class="px-2.5 py-1.5 font-semibold"><bdi dir="ltr">{rec.host}</bdi></td>
-                      <td class="px-2.5 py-1.5 text-[var(--hmdm-accent)] font-bold"><bdi dir="ltr">{rec.max_connections}</bdi></td>
-                      <td class="px-2.5 py-1.5 text-[var(--hmdm-text-muted)]"><bdi dir="ltr">{rec.consecutive_ok}</bdi></td>
-                      <td class="px-2.5 py-1.5 text-end">
-                        <button
-                          type="button"
-                          class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[10px] font-semibold text-[var(--hmdm-danger)] hover:bg-[var(--hmdm-danger-soft)]"
-                          onclick={() => void handleClearSiteConnection(rec.host)}
-                        >
-                          {t.optSiteClearBtn}
-                        </button>
-                      </td>
-                    </tr>
-                  {/each}
-                </tbody>
-              </table>
+
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-3">
+              <label class="block font-bold" for="optDebridTimeout">{t.optDebridTimeoutLabel}</label>
+              <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optDebridTimeoutDesc}</p>
+              <div class="mt-2 flex items-center gap-2">
+                <input
+                  id="optDebridTimeout"
+                  type="number"
+                  min="15"
+                  max="600"
+                  step="15"
+                  dir="ltr"
+                  value={effectiveDebridTimeout}
+                  onchange={(e) => handleDebridTimeoutChange(parseInt((e.currentTarget as HTMLInputElement).value || '120', 10))}
+                  class="w-24 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)]"
+                />
+                <span class="text-[11px] text-[var(--hmdm-text-muted)]">{t.optSecondsUnit}</span>
+              </div>
             </div>
-          {/if}
-        </div>
+
+            <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-3">
+              <input
+                type="checkbox"
+                class="mt-0.5 accent-[var(--hmdm-accent)]"
+                checked={effectivePreferH264}
+                onchange={(e) => handlePreferH264Change((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <div>
+                <div class="font-bold">{t.optH264CompatTitle}</div>
+                <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optH264CompatDesc}</div>
+              </div>
+            </label>
+
+            <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-3">
+              <input
+                type="checkbox"
+                class="mt-0.5 accent-[var(--hmdm-accent)]"
+                checked={effectiveFallback404}
+                onchange={(e) => handleFallback404Change((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <div>
+                <div class="font-bold">{t.optFallback404Title}</div>
+                <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optFallback404Desc}</div>
+              </div>
+            </label>
+
+            <!-- Learned Per-Site Limits Table -->
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-3">
+              <div class="mb-2 flex items-center justify-between gap-2">
+                <div>
+                  <div class="font-bold">{t.optSiteLimitsHeading}</div>
+                  <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optSiteLimitsDesc}</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={loadingSites}
+                  class="shrink-0 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-50"
+                  onclick={() => void loadSiteConnections()}
+                >
+                  {t.refreshBtn}
+                </button>
+              </div>
+              {#if siteConnections.length === 0}
+                <p class="rounded-[var(--hmdm-radius-sm)] border border-dashed border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-2.5 text-center text-[11px] text-[var(--hmdm-text-muted)]">
+                  {t.optSiteLimitsEmpty}
+                </p>
+              {:else}
+                <div class="max-h-40 overflow-y-auto rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)]">
+                  <table class="w-full border-collapse text-[11px]">
+                    <thead>
+                      <tr class="border-b border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] text-[var(--hmdm-text-muted)]">
+                        <th class="px-2.5 py-1.5 text-start font-semibold">{t.optSiteColHost}</th>
+                        <th class="px-2.5 py-1.5 text-start font-semibold">{t.optSiteColMaxConn}</th>
+                        <th class="px-2.5 py-1.5 text-start font-semibold">{t.optSiteColOkCount}</th>
+                        <th class="px-2.5 py-1.5 text-end font-semibold"></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {#each siteConnections as rec (rec.host)}
+                        <tr class="border-b border-[var(--hmdm-border-subtle)] last:border-b-0">
+                          <td class="px-2.5 py-1.5 font-semibold"><bdi dir="ltr">{rec.host}</bdi></td>
+                          <td class="px-2.5 py-1.5 font-bold text-[var(--hmdm-accent)]"><bdi dir="ltr">{rec.max_connections}</bdi></td>
+                          <td class="px-2.5 py-1.5 text-[var(--hmdm-text-muted)]"><bdi dir="ltr">{rec.consecutive_ok}</bdi></td>
+                          <td class="px-2.5 py-1.5 text-end">
+                            <button
+                              type="button"
+                              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[10px] font-semibold text-[var(--hmdm-danger)] hover:bg-[var(--hmdm-danger-soft)]"
+                              onclick={() => void handleClearSiteConnection(rec.host)}
+                            >
+                              {t.optSiteClearBtn}
+                            </button>
+                          </td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              {/if}
+            </div>
+          </div>
+        </details>
 
       <!-- TAB 3: SECURITY & TORRENT -->
       {:else if activeTab === 'security'}
@@ -907,33 +951,27 @@
           </div>
         </label>
 
-      <!-- TAB 4: BROWSER INTEGRATION -->
+      <!-- TAB 4: BROWSER (3 Clean Single-Purpose Cards) -->
       {:else if activeTab === 'browser'}
-        <!-- Per-Browser Live Diagnostics + Repair -->
-        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
+        <!-- Card 1: Connection -->
+        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3.5">
           <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <div class="font-bold">{t.optBrowserDiagHeading}</div>
-              <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optBrowserDiagDesc}</p>
+              <div class="font-bold">{lang === 'ar' ? '1. الاتصال بالمتصفحات' : '1. Connection'}</div>
+              <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">
+                {lang === 'ar'
+                  ? 'حالة الربط مع المتصفحات المثبّتة على جهازك فقط.'
+                  : 'Connection health for browsers installed on this PC.'}
+              </p>
             </div>
-            <div class="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={loadingBrowsers}
-                class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-50"
-                onclick={() => void loadBrowserDiagnostics()}
-              >
-                {t.refreshBtn}
-              </button>
-              <button
-                type="button"
-                disabled={repairingAll}
-                class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)] disabled:opacity-50"
-                onclick={() => void handleRepairAllBrowsers()}
-              >
-                {repairingAll ? t.optBrowserRepairing : t.optBrowserRepairAllBtn}
-              </button>
-            </div>
+            <button
+              type="button"
+              disabled={repairingAll || loadingBrowsers}
+              class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-3 py-1.5 text-[11px] font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)] disabled:opacity-50"
+              onclick={() => void handleRepairAllBrowsers()}
+            >
+              {repairingAll ? t.optBrowserRepairing : (lang === 'ar' ? 'فحص وإصلاح الكل' : 'Check & Fix All')}
+            </button>
           </div>
 
           {#if repairNotice}
@@ -942,60 +980,40 @@
             </div>
           {/if}
 
-          {#if browserDiagnostics.length > 0}
-            <ul class="space-y-1.5">
-              {#each browserDiagnostics as b (b.id)}
-                {@const badge = browserStatusBadge(b)}
-                <li class="flex flex-wrap items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] px-2.5 py-2">
-                  <div class="min-w-0 flex-1">
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="font-bold"><bdi dir="ltr">{b.name}</bdi></span>
-                      <span class="rounded-[4px] border px-1.5 py-0.5 text-[10px] font-semibold {badge.cls}">
-                        {badge.label}
-                      </span>
-                    </div>
-                    <div class="mt-1 flex flex-wrap items-center gap-2 text-[10px] text-[var(--hmdm-text-muted)]">
-                      <span>{b.nmh_registered ? '✓' : '✕'} {t.optBrowserNmh}</span>
-                      <span>{b.manifest_exists ? '✓' : '✕'} {t.optBrowserManifest}</span>
-                      <span>{b.nmh_binary_valid ? '✓' : '✕'} {t.optBrowserBinary}</span>
-                      {#if b.message}
-                        <span class="truncate">— {b.message}</span>
-                      {/if}
-                    </div>
-                  </div>
-                  {#if b.installed}
-                    <button
-                      type="button"
-                      disabled={repairingId === b.id}
-                      class="shrink-0 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-50"
-                      onclick={() => void handleRepairBrowser(b.id)}
-                    >
-                      {repairingId === b.id ? t.optBrowserRepairing : t.optBrowserRepairBtn}
-                    </button>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          {/if}
+          <ul class="space-y-1.5">
+            {#each browserDiagnostics.filter((x) => x.installed) as b (b.id)}
+              {@const badge = browserStatusBadge(b)}
+              <li class="flex flex-wrap items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] px-3 py-2">
+                <div class="flex items-center gap-2">
+                  <span class="font-bold"><bdi dir="ltr">{b.name}</bdi></span>
+                  <span class="rounded-[4px] border px-1.5 py-0.5 text-[10px] font-semibold {badge.cls}">
+                    {badge.label}
+                  </span>
+                </div>
+                {#if b.status !== 'ok'}
+                  <button
+                    type="button"
+                    disabled={repairingId === b.id}
+                    class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-50"
+                    onclick={() => void handleRepairBrowser(b.id)}
+                  >
+                    {repairingId === b.id ? t.optBrowserRepairing : t.optBrowserRepairBtn}
+                  </button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
         </div>
 
-        <!-- Free Chrome / Brave / Vivaldi 2-Step Setup Card -->
-        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-accent)]/40 bg-[var(--hmdm-accent-soft)] p-3">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="font-bold text-[var(--hmdm-accent)]">{t.optChromeGuideTitle}</div>
-            <span class="rounded-[4px] border border-[var(--hmdm-accent)]/40 bg-[var(--hmdm-surface)] px-2 py-0.5 text-[10px] font-bold text-[var(--hmdm-accent)]">
-              {t.optChromeGuideBadge}
-            </span>
-          </div>
-          <p class="mt-1 text-[11px] text-[var(--hmdm-text-muted)]">{t.optChromeGuideDesc}</p>
-          <ol class="mt-2 space-y-1 text-[11px] font-medium text-[var(--hmdm-text)]">
-            <li>{t.optChromeStep1}</li>
-            <li>{t.optChromeStep2}</li>
-          </ol>
-          <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2">
-            <code class="rounded bg-[var(--hmdm-surface)] px-2 py-1 text-[10px] text-[var(--hmdm-text-muted)]">
-              <bdi dir="ltr">%LOCALAPPDATA%\Programs\HMDM\extension\</bdi>
-            </code>
+        <!-- Card 2: Browser Downloads -->
+        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3.5">
+          <div class="font-bold">{lang === 'ar' ? '2. التقاط تحميلات المتصفح' : '2. What HMDM takes over'}</div>
+          <p class="mt-1 text-[11px] leading-relaxed text-[var(--hmdm-text-muted)]">
+            {lang === 'ar'
+              ? 'يلتقط الملفات الأكبر من 512 KB تلقائيًا. اضغط Alt+Click على أي رابط لتجاوزه مرة واحدة.'
+              : 'Automatically catches files larger than 512 KB. Hold Alt+Click on any link to bypass once.'}
+          </p>
+          <div class="mt-2.5 flex flex-wrap items-center gap-2">
             <button
               type="button"
               class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-3 py-1.5 text-[11px] font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)]"
@@ -1003,71 +1021,67 @@
             >
               {t.optChromeOpenFolderBtn}
             </button>
-          </div>
-        </div>
-
-        <!-- Free Official Stores Badges (Edge / Firefox / Opera) -->
-        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
-          <div class="font-bold">{t.optFreeStoresHeading}</div>
-          <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optFreeStoresDesc}</p>
-          <div class="mt-2 grid gap-2 sm:grid-cols-3">
             {#each FREE_STORES as store}
-              <div class="flex items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] px-2.5 py-2">
-                <span class="truncate text-[11px] font-bold" style:color={store.color}>
-                  <bdi dir="ltr">{store.name}</bdi>
-                </span>
-                <span class="shrink-0 rounded-[4px] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--hmdm-seg-done)]">
-                  {t.optStoreFreeBadge}
-                </span>
-              </div>
+              <span class="rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[10.5px] font-semibold" style:color={store.color}>
+                <bdi dir="ltr">{store.tag}</bdi> · $0
+              </span>
             {/each}
           </div>
         </div>
 
-        <!-- Live IPC Log -->
-        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
-          <div class="mb-1.5 flex items-center justify-between gap-2">
-            <div>
-              <div class="font-bold">{t.ipcHeading}</div>
-              <div class="text-[11px] text-[var(--hmdm-text-muted)]">{t.ipcDesc}</div>
-            </div>
-            <button
-              type="button"
-              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)]"
-              onclick={onRefreshBackend}
-            >
-              {t.refreshBtn}
-            </button>
-          </div>
-          {#if appInfo}
-            <p class="mb-2 text-[11px] text-[var(--hmdm-text-muted)]">
-              {t.pipeLabel}:
-              <code class="rounded bg-[var(--hmdm-surface)] px-1.5 py-0.5 text-[var(--hmdm-accent)]">
-                <bdi dir="ltr">{appInfo.pipe_name}</bdi>
-              </code>
-            </p>
-          {/if}
-          {#if ipcMessages.length === 0}
-            <p class="rounded-[var(--hmdm-radius-sm)] border border-dashed border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-3 text-center text-[11px] text-[var(--hmdm-text-muted)]">
-              {t.waitingIpc}
-            </p>
-          {:else}
-            <ul class="max-h-36 space-y-1.5 overflow-y-auto">
-              {#each ipcMessages as msg}
-                <li class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-2.5 py-1.5 text-[11px]">
-                  <div class="font-semibold text-[var(--hmdm-seg-done)]">
-                    {t.messageFrom}: <bdi dir="ltr">{msg.source}</bdi>
-                  </div>
-                  {#if msg.tab_url}
-                    <div class="truncate text-[var(--hmdm-text-muted)]">
-                      <bdi dir="ltr">{msg.tab_url}</bdi>
-                    </div>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          {/if}
+        <!-- Card 3: On-Page Buttons -->
+        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3.5">
+          <div class="font-bold">{lang === 'ar' ? '3. أزرار التحميل داخل الصفحات' : '3. On-page buttons'}</div>
+          <p class="mt-1 text-[11px] leading-relaxed text-[var(--hmdm-text-muted)]">
+            {lang === 'ar'
+              ? 'التصميم يُختار تلقائيًا حسب الموقع: سهم صغير ثابت داخل المنشورات والستوريز على إنستجرام وواتساب، والشريط الكامل مع قائمة الجودات على مواقع الفيديو.'
+              : 'Style adapts automatically: a small fixed arrow icon inside posts and stories on Instagram and WhatsApp, and the full download bar with qualities on video sites.'}
+          </p>
         </div>
+
+        <!-- Collapsed Technical Details -->
+        <details class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)]">
+          <summary class="flex cursor-pointer list-none items-center justify-between px-3 py-2 text-[11px] font-bold text-[var(--hmdm-text-muted)]">
+            <span>{lang === 'ar' ? 'تفاصيل تقنية وسجل الاتصال' : 'Technical details & IPC log'}</span>
+            <span>▾</span>
+          </summary>
+          <div class="space-y-3 border-t border-[var(--hmdm-border-subtle)] p-3">
+            <code class="block rounded bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[10.5px] text-[var(--hmdm-text-muted)]">
+              <bdi dir="ltr">%LOCALAPPDATA%\Programs\HMDM\extension\</bdi>
+            </code>
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-2.5">
+              <div class="mb-1.5 flex items-center justify-between gap-2">
+                <span class="font-bold">{t.ipcHeading}</span>
+                <button
+                  type="button"
+                  class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[10.5px] font-semibold hover:bg-[var(--hmdm-surface-hover)]"
+                  onclick={onRefreshBackend}
+                >
+                  {t.refreshBtn}
+                </button>
+              </div>
+              {#if appInfo}
+                <p class="mb-1.5 text-[10.5px] text-[var(--hmdm-text-muted)]">
+                  {t.pipeLabel}: <code class="text-[var(--hmdm-accent)]"><bdi dir="ltr">{appInfo.pipe_name}</bdi></code>
+                </p>
+              {/if}
+              {#if ipcMessages.length === 0}
+                <p class="text-[10.5px] text-[var(--hmdm-text-muted)]">{t.waitingIpc}</p>
+              {:else}
+                <ul class="max-h-32 space-y-1 overflow-y-auto">
+                  {#each ipcMessages as msg}
+                    <li class="rounded border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-2 py-1 text-[10.5px]">
+                      <span class="font-semibold text-[var(--hmdm-seg-done)]">{t.messageFrom}: <bdi dir="ltr">{msg.source}</bdi></span>
+                      {#if msg.tab_url}
+                        <span class="mx-1 text-[var(--hmdm-text-muted)]"><bdi dir="ltr">{msg.tab_url}</bdi></span>
+                      {/if}
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+          </div>
+        </details>
 
       <!-- TAB 5: TOOLS & UPDATES -->
       {:else if activeTab === 'tools'}

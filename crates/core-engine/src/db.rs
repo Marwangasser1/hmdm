@@ -171,6 +171,11 @@ INSERT OR IGNORE INTO categories (id, name, extensions_csv, default_dir) VALUES
     ('images', 'Images', 'jpg,jpeg,png,webp,gif,avif,bmp,svg,heic', 'Images');
 "#;
 
+const SCHEMA_V6_SQL: &str = r#"
+ALTER TABLE downloads ADD COLUMN done_ranges_json TEXT;
+CREATE INDEX IF NOT EXISTS idx_downloads_created_id ON downloads(created_at DESC, id DESC);
+"#;
+
 /// File name that switches HMDM into Portable mode when placed beside `hmdm.exe`.
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
 
@@ -620,7 +625,36 @@ pub fn migrations() -> Migrations<'static> {
         M::up(SCHEMA_V3_SQL),
         M::up(SCHEMA_V4_SQL),
         M::up(SCHEMA_V5_SQL),
+        M::up(SCHEMA_V6_SQL),
     ])
+}
+
+/// Coalesces inclusive `[start, end]` byte ranges into a sorted, minimal disjoint list.
+pub fn merge_intervals(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.retain(|(s, e)| s <= e);
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e) in ranges {
+        if let Some(last) = out.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+/// Returns total byte count covered by a merged (or unmerged) inclusive interval list.
+pub fn total_interval_bytes(ranges: &[(u64, u64)]) -> u64 {
+    merge_intervals(ranges.to_vec())
+        .into_iter()
+        .map(|(s, e)| e.saturating_sub(s).saturating_add(1))
+        .sum()
 }
 
 fn now_unix_secs() -> i64 {
@@ -972,6 +1006,135 @@ impl Database {
                 DownloadWithSegments { download, segments }
             })
             .collect())
+    }
+
+    /// Lightweight list query for UI refresh: fetches all downloads using the covering index,
+    /// and attaches `segments` only for rows currently `downloading` or `paused`.
+    pub fn list_downloads_light(&self) -> Result<Vec<DownloadWithSegments>, DbError> {
+        let sql = format!(
+            "SELECT {DOWNLOAD_SELECT_COLUMNS} FROM downloads ORDER BY created_at DESC, id DESC"
+        );
+        let mut dl_stmt = self.conn.prepare(&sql)?;
+        let downloads: Vec<DownloadRecord> = dl_stmt
+            .query_map([], map_download_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut seg_stmt = self.conn.prepare(
+            "SELECT s.id, s.download_id, s.segment_index, s.start_byte, s.end_byte, s.downloaded_bytes, s.state
+             FROM segments s
+             INNER JOIN downloads d ON d.id = s.download_id
+             WHERE d.status IN ('downloading', 'paused')
+             ORDER BY s.download_id ASC, s.segment_index ASC",
+        )?;
+        let mut segments_by_download: BTreeMap<i64, Vec<SegmentRecord>> = BTreeMap::new();
+        for seg_res in seg_stmt.query_map([], map_segment_row)? {
+            let seg = seg_res?;
+            segments_by_download
+                .entry(seg.download_id)
+                .or_default()
+                .push(seg);
+        }
+
+        Ok(downloads
+            .into_iter()
+            .map(|download| {
+                let segments = segments_by_download
+                    .remove(&download.id)
+                    .unwrap_or_default();
+                DownloadWithSegments { download, segments }
+            })
+            .collect())
+    }
+
+    /// Removes stale zero-progress queued rows initiated explicitly by the user.
+    pub fn delete_stale_queued_downloads(&self) -> Result<usize, DbError> {
+        let affected = self.conn.execute(
+            "DELETE FROM downloads WHERE status = 'queued' AND downloaded_bytes = 0",
+            [],
+        )?;
+        Ok(affected)
+    }
+
+    pub fn update_done_ranges(
+        &self,
+        download_id: i64,
+        ranges: &[(u64, u64)],
+    ) -> Result<(), DbError> {
+        let merged = merge_intervals(ranges.to_vec());
+        let json = serde_json::to_string(&merged)?;
+        self.conn.execute(
+            "UPDATE downloads SET done_ranges_json = ?2 WHERE id = ?1",
+            params![download_id, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_done_ranges(&self, download_id: i64) -> Result<Vec<(u64, u64)>, DbError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT done_ranges_json FROM downloads WHERE id = ?1",
+                params![download_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(json) = raw.filter(|s| !s.trim().is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let parsed: Vec<(u64, u64)> = serde_json::from_str(&json)?;
+        Ok(merge_intervals(parsed))
+    }
+
+    /// Atomically replaces the active lease rows for `download_id` with `active_leases` (<= 32 rows)
+    /// and updates `done_ranges_json` + exact `downloaded_bytes`.
+    pub fn save_lease_checkpoint(
+        &mut self,
+        download_id: i64,
+        done_ranges: &[(u64, u64)],
+        active_leases: &[SegmentInput],
+    ) -> Result<(), DbError> {
+        let merged = merge_intervals(done_ranges.to_vec());
+        let json = serde_json::to_string(&merged)?;
+        let done_bytes = total_interval_bytes(&merged);
+        let active_bytes: u64 = active_leases
+            .iter()
+            .filter(|s| s.state != SegmentState::Completed)
+            .map(|s| s.downloaded_bytes.max(0) as u64)
+            .sum();
+        let total_dl = i64::try_from(done_bytes.saturating_add(active_bytes)).unwrap_or(i64::MAX);
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM segments WHERE download_id = ?1",
+            params![download_id],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO segments (
+                    download_id, segment_index, start_byte, end_byte, downloaded_bytes, state
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for seg in active_leases {
+                stmt.execute(params![
+                    download_id,
+                    seg.segment_index,
+                    seg.start_byte,
+                    seg.end_byte,
+                    seg.downloaded_bytes,
+                    seg.state.as_str(),
+                ])?;
+            }
+        }
+        tx.execute(
+            "UPDATE downloads
+             SET done_ranges_json = ?2,
+                 downloaded_bytes = ?3
+             WHERE id = ?1",
+            params![download_id, json, total_dl],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn update_download_status(

@@ -7,6 +7,7 @@ pub mod http_engine;
 pub mod ipc;
 pub mod job_object;
 pub mod motw;
+pub mod mp4_check;
 pub mod pipe;
 pub mod power;
 pub mod preflight;

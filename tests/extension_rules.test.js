@@ -627,3 +627,68 @@ test('image helpers support srcset ranking, eligibility, Arabic unread stripping
     false
   );
 });
+
+test('validateMp4BufferBoxes validates ftyp+moov and rejects moof-only or truncated MP4s', () => {
+  function box(type, payload) {
+    const p = Buffer.from(payload);
+    const out = Buffer.alloc(8 + p.length);
+    out.writeUInt32BE(out.length, 0);
+    out.write(type, 4, 4, 'ascii');
+    p.copy(out, 8);
+    return out;
+  }
+  const valid = Buffer.concat([box('ftyp', 'mp42\0\0\0\0mp42isom'), box('moov', 'meta'), box('mdat', 'data')]);
+  assert.deepEqual(rules.validateMp4BufferBoxes(valid), { ok: true, reason: null });
+
+  const tailMoov = Buffer.concat([box('ftyp', 'isom\0\0\x02\0isom'), box('mdat', 'data1234'), box('moov', 'end')]);
+  assert.deepEqual(rules.validateMp4BufferBoxes(tailMoov), { ok: true, reason: null });
+
+  const moofOnly = box('moof', 'mfhd_frag');
+  assert.equal(rules.validateMp4BufferBoxes(moofOnly).ok, false);
+  assert.equal(rules.validateMp4BufferBoxes(moofOnly).reason, 'fragment_only');
+
+  const noMoov = Buffer.concat([box('ftyp', 'mp42\0\0\0\0mp42isom'), box('mdat', 'data')]);
+  assert.equal(rules.validateMp4BufferBoxes(noMoov).ok, false);
+  assert.equal(rules.validateMp4BufferBoxes(noMoov).reason, 'missing_moov');
+
+  const badMdat = box('mdat', 'short');
+  badMdat.writeUInt32BE(999, 0);
+  const trunc = Buffer.concat([box('ftyp', 'mp42\0\0\0\0mp42isom'), box('moov', 'm'), badMdat]);
+  assert.equal(rules.validateMp4BufferBoxes(trunc).ok, false);
+  assert.equal(rules.validateMp4BufferBoxes(trunc).reason, 'truncated');
+});
+
+test('validateImageMagicBytes accepts raster formats and rejects HTML/empty', () => {
+  assert.equal(rules.validateImageMagicBytes(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])).ok, true);
+  assert.equal(rules.validateImageMagicBytes(new Uint8Array([0x89, 0x50, 0x4e, 0x47])).ok, true);
+  assert.equal(rules.validateImageMagicBytes(Buffer.from('RIFF\0\0\0\0WEBPVP8 ')).ok, true);
+  assert.equal(rules.validateImageMagicBytes(Buffer.from('GIF89a\x01\0')).ok, true);
+  assert.equal(rules.validateImageMagicBytes(Buffer.from('\0\0\0\x18ftypavif\0\0')).ok, true);
+  assert.equal(rules.validateImageMagicBytes(Buffer.from('<!DOCTYPE html>')).ok, false);
+  assert.equal(rules.validateImageMagicBytes(new Uint8Array([])).ok, false);
+});
+
+test('detectSiteUiMode and extractInstagramShortcode identify minimal sites and post codes', () => {
+  assert.equal(rules.detectSiteUiMode('www.instagram.com'), 'minimal_icon');
+  assert.equal(rules.detectSiteUiMode('instagram.com'), 'minimal_icon');
+  assert.equal(rules.detectSiteUiMode('web.whatsapp.com'), 'minimal_icon');
+  assert.equal(rules.detectSiteUiMode('example.com'), 'capsule');
+  assert.equal(rules.detectSiteUiMode('vimeo.com'), 'capsule');
+
+  assert.deepEqual(rules.extractInstagramShortcode('https://www.instagram.com/p/C9Abc123_-/'), {
+    kind: 'post',
+    code: 'C9Abc123_-',
+    storyId: null,
+  });
+  assert.deepEqual(rules.extractInstagramShortcode('https://www.instagram.com/reel/D1XyZ987/'), {
+    kind: 'reel',
+    code: 'D1XyZ987',
+    storyId: null,
+  });
+  assert.deepEqual(rules.extractInstagramShortcode('https://www.instagram.com/stories/someuser/351234567890/'), {
+    kind: 'story',
+    code: null,
+    storyId: '351234567890',
+  });
+  assert.equal(rules.extractInstagramShortcode('https://example.com/watch'), null);
+});

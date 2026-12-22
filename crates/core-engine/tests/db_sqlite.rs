@@ -1015,7 +1015,7 @@ fn v02_to_v03_migration_preserves_downloads_segments_and_settings() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 5);
+    assert_eq!(ver, 6);
     assert!(
         db.list_categories()
             .expect("categories")
@@ -1023,6 +1023,87 @@ fn v02_to_v03_migration_preserves_downloads_segments_and_settings() {
             .any(|c| c.id == "images"),
         "images category must exist after upgrade"
     );
+}
+
+#[test]
+fn v6_done_ranges_lease_checkpoint_light_list_and_stale_cleanup() {
+    use core_engine::db::{merge_intervals, total_interval_bytes};
+
+    assert_eq!(
+        merge_intervals(vec![(10, 20), (0, 9), (25, 30), (21, 24)]),
+        vec![(0, 30)]
+    );
+    assert_eq!(total_interval_bytes(&[(0, 9), (5, 14), (20, 29)]), 25);
+
+    let dir = tempdir().expect("tempdir");
+    let mut db = Database::open(&dir.path().join("v6.sqlite")).expect("open");
+
+    let dl_active = db
+        .insert_download(&sample_new_download(Some("active.bin")))
+        .expect("insert active");
+    let dl_queued = db
+        .insert_download(&sample_new_download(Some("stale.bin")))
+        .expect("insert queued");
+    let dl_done = db
+        .insert_download(&sample_new_download(Some("done.bin")))
+        .expect("insert done");
+
+    db.save_lease_checkpoint(
+        dl_active,
+        &[(0, 99), (100, 199), (500, 599)],
+        &[SegmentInput {
+            segment_index: 0,
+            start_byte: 200,
+            end_byte: Some(499),
+            downloaded_bytes: 50,
+            state: SegmentState::Active,
+        }],
+    )
+    .expect("save lease checkpoint");
+    db.update_download_status(dl_active, DownloadStatus::Downloading, None, None)
+        .expect("mark downloading");
+    db.upsert_segments(
+        dl_done,
+        &[SegmentInput {
+            segment_index: 0,
+            start_byte: 0,
+            end_byte: Some(99),
+            downloaded_bytes: 100,
+            state: SegmentState::Completed,
+        }],
+    )
+    .expect("done seg");
+    db.update_download_status(dl_done, DownloadStatus::Completed, None, None)
+        .expect("mark done");
+
+    assert_eq!(
+        db.get_done_ranges(dl_active).expect("ranges"),
+        vec![(0, 199), (500, 599)]
+    );
+    assert_eq!(db.list_segments(dl_active).expect("active segs").len(), 1);
+    assert_eq!(
+        db.get_download(dl_active)
+            .expect("get")
+            .unwrap()
+            .downloaded_bytes,
+        350
+    );
+
+    let light = db.list_downloads_light().expect("list_light");
+    let active_row = light.iter().find(|r| r.download.id == dl_active).unwrap();
+    let done_row = light.iter().find(|r| r.download.id == dl_done).unwrap();
+    let queued_row = light.iter().find(|r| r.download.id == dl_queued).unwrap();
+    assert_eq!(active_row.segments.len(), 1);
+    assert_eq!(done_row.segments.len(), 0);
+    assert_eq!(queued_row.segments.len(), 0);
+
+    let removed = db
+        .delete_stale_queued_downloads()
+        .expect("delete stale queued");
+    assert_eq!(removed, 1);
+    assert!(db.get_download(dl_queued).expect("get").is_none());
+    assert!(db.get_download(dl_active).expect("get").is_some());
+    assert!(db.get_download(dl_done).expect("get").is_some());
 }
 
 #[test]

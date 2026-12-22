@@ -16,12 +16,14 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::db::{
-    Database, DbError, DownloadSourceKind, DownloadStatus, SegmentInput, SegmentRecord,
-    SegmentState,
+    merge_intervals, total_interval_bytes, Database, DbError, DownloadSourceKind, DownloadStatus,
+    SegmentInput, SegmentRecord, SegmentState,
 };
 use crate::motw::apply_mark_of_the_web;
+use crate::mp4_check::is_mp4_fragment_only;
 use crate::preflight::{
-    check_disk_preflight, enable_ntfs_sparse, PreflightError, SleepInhibitorGuard,
+    check_disk_preflight, disable_ntfs_sparse, enable_ntfs_sparse, PreflightError,
+    SleepInhibitorGuard,
 };
 use crate::sanitize::{parse_content_disposition_filename, sanitize_filename, MAX_FULL_PATH_UTF16};
 use crate::security::{validate_download_url, SecurityError};
@@ -43,7 +45,14 @@ pub const TAIL_TAKEOVER_MIN_REMAINING: u64 = 64 * 1024;
 pub const TAIL_TAKEOVER_STALL: Duration = Duration::from_secs(2);
 pub const TAIL_TAKEOVER_MIN_ETA_SECS: f64 = 4.0;
 pub const WRITE_BATCH_BYTES: usize = 256 * 1024;
+pub const WRITE_BATCH_FAST_BYTES: usize = 1024 * 1024;
+pub const WRITE_BATCH_ULTRA_BYTES: usize = 2 * 1024 * 1024;
 pub const WRITE_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+pub const LEASE_TARGET_SECS: f64 = 10.0;
+pub const DEFAULT_MIN_LEASE_BYTES: u64 = 1024 * 1024;
+pub const DEFAULT_MAX_LEASE_BYTES: u64 = 256 * 1024 * 1024;
+pub const GOOGLEVIDEO_MAX_LEASE_BYTES: u64 = 10 * 1024 * 1024;
+pub const THROTTLED_HOST_MAX_LEASE_BYTES: u64 = 32 * 1024 * 1024;
 pub const RESUME_REWIND_BYTES: u64 = 65_536;
 pub const DEFAULT_CHECKPOINT_INTERVAL_MS: u64 = 2_500;
 pub const PART_FILE_EXTENSION: &str = ".hmdm.part";
@@ -141,6 +150,7 @@ pub struct HttpDownloadOutcome {
     pub total_bytes: u64,
     pub supports_range: bool,
     pub restarted_due_to_validator_change: bool,
+    pub peak_workers_used: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -359,6 +369,174 @@ pub fn resolve_unique_final_path(save_path: &Path) -> PathBuf {
         }
     }
     save_path.to_path_buf()
+}
+
+/// Returns host-aware upper bound for a single HTTP Range lease.
+pub fn max_chunk_for_host(host: Option<&str>, cfg_cap: Option<u64>) -> u64 {
+    if let Some(cap) = cfg_cap.filter(|&c| c > 0) {
+        return cap;
+    }
+    let Some(h) = host.map(|s| s.trim().to_ascii_lowercase()) else {
+        return DEFAULT_MAX_LEASE_BYTES;
+    };
+    if h == "googlevideo.com" || h.ends_with(".googlevideo.com") {
+        GOOGLEVIDEO_MAX_LEASE_BYTES
+    } else if h.ends_with(".fbcdn.net") || h.ends_with(".cdninstagram.com") {
+        THROTTLED_HOST_MAX_LEASE_BYTES
+    } else {
+        DEFAULT_MAX_LEASE_BYTES
+    }
+}
+
+/// Computes time-bounded lease size so TTFB overhead stays below ~3% while keeping sockets warm.
+pub fn compute_lease_bytes(
+    lane_ema_bps: f64,
+    ttfb_secs: f64,
+    total_bytes: u64,
+    max_workers: usize,
+    max_chunk: u64,
+) -> u64 {
+    let cap = max_chunk.max(MIN_SPLIT_BYTES);
+    let min_chunk = if total_bytes < 8 * 1024 * 1024 {
+        MIN_SPLIT_BYTES
+    } else {
+        ((30.0 * ttfb_secs.max(0.01) * lane_ema_bps.max(0.0)) as u64)
+            .max(DEFAULT_MIN_LEASE_BYTES)
+            .min(cap)
+    };
+    if lane_ema_bps > 1.0 {
+        ((lane_ema_bps * LEASE_TARGET_SECS) as u64).clamp(min_chunk, cap)
+    } else if total_bytes <= 8 * 1024 * 1024 {
+        let w = max_workers.max(1) as u64;
+        (total_bytes / w).max(MIN_SPLIT_BYTES).min(cap)
+    } else {
+        let denom = (4 * max_workers.max(1)) as u64;
+        (total_bytes / denom)
+            .clamp(DEFAULT_MIN_LEASE_BYTES, 64 * 1024 * 1024)
+            .min(cap)
+    }
+}
+
+/// Adaptive per-lane write batch size to minimize NTFS fragmentation and syscalls at high speed.
+pub fn adaptive_write_batch_bytes(lane_ema_bps: f64) -> usize {
+    if lane_ema_bps >= 8.0 * 1024.0 * 1024.0 {
+        WRITE_BATCH_ULTRA_BYTES
+    } else if lane_ema_bps >= 2.0 * 1024.0 * 1024.0 {
+        WRITE_BATCH_FAST_BYTES
+    } else {
+        WRITE_BATCH_BYTES
+    }
+}
+
+/// Universal initial worker count: 1 for <=512 KiB, up to 4 for <16 MiB, and 8 for >=16 MiB.
+pub fn initial_workers_for_size(
+    total_bytes: Option<u64>,
+    supports_range: bool,
+    max_workers: usize,
+) -> usize {
+    if !supports_range || max_workers <= 1 {
+        return 1;
+    }
+    let Some(total) = total_bytes else {
+        return 1;
+    };
+    if total <= 2 * MIN_SPLIT_BYTES {
+        return 1;
+    }
+    let cap = if total >= 16 * 1024 * 1024 {
+        8
+    } else {
+        INITIAL_RAMP_WORKERS
+    };
+    let by_slice = (total / MIN_SPLIT_BYTES).clamp(1, cap as u64) as usize;
+    by_slice.min(max_workers).max(1)
+}
+
+/// Subtracts sorted or unsorted inclusive `excluded` ranges from inclusive `base`.
+pub fn subtract_intervals(base: (u64, u64), excluded: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if base.0 > base.1 {
+        return Vec::new();
+    }
+    let merged = merge_intervals(excluded.to_vec());
+    let mut out = Vec::new();
+    let mut cursor = base.0;
+    for (s, e) in merged {
+        if e < cursor {
+            continue;
+        }
+        if s > base.1 {
+            break;
+        }
+        if s > cursor {
+            out.push((cursor, s - 1));
+        }
+        if e >= base.1 {
+            return out;
+        }
+        cursor = e.saturating_add(1);
+    }
+    if cursor <= base.1 {
+        out.push((cursor, base.1));
+    }
+    out
+}
+
+type PlannedSegment = (i64, u64, Option<u64>);
+type InitialLeasePlan = (Vec<PlannedSegment>, Vec<(u64, u64)>);
+
+fn plan_initial_leases(
+    total_bytes: Option<u64>,
+    supports_range: bool,
+    initial_workers: usize,
+    max_workers: usize,
+    max_lease_bytes: u64,
+    ttfb_secs: f64,
+) -> InitialLeasePlan {
+    let Some(total) = total_bytes else {
+        return (vec![(0, 0, None)], Vec::new());
+    };
+    if total == 0 {
+        return (vec![(0, 0, None)], Vec::new());
+    }
+    if !supports_range || total < MIN_SPLIT_BYTES || initial_workers <= 1 {
+        if total <= max_lease_bytes || !supports_range {
+            return (vec![(0, 0, Some(total - 1))], Vec::new());
+        }
+        let first_end = max_lease_bytes - 1;
+        return (
+            vec![(0, 0, Some(first_end))],
+            vec![(first_end + 1, total - 1)],
+        );
+    }
+
+    // Small files get crisp balanced static slices with zero gap overhead.
+    if total <= 8 * 1024 * 1024
+        || total <= max_lease_bytes.saturating_mul(initial_workers as u64)
+            && total <= 64 * 1024 * 1024
+    {
+        return (
+            plan_static_segments(Some(total), true, initial_workers),
+            Vec::new(),
+        );
+    }
+
+    let lease_sz = compute_lease_bytes(0.0, ttfb_secs, total, max_workers, max_lease_bytes);
+    let mut leases = Vec::with_capacity(initial_workers);
+    let mut cursor = 0u64;
+    for idx in 0..initial_workers {
+        if cursor >= total {
+            break;
+        }
+        let end = cursor.saturating_add(lease_sz - 1).min(total - 1);
+        leases.push((idx as i64, cursor, Some(end)));
+        cursor = end.saturating_add(1);
+    }
+    let gaps = if cursor < total {
+        vec![(cursor, total - 1)]
+    } else {
+        Vec::new()
+    };
+    (leases, gaps)
 }
 
 fn plan_static_segments(
@@ -831,6 +1009,13 @@ fn decide_ramp_action(input: RampDecisionInput) -> RampAction {
 #[derive(Debug)]
 struct SegmentCoordinator {
     segments: Vec<SegmentWork>,
+    /// Coalesced completed byte ranges (inclusive `[start, end]`) for compact SQLite checkpoints.
+    done_ranges: Vec<(u64, u64)>,
+    /// Unclaimed free byte ranges (inclusive `[start, end]`) leased out dynamically to idle lanes.
+    free_gaps: Vec<(u64, u64)>,
+    total_bytes: Option<u64>,
+    ttfb_secs: f64,
+    max_lease_bytes: u64,
     /// Bumped whenever ownership of a segment changes; stale workers must stop writing.
     worker_generation: Vec<u64>,
     last_byte_at: Vec<Instant>,
@@ -839,6 +1024,7 @@ struct SegmentCoordinator {
     /// Splits never cut below this, so buffered bytes are always in-bounds.
     reserved_until: Vec<u64>,
     active_workers: usize,
+    peak_workers_used: usize,
     max_workers: usize,
     soft_worker_cap: Option<usize>,
     split_eta_gate_secs: f64,
@@ -848,8 +1034,14 @@ struct SegmentCoordinator {
 }
 
 impl SegmentCoordinator {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         segments: Vec<SegmentWork>,
+        done_ranges: Vec<(u64, u64)>,
+        free_gaps: Vec<(u64, u64)>,
+        total_bytes: Option<u64>,
+        ttfb_secs: f64,
+        max_lease_bytes: u64,
         max_workers: usize,
         dynamic: bool,
         split_eta_gate_secs: f64,
@@ -860,11 +1052,17 @@ impl SegmentCoordinator {
         let next_index = segments.iter().map(|s| s.index).max().unwrap_or(-1) + 1;
         Self {
             segments,
+            done_ranges: merge_intervals(done_ranges),
+            free_gaps: merge_intervals(free_gaps),
+            total_bytes,
+            ttfb_secs: ttfb_secs.max(0.001),
+            max_lease_bytes: max_lease_bytes.max(MIN_SPLIT_BYTES),
             worker_generation: vec![0; n],
             last_byte_at: vec![now; n],
             speed_ema_bps: vec![0.0; n],
             reserved_until,
             active_workers: 0,
+            peak_workers_used: 0,
             max_workers: max_workers.max(1),
             soft_worker_cap: None,
             split_eta_gate_secs: split_eta_gate_secs.clamp(0.35, 4.0),
@@ -872,6 +1070,116 @@ impl SegmentCoordinator {
             degraded: false,
             next_index,
         }
+    }
+
+    fn record_active_workers(&mut self, count: usize) {
+        self.active_workers = count;
+        if count > self.peak_workers_used {
+            self.peak_workers_used = count;
+        }
+    }
+
+    fn lease_from_free_gaps(
+        &mut self,
+        preferred_start: Option<u64>,
+        lane_ema_bps: f64,
+    ) -> Option<WorkerTask> {
+        if self.free_gaps.is_empty() {
+            return None;
+        }
+        let total = self.total_bytes.unwrap_or(0);
+        let lease_sz = compute_lease_bytes(
+            lane_ema_bps,
+            self.ttfb_secs,
+            total,
+            self.max_workers,
+            self.max_lease_bytes,
+        );
+
+        // Prefer a gap contiguous to `preferred_start` to keep writes sequential on NTFS.
+        let chosen_idx = preferred_start
+            .and_then(|ps| {
+                self.free_gaps
+                    .iter()
+                    .position(|&(s, e)| ps >= s && ps <= e)
+                    .or_else(|| self.free_gaps.iter().position(|&(s, _)| s == ps))
+            })
+            .unwrap_or_else(|| {
+                self.free_gaps
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, (s, e))| e.saturating_sub(*s))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            });
+
+        let (gs, ge) = self.free_gaps[chosen_idx];
+        let lease_start = if let Some(ps) = preferred_start.filter(|&p| p > gs && p <= ge) {
+            ps
+        } else {
+            gs
+        };
+        let lease_end = lease_start.saturating_add(lease_sz - 1).min(ge);
+
+        // Replace `free_gaps[chosen_idx]` with leftover prefix/suffix if any.
+        let mut leftovers = Vec::with_capacity(2);
+        if lease_start > gs {
+            leftovers.push((gs, lease_start - 1));
+        }
+        if lease_end < ge {
+            leftovers.push((lease_end + 1, ge));
+        }
+        self.free_gaps.remove(chosen_idx);
+        for (idx, item) in leftovers.into_iter().enumerate() {
+            self.free_gaps.insert(chosen_idx + idx, item);
+        }
+
+        // Reuse an already-completed slot if available so `segments.len()` stays bounded (`<= max_workers`).
+        let new_idx = if let Some(reused) = self
+            .segments
+            .iter()
+            .position(|s| s.state == SegmentState::Completed)
+        {
+            self.segments[reused] = SegmentWork {
+                index: reused as i64,
+                start_byte: lease_start,
+                end_byte: Some(lease_end),
+                downloaded_bytes: 0,
+                state: SegmentState::Pending,
+            };
+            reused
+        } else {
+            let idx = self.next_index;
+            self.next_index += 1;
+            self.segments.push(SegmentWork {
+                index: idx,
+                start_byte: lease_start,
+                end_byte: Some(lease_end),
+                downloaded_bytes: 0,
+                state: SegmentState::Pending,
+            });
+            self.worker_generation.push(0);
+            self.last_byte_at.push(Instant::now());
+            self.speed_ema_bps.push(0.0);
+            self.reserved_until.push(lease_start);
+            self.segments.len() - 1
+        };
+        Some(self.assign(new_idx))
+    }
+
+    fn record_lease_completed(&mut self, task: WorkerTask) -> Option<u64> {
+        if !self.is_owner(task) {
+            return None;
+        }
+        let seg = &mut self.segments[task.vec_idx];
+        seg.state = SegmentState::Completed;
+        self.speed_ema_bps[task.vec_idx] = 0.0;
+        if let Some(end) = seg.end_byte {
+            self.done_ranges.push((seg.start_byte, end));
+            self.done_ranges = merge_intervals(std::mem::take(&mut self.done_ranges));
+            return Some(end);
+        }
+        None
     }
 
     fn is_owner(&self, task: WorkerTask) -> bool {
@@ -894,10 +1202,7 @@ impl SegmentCoordinator {
     }
 
     fn mark_completed(&mut self, task: WorkerTask) {
-        if self.is_owner(task) {
-            self.segments[task.vec_idx].state = SegmentState::Completed;
-            self.speed_ema_bps[task.vec_idx] = 0.0;
-        }
+        let _ = self.record_lease_completed(task);
     }
 
     fn first_pending(&self) -> Option<usize> {
@@ -907,13 +1212,17 @@ impl SegmentCoordinator {
     }
 
     fn all_completed(&self) -> bool {
-        self.segments.iter().all(SegmentWork::is_done)
+        self.free_gaps.is_empty() && self.segments.iter().all(SegmentWork::is_done)
     }
 
     /// Called by an idle worker. Returns its next task, or retires the worker (decrementing
     /// `active_workers` atomically under the same lock) when nothing worth doing remains.
-    fn claim_next_or_retire(&mut self) -> Option<WorkerTask> {
-        let next = self.claim_next();
+    fn claim_next_or_retire(
+        &mut self,
+        last_end: Option<u64>,
+        lane_ema_bps: f64,
+    ) -> Option<WorkerTask> {
+        let next = self.claim_next(last_end, lane_ema_bps);
         if next.is_none() {
             self.active_workers = self.active_workers.saturating_sub(1);
         }
@@ -949,8 +1258,14 @@ impl SegmentCoordinator {
             return None;
         }
         if let Some(i) = self.first_pending() {
-            self.active_workers += 1;
+            let next_active = self.active_workers + 1;
+            self.record_active_workers(next_active);
             return Some(self.assign(i));
+        }
+        if let Some(task) = self.lease_from_free_gaps(None, 0.0) {
+            let next_active = self.active_workers + 1;
+            self.record_active_workers(next_active);
+            return Some(task);
         }
         let mut best_split: Option<(usize, f64, u64)> = None;
         for (i, seg) in self.segments.iter().enumerate() {
@@ -983,12 +1298,13 @@ impl SegmentCoordinator {
             }
         }
         best_split.map(|(i, _, _)| {
-            self.active_workers += 1;
+            let next_active = self.active_workers + 1;
+            self.record_active_workers(next_active);
             self.split_segment_in_half(i)
         })
     }
 
-    fn claim_next(&mut self) -> Option<WorkerTask> {
+    fn claim_next(&mut self, last_end: Option<u64>, lane_ema_bps: f64) -> Option<WorkerTask> {
         let effective_limit = self
             .soft_worker_cap
             .unwrap_or(self.max_workers)
@@ -1003,6 +1319,12 @@ impl SegmentCoordinator {
         }
         if !self.dynamic {
             return None;
+        }
+
+        // b) Renew from unclaimed free gaps (contiguous to `last_end + 1` first for zero fragmentation).
+        let preferred = last_end.map(|e| e.saturating_add(1));
+        if let Some(task) = self.lease_from_free_gaps(preferred, lane_ema_bps) {
+            return Some(task);
         }
 
         let now = Instant::now();
@@ -1157,22 +1479,58 @@ impl SegmentCoordinator {
         (segs, speeds, self.total_downloaded())
     }
 
+    fn checkpoint_state(&self) -> (Vec<(u64, u64)>, Vec<SegmentInput>) {
+        let active: Vec<SegmentInput> = self
+            .segments
+            .iter()
+            .filter(|s| s.state != SegmentState::Completed)
+            .map(SegmentWork::to_input)
+            .collect();
+        (self.done_ranges.clone(), active)
+    }
+
     fn total_downloaded(&self) -> u64 {
-        self.segments.iter().map(|s| s.downloaded_bytes).sum()
+        if self.done_ranges.is_empty() {
+            return self.segments.iter().map(|s| s.downloaded_bytes).sum();
+        }
+        let done_bytes = total_interval_bytes(&self.done_ranges);
+        let active_bytes: u64 = self
+            .segments
+            .iter()
+            .filter(|s| s.state != SegmentState::Completed)
+            .map(|s| s.downloaded_bytes)
+            .sum();
+        done_bytes.saturating_add(active_bytes)
     }
 
     /// Monotonic count of all bytes accepted into RAM buffers or flushed to disk.
-    /// Used by the adaptive ramp controller so 256 KB write batching cannot skew rate windows.
+    /// Used by the adaptive ramp controller so write batching cannot skew rate windows.
     fn total_received(&self) -> u64 {
-        self.segments
+        if self.done_ranges.is_empty() {
+            return self
+                .segments
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    self.reserved_until[i]
+                        .max(s.committed_offset())
+                        .saturating_sub(s.start_byte)
+                })
+                .sum();
+        }
+        let done_bytes = total_interval_bytes(&self.done_ranges);
+        let active_bytes: u64 = self
+            .segments
             .iter()
             .enumerate()
+            .filter(|(_, s)| s.state != SegmentState::Completed)
             .map(|(i, s)| {
                 self.reserved_until[i]
                     .max(s.committed_offset())
                     .saturating_sub(s.start_byte)
             })
-            .sum()
+            .sum();
+        done_bytes.saturating_add(active_bytes)
     }
 }
 
@@ -1412,8 +1770,14 @@ async fn stream_response_into_segment(
                 buf.extend_from_slice(&chunk[..allowed]);
 
                 let reached = limit.is_some_and(|l| write_offset + buf.len() as u64 > l);
+                let lane_bps = lock_coord(&ctx.coord)
+                    .speed_ema_bps
+                    .get(task.vec_idx)
+                    .copied()
+                    .unwrap_or(0.0);
+                let batch_limit = adaptive_write_batch_bytes(lane_bps);
                 if (reached
-                    || buf.len() >= WRITE_BATCH_BYTES
+                    || buf.len() >= batch_limit
                     || last_flush.elapsed() >= WRITE_FLUSH_INTERVAL)
                     && !flush_buffer(ctx, task, &mut buf, &mut write_offset, &mut last_flush)
                         .await?
@@ -1564,8 +1928,19 @@ async fn segment_worker(
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<(), HttpEngineError> {
     loop {
+        let mut last_end = None;
+        let mut lane_bps = 0.0;
         match run_segment_task(&ctx, task, pre_resp.take(), &mut cancel_rx).await {
-            Ok(TaskEnd::Completed | TaskEnd::TakenOver) => {}
+            Ok(TaskEnd::Completed) => {
+                let guard = lock_coord(&ctx.coord);
+                last_end = guard.segments.get(task.vec_idx).and_then(|s| s.end_byte);
+                lane_bps = guard
+                    .speed_ema_bps
+                    .get(task.vec_idx)
+                    .copied()
+                    .unwrap_or(0.0);
+            }
+            Ok(TaskEnd::TakenOver) => {}
             Err(err) => {
                 let degrade_res = {
                     let mut guard = lock_coord(&ctx.coord);
@@ -1598,7 +1973,7 @@ async fn segment_worker(
                 guard.active_workers = guard.active_workers.saturating_sub(1);
                 return Err(HttpEngineError::Paused);
             }
-            guard.claim_next_or_retire()
+            guard.claim_next_or_retire(last_end, lane_bps)
         };
         match next {
             Some(t) => task = t,
@@ -1747,11 +2122,12 @@ pub async fn run_http_download(
     let headers = merge_request_headers(&db, req.download_id, &req.headers);
     let client = build_platform_http_client_with_connect_timeout(DEFAULT_CONNECT_TIMEOUT)?;
 
-    let (saved_rec, saved_segs) = {
+    let (saved_rec, saved_segs, saved_done_ranges) = {
         let guard = db_lock(&db)?;
         (
             guard.get_download(req.download_id)?,
             guard.list_segments(req.download_id)?,
+            guard.get_done_ranges(req.download_id).unwrap_or_default(),
         )
     };
 
@@ -1760,14 +2136,16 @@ pub async fn run_http_download(
     let mut probe_resp: Option<reqwest::Response> = None;
     let mut probe_info: Option<ProbeInfo> = None;
     let mut work_segments: Vec<SegmentWork> = Vec::new();
+    let mut initial_done_ranges: Vec<(u64, u64)> = Vec::new();
+    let mut initial_free_gaps: Vec<(u64, u64)> = Vec::new();
     // vec index of the segment that receives the already-open probe response.
     let mut probe_vec_idx: Option<usize> = None;
     // Verified overlap + any trailing leftover bytes read from `probe_resp` during Refresh Link.
     let mut verified_prefix: Option<(u64, Vec<u8>)> = None;
     let mut probe_ttfb_secs = 0.1_f64;
 
-    // Attempt resume only if we have recorded segments and an intact .hmdm.part file.
-    if !saved_segs.is_empty() && part_path.is_file() {
+    // Attempt resume only if we have recorded segments or done_ranges and an intact .hmdm.part file.
+    if (!saved_segs.is_empty() || !saved_done_ranges.is_empty()) && part_path.is_file() {
         let already_saved_bytes: u64 = saved_segs
             .iter()
             .map(|s| s.downloaded_bytes.max(0) as u64)
@@ -2086,6 +2464,20 @@ pub async fn run_http_download(
                                 });
                             }
                         }
+                        let mut excluded = saved_done_ranges.clone();
+                        for s in &work_segments {
+                            if let Some(e) = s.end_byte {
+                                excluded.push((s.start_byte, e));
+                            }
+                        }
+                        initial_done_ranges = saved_done_ranges.clone();
+                        if let Some(total) =
+                            info.total_bytes.filter(|&t| t > 0 && info.supports_range)
+                        {
+                            if !initial_done_ranges.is_empty() {
+                                initial_free_gaps = subtract_intervals((0, total - 1), &excluded);
+                            }
+                        }
                         probe_resp = Some(resp);
                         probe_info = Some(info);
                     } else if !cfg.allow_restart_on_validator_change {
@@ -2194,18 +2586,30 @@ pub async fn run_http_download(
                 .ok()
                 .and_then(|g| g.get_site_max_connections(&h).ok().flatten())
         });
-        let requested_segments = cfg.segment_count.clamp(1, MAX_STATIC_SEGMENTS);
+        let requested_segments = if cfg.segment_count == 0 {
+            MAX_STATIC_SEGMENTS
+        } else {
+            cfg.segment_count.clamp(1, MAX_STATIC_SEGMENTS)
+        };
         let effective_segments = match learned_cap {
             Some(cap) => requested_segments.min(cap).max(1),
             None => requested_segments,
         };
-        let initial_segments = if info.supports_range && info.total_bytes.is_some() {
-            effective_segments.min(INITIAL_RAMP_WORKERS)
-        } else {
-            effective_segments
-        };
+        let initial_workers =
+            initial_workers_for_size(info.total_bytes, info.supports_range, effective_segments);
+        let max_lease_bytes = max_chunk_for_host(
+            host_from_url(&info.final_url).as_deref(),
+            cfg.max_request_chunk_bytes,
+        );
 
-        let planned = plan_static_segments(info.total_bytes, info.supports_range, initial_segments);
+        let (planned, gaps) = plan_initial_leases(
+            info.total_bytes,
+            info.supports_range,
+            initial_workers,
+            effective_segments,
+            max_lease_bytes,
+            probe_ttfb_secs,
+        );
         work_segments = planned
             .iter()
             .map(|&(index, start_byte, end_byte)| SegmentWork {
@@ -2216,6 +2620,8 @@ pub async fn run_http_download(
                 state: SegmentState::Pending,
             })
             .collect();
+        initial_done_ranges = Vec::new();
+        initial_free_gaps = gaps;
         probe_vec_idx = Some(0);
         probe_resp = Some(resp);
         probe_info = Some(info);
@@ -2280,7 +2686,11 @@ pub async fn run_http_download(
 
     let dynamic = info.supports_range && info.total_bytes.is_some();
     let max_workers = if info.supports_range {
-        let requested = cfg.segment_count.clamp(1, MAX_STATIC_SEGMENTS);
+        let requested = if cfg.segment_count == 0 {
+            MAX_STATIC_SEGMENTS
+        } else {
+            cfg.segment_count.clamp(1, MAX_STATIC_SEGMENTS)
+        };
         match learned_cap {
             Some(cap) => requested.min(cap).max(1),
             None => requested,
@@ -2288,6 +2698,7 @@ pub async fn run_http_download(
     } else {
         1
     };
+    let max_lease_bytes = max_chunk_for_host(site_host.as_deref(), cfg.max_request_chunk_bytes);
     let split_eta_gate_secs = if probe_ttfb_secs < 0.05 {
         (4.0 * probe_ttfb_secs + 0.25).clamp(0.35, 3.0)
     } else {
@@ -2297,6 +2708,11 @@ pub async fn run_http_download(
     let ramp_eta_gate_secs = (4.0 * probe_ttfb_secs + ramp_window.as_secs_f64()).max(1.0);
     let coord = Arc::new(Mutex::new(SegmentCoordinator::new(
         work_segments,
+        initial_done_ranges,
+        initial_free_gaps,
+        info.total_bytes,
+        probe_ttfb_secs,
+        max_lease_bytes,
         max_workers,
         dynamic,
         split_eta_gate_secs,
@@ -2338,7 +2754,7 @@ pub async fn run_http_download(
             let t = guard.assign(i);
             initial.push((t, None));
         }
-        guard.active_workers = initial.len();
+        guard.record_active_workers(initial.len());
         drop(guard);
         for (task, pre) in initial {
             join_set.spawn(segment_worker(ctx.clone(), task, pre, cancel_rx.clone()));
@@ -2357,7 +2773,7 @@ pub async fn run_http_download(
     let mut ramp_prev_bytes = baseline_bytes;
     let mut ramp_prev_at = start_instant;
     let mut ramp_prev_sample: Option<(usize, f64)> = None;
-    let ramp_settle = Duration::from_secs_f64(probe_ttfb_secs.clamp(0.05, 0.75));
+    let ramp_settle = Duration::from_secs_f64(probe_ttfb_secs.clamp(0.05, 0.30));
     let mut ramp_warmed_up = false;
     let mut ramp_tick =
         tokio::time::interval_at(tokio::time::Instant::now() + ramp_settle, ramp_window);
@@ -2493,9 +2909,18 @@ pub async fn run_http_download(
                 let f_sync = file.clone();
                 let _ = tokio::task::spawn_blocking(move || f_sync.sync_data()).await;
 
-                let (snap, speeds, dl_bytes) = lock_coord(&coord).snapshot();
+                let (snap, speeds, dl_bytes) = {
+                    let guard = lock_coord(&coord);
+                    guard.snapshot()
+                };
                 if let Ok(mut db_guard) = db.lock() {
-                    let _ = db_guard.upsert_segments(req.download_id, &snap);
+                    let (done_r, active_leases) = lock_coord(&coord).checkpoint_state();
+                    if done_r.is_empty() {
+                        let _ = db_guard.upsert_segments(req.download_id, &snap);
+                    } else {
+                        let _ =
+                            db_guard.save_lease_checkpoint(req.download_id, &done_r, &active_leases);
+                    }
                 }
 
                 if let Some(tx) = &progress_tx {
@@ -2523,10 +2948,17 @@ pub async fn run_http_download(
         }
     }
 
-    // Flush OS buffers before persisting final state to SQLite.
+    // Flush OS buffers before persisting final state to SQLite, and clear sparse flag.
     {
         let f_sync = file.clone();
-        let _ = tokio::task::spawn_blocking(move || f_sync.sync_data()).await;
+        let should_clear_sparse = terminal_err.is_none();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = f_sync.sync_data();
+            if should_clear_sparse {
+                let _ = disable_ntfs_sparse(&f_sync);
+            }
+        })
+        .await;
     }
 
     if matches!(terminal_err, Some(HttpEngineError::Paused)) && lock_coord(&coord).all_completed() {
@@ -2621,15 +3053,35 @@ pub async fn run_http_download(
     // Release file lock on Windows before atomic rename.
     drop(file);
 
-    let (final_snap, final_dl_bytes, was_degraded) = {
+    let (final_snap, final_dl_bytes, was_degraded, peak_workers_used) = {
         let mut guard = lock_coord(&coord);
         for seg in guard.segments.iter_mut() {
             seg.state = SegmentState::Completed;
         }
         let (snap, _, total) = guard.snapshot();
-        (snap, total, guard.degraded)
+        (snap, total, guard.degraded, guard.peak_workers_used)
     };
     let final_speeds = vec![0.0; final_snap.len()];
+
+    // Defense-in-depth: never rename a bare DASH/MP4 fragment (`moof`/`sidx`/`styp`) to `.mp4`.
+    let is_mp4_target = req
+        .save_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    if is_mp4_target && is_mp4_fragment_only(&part_path) {
+        let reason =
+            "Downloaded MP4 is a media fragment only (moof/sidx without ftyp/moov)".to_string();
+        if let Ok(db_guard) = db.lock() {
+            let _ = db_guard.update_download_status(
+                req.download_id,
+                DownloadStatus::Failed,
+                Some("MP4_FRAGMENT_ONLY"),
+                Some(&reason),
+            );
+        }
+        return Err(HttpEngineError::ServerChanged { reason });
+    }
 
     let final_path = resolve_unique_final_path(&req.save_path);
     std::fs::rename(&part_path, &final_path)?;
@@ -2655,6 +3107,9 @@ pub async fn run_http_download(
             info.supports_range,
         )?;
         db_guard.upsert_segments(req.download_id, &final_snap)?;
+        if final_total > 0 {
+            let _ = db_guard.update_done_ranges(req.download_id, &[(0, final_total - 1)]);
+        }
         db_guard.update_download_status(req.download_id, DownloadStatus::Completed, None, None)?;
         if !was_degraded {
             if let Some(ref host) = site_host {
@@ -2681,6 +3136,7 @@ pub async fn run_http_download(
         total_bytes: final_total,
         supports_range: info.supports_range,
         restarted_due_to_validator_change,
+        peak_workers_used,
     })
 }
 
@@ -2864,5 +3320,108 @@ mod tests {
             speed_limit_bps: None,
         });
         assert_eq!(slow_action, RampAction::Grow { next_workers: 8 });
+    }
+
+    #[test]
+    fn host_lease_sizing_and_initial_workers_scale_universally() {
+        assert_eq!(
+            max_chunk_for_host(Some("rr1---sn-abcd.googlevideo.com"), None),
+            GOOGLEVIDEO_MAX_LEASE_BYTES
+        );
+        assert_eq!(
+            max_chunk_for_host(Some("instagram.fcai19-7.fna.fbcdn.net"), None),
+            THROTTLED_HOST_MAX_LEASE_BYTES
+        );
+        assert_eq!(
+            max_chunk_for_host(Some("cdn.example.com"), None),
+            DEFAULT_MAX_LEASE_BYTES
+        );
+
+        assert_eq!(initial_workers_for_size(Some(512 * 1024), true, 32), 1);
+        assert_eq!(initial_workers_for_size(Some(1024 * 1024), true, 32), 4);
+        assert_eq!(initial_workers_for_size(Some(4 * 1024 * 1024), true, 32), 4);
+        assert_eq!(
+            initial_workers_for_size(Some(100 * 1024 * 1024), true, 32),
+            8
+        );
+
+        // 50 GB file with 5 MB/s lane -> ~50 MiB lease (10s target)
+        let lease_50gb = compute_lease_bytes(
+            5.0 * 1024.0 * 1024.0,
+            0.1,
+            50u64 * 1024 * 1024 * 1024,
+            32,
+            DEFAULT_MAX_LEASE_BYTES,
+        );
+        assert_eq!(lease_50gb, 50 * 1024 * 1024);
+
+        // googlevideo caps at 10 MiB even on fast lanes
+        let lease_gv = compute_lease_bytes(
+            20.0 * 1024.0 * 1024.0,
+            0.05,
+            2u64 * 1024 * 1024 * 1024,
+            16,
+            GOOGLEVIDEO_MAX_LEASE_BYTES,
+        );
+        assert_eq!(lease_gv, GOOGLEVIDEO_MAX_LEASE_BYTES);
+
+        assert_eq!(adaptive_write_batch_bytes(500_000.0), WRITE_BATCH_BYTES);
+        assert_eq!(
+            adaptive_write_batch_bytes(3.0 * 1024.0 * 1024.0),
+            WRITE_BATCH_FAST_BYTES
+        );
+        assert_eq!(
+            adaptive_write_batch_bytes(10.0 * 1024.0 * 1024.0),
+            WRITE_BATCH_ULTRA_BYTES
+        );
+    }
+
+    #[test]
+    fn coordinator_renews_contiguous_leases_and_keeps_segments_bounded() {
+        let total = 200u64 * 1024 * 1024;
+        let (planned, gaps) = plan_initial_leases(total.into(), true, 2, 4, 16 * 1024 * 1024, 0.1);
+        assert_eq!(planned.len(), 2);
+        assert_eq!(gaps.len(), 1);
+
+        let works: Vec<SegmentWork> = planned
+            .iter()
+            .map(|&(idx, s, e)| SegmentWork {
+                index: idx,
+                start_byte: s,
+                end_byte: e,
+                downloaded_bytes: 0,
+                state: SegmentState::Pending,
+            })
+            .collect();
+        let mut coord = SegmentCoordinator::new(
+            works,
+            vec![],
+            gaps,
+            Some(total),
+            0.1,
+            16 * 1024 * 1024,
+            4,
+            true,
+            1.0,
+        );
+        let t0 = coord.assign(0);
+        let _t1 = coord.assign(1);
+        coord.record_active_workers(2);
+        let end0 = coord.segments[t0.vec_idx].end_byte.unwrap();
+        coord.segments[t0.vec_idx].downloaded_bytes =
+            end0 - coord.segments[t0.vec_idx].start_byte + 1;
+        coord.record_lease_completed(t0);
+        let next = coord
+            .claim_next_or_retire(Some(end0), 1024.0 * 1024.0)
+            .expect("next lease");
+        assert!(
+            coord.segments[next.vec_idx].start_byte > end0,
+            "lease should advance into remaining gap"
+        );
+        assert!(
+            coord.segments.len() <= 4,
+            "completed slot must be reused so segments stay bounded"
+        );
+        assert!(!coord.done_ranges.is_empty());
     }
 }

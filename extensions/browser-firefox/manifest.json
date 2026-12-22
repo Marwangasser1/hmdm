@@ -39,6 +39,16 @@
   "content_scripts": [
     {
       "matches": [
+        "https://*.instagram.com/*"
+      ],
+      "js": [
+        "ig_observer.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
         "http://*/*",
         "https://*/*"
       ],

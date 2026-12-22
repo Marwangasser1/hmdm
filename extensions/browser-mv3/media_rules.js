@@ -962,6 +962,192 @@
     return out;
   }
 
+  function detectSiteUiMode(hostname) {
+    var h = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+    if (
+      h === 'instagram.com' ||
+      h.endsWith('.instagram.com') ||
+      h === 'web.whatsapp.com' ||
+      h.endsWith('.whatsapp.com')
+    ) {
+      return 'minimal_icon';
+    }
+    return 'capsule';
+  }
+
+  function extractInstagramShortcode(rawUrl) {
+    var parsed = safeParseUrl(rawUrl);
+    if (!parsed) return null;
+    var path = parsed.pathname || '';
+    var mPost = /\/p\/([A-Za-z0-9_-]+)/.exec(path);
+    if (mPost) return { kind: 'post', code: mPost[1], storyId: null };
+    var mReel = /\/reels?\/([A-Za-z0-9_-]+)/.exec(path);
+    if (mReel) return { kind: 'reel', code: mReel[1], storyId: null };
+    var mStory = /\/stories\/[^/]+\/(\d+)/.exec(path);
+    if (mStory) return { kind: 'story', code: null, storyId: mStory[1] };
+    return null;
+  }
+
+  function readU32BE(u8, off) {
+    return (
+      ((u8[off] << 24) >>> 0) +
+      (u8[off + 1] << 16) +
+      (u8[off + 2] << 8) +
+      u8[off + 3]
+    );
+  }
+
+  function readFourCC(u8, off) {
+    return String.fromCharCode(u8[off], u8[off + 1], u8[off + 2], u8[off + 3]);
+  }
+
+  function validateMp4BufferBoxes(bufLike) {
+    var u8 =
+      bufLike instanceof Uint8Array
+        ? bufLike
+        : new Uint8Array(bufLike || 0);
+    var len = u8.byteLength;
+    if (len < 8) return { ok: false, reason: 'empty_or_short' };
+
+    var pos = 0;
+    var step = 0;
+    var seenFtyp = false;
+    var seenMoov = false;
+    var seenMoof = false;
+    var seenSidx = false;
+
+    while (pos < len && step < 65536) {
+      if (len - pos < 8) return { ok: false, reason: 'truncated' };
+      var size32 = readU32BE(u8, pos);
+      var btype = readFourCC(u8, pos + 4);
+      var boxSize = size32;
+      if (size32 === 1) {
+        if (len - pos < 16) return { ok: false, reason: 'truncated' };
+        var hi = readU32BE(u8, pos + 8);
+        var lo = readU32BE(u8, pos + 12);
+        boxSize = hi * 4294967296 + lo;
+        if (boxSize < 16) return { ok: false, reason: 'truncated' };
+      } else if (size32 === 0) {
+        boxSize = len - pos;
+      } else if (size32 < 8) {
+        return { ok: false, reason: 'truncated' };
+      }
+
+      if (step === 0) {
+        if (btype === 'moof' || btype === 'sidx' || btype === 'styp') {
+          return { ok: false, reason: 'fragment_only' };
+        }
+        if (btype !== 'ftyp') {
+          return { ok: false, reason: 'missing_ftyp' };
+        }
+        seenFtyp = true;
+      }
+
+      if (btype === 'moov') seenMoov = true;
+      else if (btype === 'moof') {
+        seenMoof = true;
+        if (!seenMoov) return { ok: false, reason: 'fragment_only' };
+      } else if (btype === 'sidx') {
+        seenSidx = true;
+      }
+
+      if (pos + boxSize > len) return { ok: false, reason: 'truncated' };
+      pos += boxSize;
+      step += 1;
+    }
+
+    if (!seenFtyp) return { ok: false, reason: 'missing_ftyp' };
+    if ((seenMoof || seenSidx) && !seenMoov) return { ok: false, reason: 'fragment_only' };
+    if (!seenMoov) return { ok: false, reason: 'missing_moov' };
+    if (pos !== len) return { ok: false, reason: 'truncated' };
+    return { ok: true, reason: null };
+  }
+
+  async function validateMp4BlobBoxes(blob) {
+    if (!blob || typeof blob.size !== 'number' || blob.size < 8) {
+      return { ok: false, reason: 'empty_or_short' };
+    }
+    var len = blob.size;
+    var pos = 0;
+    var step = 0;
+    var seenFtyp = false;
+    var seenMoov = false;
+    var seenMoof = false;
+    var seenSidx = false;
+
+    while (pos < len && step < 65536) {
+      if (len - pos < 8) return { ok: false, reason: 'truncated' };
+      var headBuf = await blob.slice(pos, Math.min(len, pos + 16)).arrayBuffer();
+      var u8 = new Uint8Array(headBuf);
+      if (u8.byteLength < 8) return { ok: false, reason: 'truncated' };
+      var size32 = readU32BE(u8, 0);
+      var btype = readFourCC(u8, 4);
+      var boxSize = size32;
+      if (size32 === 1) {
+        if (u8.byteLength < 16) return { ok: false, reason: 'truncated' };
+        var hi = readU32BE(u8, 8);
+        var lo = readU32BE(u8, 12);
+        boxSize = hi * 4294967296 + lo;
+        if (boxSize < 16) return { ok: false, reason: 'truncated' };
+      } else if (size32 === 0) {
+        boxSize = len - pos;
+      } else if (size32 < 8) {
+        return { ok: false, reason: 'truncated' };
+      }
+
+      if (step === 0) {
+        if (btype === 'moof' || btype === 'sidx' || btype === 'styp') {
+          return { ok: false, reason: 'fragment_only' };
+        }
+        if (btype !== 'ftyp') {
+          return { ok: false, reason: 'missing_ftyp' };
+        }
+        seenFtyp = true;
+      }
+
+      if (btype === 'moov') seenMoov = true;
+      else if (btype === 'moof') {
+        seenMoof = true;
+        if (!seenMoov) return { ok: false, reason: 'fragment_only' };
+      } else if (btype === 'sidx') {
+        seenSidx = true;
+      }
+
+      if (pos + boxSize > len) return { ok: false, reason: 'truncated' };
+      pos += boxSize;
+      step += 1;
+    }
+
+    if (!seenFtyp) return { ok: false, reason: 'missing_ftyp' };
+    if ((seenMoof || seenSidx) && !seenMoov) return { ok: false, reason: 'fragment_only' };
+    if (!seenMoov) return { ok: false, reason: 'missing_moov' };
+    if (pos !== len) return { ok: false, reason: 'truncated' };
+    return { ok: true, reason: null };
+  }
+
+  function validateImageMagicBytes(bufLike) {
+    var u8 =
+      bufLike instanceof Uint8Array
+        ? bufLike
+        : new Uint8Array(bufLike || 0);
+    if (u8.byteLength < 4) return { ok: false, reason: 'empty_or_short' };
+    if (u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff) return { ok: true, reason: null };
+    if (u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) return { ok: true, reason: null };
+    if (u8.byteLength >= 6 && readFourCC(u8, 0) === 'GIF8' && (u8[4] === 0x37 || u8[4] === 0x39) && u8[5] === 0x61) {
+      return { ok: true, reason: null };
+    }
+    if (u8.byteLength >= 12 && readFourCC(u8, 0) === 'RIFF' && readFourCC(u8, 8) === 'WEBP') {
+      return { ok: true, reason: null };
+    }
+    if (u8.byteLength >= 12 && readFourCC(u8, 4) === 'ftyp') {
+      var brand = readFourCC(u8, 8);
+      if (brand === 'avif' || brand === 'avis' || brand === 'heic' || brand === 'heix' || brand === 'hevc' || brand === 'mif1') {
+        return { ok: true, reason: null };
+      }
+    }
+    return { ok: false, reason: 'not_an_image' };
+  }
+
   return {
     classifyMediaUrl: classifyMediaUrl,
     parseMetaEfgParam: parseMetaEfgParam,
@@ -975,6 +1161,11 @@
     isHostHidden: isHostHidden,
     isEncryptedWebAppHost: isEncryptedWebAppHost,
     isEncryptedSwMediaUrl: isEncryptedSwMediaUrl,
+    detectSiteUiMode: detectSiteUiMode,
+    extractInstagramShortcode: extractInstagramShortcode,
+    validateMp4BufferBoxes: validateMp4BufferBoxes,
+    validateMp4BlobBoxes: validateMp4BlobBoxes,
+    validateImageMagicBytes: validateImageMagicBytes,
     extensionFromMime: extensionFromMime,
     buildLocalVideoFilename: buildLocalVideoFilename,
     buildLocalMediaFilename: buildLocalMediaFilename,

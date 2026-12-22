@@ -5,6 +5,33 @@ use core_engine::ipc::{read_frame, resolve_pipe_name, write_frame, IpcRequest, I
 use core_engine::pipe::{send_pipe_request_with_timeout, DEFAULT_PIPE_READ_TIMEOUT};
 use nmh_bridge::{resolve_app_exe, spawn_detached_breakaway};
 
+/// Extracts an optional `request_id` field from an incoming JSON frame while deserializing `IpcRequest`.
+fn parse_incoming_frame(val: serde_json::Value) -> (Option<String>, Result<IpcRequest, String>) {
+    let request_id = val
+        .get("request_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let parsed = serde_json::from_value::<IpcRequest>(val).map_err(|e| e.to_string());
+    (request_id, parsed)
+}
+
+/// Serializes `IpcResponse` and re-attaches `request_id` when present so concurrent callers correlate accurately.
+fn serialize_outgoing_frame(resp: &IpcResponse, request_id: Option<&str>) -> serde_json::Value {
+    let mut out = serde_json::to_value(resp).unwrap_or_else(|e| {
+        serde_json::json!({
+            "type": "error",
+            "message": format!("response serialization failed: {e}")
+        })
+    });
+    if let (Some(id), Some(obj)) = (request_id, out.as_object_mut()) {
+        obj.insert(
+            "request_id".to_string(),
+            serde_json::Value::String(id.to_string()),
+        );
+    }
+    out
+}
+
 async fn forward_with_auto_wake(pipe_name: &str, req: &IpcRequest) -> IpcResponse {
     match send_pipe_request_with_timeout(pipe_name, req, DEFAULT_PIPE_READ_TIMEOUT).await {
         Ok(resp) => return resp,
@@ -41,7 +68,8 @@ async fn forward_with_auto_wake(pipe_name: &str, req: &IpcRequest) -> IpcRespons
         };
     }
 
-    for _ in 0..50 {
+    // 200 * 100ms = 20s wake budget so cold Tauri + WebView2 + Defender startup never drops uploads.
+    for _ in 0..200 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         match send_pipe_request_with_timeout(pipe_name, req, DEFAULT_PIPE_READ_TIMEOUT).await {
             Ok(resp) => return resp,
@@ -75,10 +103,15 @@ async fn main() {
     let mut stdout_lock = stdout.lock();
 
     loop {
-        match read_frame::<_, IpcRequest>(&mut stdin_lock) {
-            Ok(Some(req)) => {
-                let resp = forward_with_auto_wake(&pipe_name, &req).await;
-                if let Err(err) = write_frame(&mut stdout_lock, &resp) {
+        match read_frame::<_, serde_json::Value>(&mut stdin_lock) {
+            Ok(Some(raw_val)) => {
+                let (request_id, parsed_req) = parse_incoming_frame(raw_val);
+                let resp = match parsed_req {
+                    Ok(req) => forward_with_auto_wake(&pipe_name, &req).await,
+                    Err(err_msg) => IpcResponse::Error { message: err_msg },
+                };
+                let out_val = serialize_outgoing_frame(&resp, request_id.as_deref());
+                if let Err(err) = write_frame(&mut stdout_lock, &out_val) {
                     eprintln!("hmdm-nmh: failed to write stdout frame: {err}");
                     break;
                 }
@@ -92,5 +125,38 @@ async fn main() {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_id_round_trips_on_pong_and_error_and_is_optional() {
+        let with_id = serde_json::json!({ "type": "ping", "request_id": "req_42" });
+        let (rid, req) = parse_incoming_frame(with_id);
+        assert_eq!(rid.as_deref(), Some("req_42"));
+        assert!(matches!(req, Ok(IpcRequest::Ping)));
+
+        let pong_out = serialize_outgoing_frame(&IpcResponse::Pong, rid.as_deref());
+        assert_eq!(pong_out["type"], "pong");
+        assert_eq!(pong_out["request_id"], "req_42");
+
+        let err_out = serialize_outgoing_frame(
+            &IpcResponse::Error {
+                message: "boom".to_string(),
+            },
+            Some("req_99"),
+        );
+        assert_eq!(err_out["type"], "error");
+        assert_eq!(err_out["request_id"], "req_99");
+
+        let without_id = serde_json::json!({ "type": "ping" });
+        let (rid2, req2) = parse_incoming_frame(without_id);
+        assert_eq!(rid2, None);
+        assert!(matches!(req2, Ok(IpcRequest::Ping)));
+        let pong_no_id = serialize_outgoing_frame(&IpcResponse::Pong, None);
+        assert!(pong_no_id.get("request_id").is_none());
     }
 }

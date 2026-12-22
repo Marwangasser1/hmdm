@@ -581,6 +581,73 @@
     };
   }
 
+  let lastUsedConnections = $state<number | null>(null);
+  let clearingStaleQueued = $state(false);
+  let pendingProgressMap = new Map<number, DownloadProgressPayload>();
+  let progressFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  let deferredRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const staleQueuedCount = $derived(
+    downloads.filter((d) => d.status === 'queued' && (d.downloaded_bytes ?? 0) === 0).length
+  );
+
+  function flushProgressBatch() {
+    progressFlushTimer = null;
+    if (pendingProgressMap.size === 0) return;
+    const batch = pendingProgressMap;
+    pendingProgressMap = new Map();
+    let missingId = false;
+    let changed = false;
+    const next = downloads.map((item) => {
+      const p = batch.get(item.id);
+      if (!p) return item;
+      batch.delete(item.id);
+      changed = true;
+      return {
+        ...item,
+        status: p.status,
+        downloaded_bytes: p.downloaded_bytes,
+        total_bytes: p.total_bytes ?? item.total_bytes,
+        speed_bytes_per_sec: p.speed_bytes_per_sec,
+        eta_seconds: p.eta_seconds,
+        segments: p.segments,
+        segment_speeds: p.segment_speeds ?? [],
+        phase: p.phase ?? null,
+        error_code: p.error_code,
+        error_message: p.error_message,
+        peers_live: p.peers_live ?? item.peers_live,
+        upload_speed_bps: p.upload_speed_bps ?? item.upload_speed_bps,
+      };
+    });
+    if (batch.size > 0) missingId = true;
+    if (changed) downloads = next;
+    if (missingId) void refreshDownloadsList();
+  }
+
+  function upsertDownloadRow(row: DownloadItem) {
+    const idx = downloads.findIndex((d) => d.id === row.id);
+    if (idx === -1) {
+      downloads = [row, ...downloads];
+    } else {
+      const copy = downloads.slice();
+      copy[idx] = { ...copy[idx], ...row };
+      downloads = copy;
+    }
+  }
+
+  async function handleClearStaleQueued() {
+    if (clearingStaleQueued) return;
+    clearingStaleQueued = true;
+    try {
+      await invoke<number>('clear_stale_queued_downloads');
+      await refreshDownloadsList();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      clearingStaleQueued = false;
+    }
+  }
+
   async function refreshDownloadsList() {
     try {
       downloads = await invoke<DownloadItem[]>('list_downloads');
@@ -589,89 +656,100 @@
     }
   }
 
-  async function refreshBackendInfo() {
-    errorMsg = null;
+  function applySettingsSnapshot(settings: Record<string, unknown>) {
+    if (isThemePreference(settings.theme)) theme = settings.theme;
+    if (isDensityPreference(settings.density)) density = settings.density;
+    if (settings.lang === 'en' || settings.lang === 'ar') lang = settings.lang;
+    if (typeof settings.one_click_download === 'boolean') {
+      oneClickDownload = settings.one_click_download;
+    }
+    if (isFormatPresetId(settings.default_format_preset)) {
+      defaultFormatPreset = settings.default_format_preset;
+    }
+    if (typeof settings.use_category_subfolders === 'boolean') {
+      useCategorySubfolders = settings.use_category_subfolders;
+    }
+    if (typeof settings.max_connections === 'number') {
+      maxConnections = settings.max_connections;
+    }
+    if (typeof settings.last_used_connections === 'number') {
+      lastUsedConnections = settings.last_used_connections;
+    }
+    if (typeof settings.max_concurrent_downloads === 'number') {
+      maxConcurrentDownloads = settings.max_concurrent_downloads;
+    }
+    if (typeof settings.speed_limit_bps === 'number') {
+      speedLimitKbps = Math.round(settings.speed_limit_bps / 1024);
+    }
+    if (typeof settings.auto_update_tools === 'boolean') {
+      autoUpdateTools = settings.auto_update_tools;
+    }
+    if (typeof settings.debrid_slow_timeout_secs === 'number') {
+      debridTimeoutSecs = settings.debrid_slow_timeout_secs;
+    }
+    if (typeof settings.compat_h264_aac === 'boolean') {
+      preferH264Aac = settings.compat_h264_aac;
+    }
+    if (typeof settings.browser_fallback_on_404_410 === 'boolean') {
+      fallback404ToBrowser = settings.browser_fallback_on_404_410;
+    }
+    if (typeof settings.av_scan_enabled === 'boolean') {
+      avScanEnabled = settings.av_scan_enabled;
+    }
+    if (typeof settings.torrent_stop_seeding_default === 'boolean') {
+      torrentStopSeedingDefault = settings.torrent_stop_seeding_default;
+    }
+  }
+
+  async function refreshDeferredBackendInfo() {
     try {
       const [
-        info,
         toolsManifest,
         statuses,
         recentEvents,
-        settings,
-        dbDownloads,
         bootstrapState,
         effectiveDir,
         driveList,
         autoStart,
-        pendingDlg,
         queueList,
-        pendingLinks,
       ] = await Promise.all([
-        invoke<AppInfo>('get_app_info'),
         invoke<ToolsManifest>('get_tools_manifest'),
         invoke<Record<string, ToolStatus>>('get_tools_status'),
         invoke<IpcEventPayload[]>('get_recent_ipc_events'),
-        invoke<Record<string, unknown>>('get_settings'),
-        invoke<DownloadItem[]>('list_downloads'),
         invoke<ToolsBootstrapState>('get_tools_bootstrap_state'),
         invoke<string>('get_default_download_dir'),
         invoke<DriveSpaceInfo[]>('get_drive_spaces'),
         invoke<boolean>('get_autostart_enabled'),
-        invoke<OpenDownloadDialogPayload | null>('take_pending_dialog'),
         invoke<QueueRecord[]>('list_queues').catch(() => [] as QueueRecord[]),
-        invoke<OpenPageLinksPayload | null>('take_pending_page_links').catch(() => null),
       ]);
-
-      appInfo = info;
       manifest = toolsManifest;
       toolStatuses = statuses;
       toolsBootstrap = bootstrapState;
       mergeIpcEvents(recentEvents);
-      downloads = dbDownloads;
       downloadDir = effectiveDir;
       drives = driveList;
       autostartEnabled = autoStart;
       queues = queueList;
+    } catch {
+      // Non-blocking background metadata refresh.
+    }
+  }
 
-      if (isThemePreference(settings.theme)) theme = settings.theme;
-      if (isDensityPreference(settings.density)) density = settings.density;
-      if (settings.lang === 'en' || settings.lang === 'ar') lang = settings.lang;
-      if (typeof settings.one_click_download === 'boolean') {
-        oneClickDownload = settings.one_click_download;
-      }
-      if (isFormatPresetId(settings.default_format_preset)) {
-        defaultFormatPreset = settings.default_format_preset;
-      }
-      if (typeof settings.use_category_subfolders === 'boolean') {
-        useCategorySubfolders = settings.use_category_subfolders;
-      }
-      if (typeof settings.max_connections === 'number') {
-        maxConnections = settings.max_connections;
-      }
-      if (typeof settings.max_concurrent_downloads === 'number') {
-        maxConcurrentDownloads = settings.max_concurrent_downloads;
-      }
-      if (typeof settings.speed_limit_bps === 'number') {
-        speedLimitKbps = Math.round(settings.speed_limit_bps / 1024);
-      }
-      if (typeof settings.auto_update_tools === 'boolean') {
-        autoUpdateTools = settings.auto_update_tools;
-      }
-      if (typeof settings.debrid_slow_timeout_secs === 'number') {
-        debridTimeoutSecs = settings.debrid_slow_timeout_secs;
-      }
-      if (typeof settings.compat_h264_aac === 'boolean') {
-        preferH264Aac = settings.compat_h264_aac;
-      }
-      if (typeof settings.browser_fallback_on_404_410 === 'boolean') {
-        fallback404ToBrowser = settings.browser_fallback_on_404_410;
-      }
-      if (typeof settings.av_scan_enabled === 'boolean') {
-        avScanEnabled = settings.av_scan_enabled;
-      }
-      if (typeof settings.torrent_stop_seeding_default === 'boolean') {
-        torrentStopSeedingDefault = settings.torrent_stop_seeding_default;
-      }
+  async function refreshBackendInfo() {
+    errorMsg = null;
+    try {
+      // Critical path first: paint shell + downloads + settings immediately.
+      const [info, settings, dbDownloads, pendingDlg, pendingLinks] = await Promise.all([
+        invoke<AppInfo>('get_app_info'),
+        invoke<Record<string, unknown>>('get_settings'),
+        invoke<DownloadItem[]>('list_downloads'),
+        invoke<OpenDownloadDialogPayload | null>('take_pending_dialog'),
+        invoke<OpenPageLinksPayload | null>('take_pending_page_links').catch(() => null),
+      ]);
+
+      appInfo = info;
+      downloads = dbDownloads;
+      applySettingsSnapshot(settings);
 
       if (pendingDlg) {
         openCaptureDialog(pendingDlg);
@@ -680,6 +758,12 @@
         pendingPageLinks = pendingLinks;
         showGrabber = true;
       }
+
+      if (deferredRefreshTimer) clearTimeout(deferredRefreshTimer);
+      deferredRefreshTimer = setTimeout(() => {
+        deferredRefreshTimer = null;
+        void refreshDeferredBackendInfo();
+      }, 350);
     } catch (err) {
       errorMsg = String(err);
     }
@@ -901,6 +985,9 @@
         pendingPageLinks = event.payload;
         showGrabber = true;
       }),
+      listen<DownloadItem>('hmdm://download-upserted', (event) => {
+        upsertDownloadRow(event.payload);
+      }),
       listen<number>('hmdm://downloads-changed', () => {
         void refreshDownloadsList();
       }),
@@ -909,28 +996,9 @@
         if (typeof p.speed_bytes_per_sec === 'number' && p.status === 'downloading') {
           appendSpeedSample(p.download_id, p.speed_bytes_per_sec);
         }
-        let found = false;
-        downloads = downloads.map((item) => {
-          if (item.id !== p.download_id) return item;
-          found = true;
-          return {
-            ...item,
-            status: p.status,
-            downloaded_bytes: p.downloaded_bytes,
-            total_bytes: p.total_bytes ?? item.total_bytes,
-            speed_bytes_per_sec: p.speed_bytes_per_sec,
-            eta_seconds: p.eta_seconds,
-            segments: p.segments,
-            segment_speeds: p.segment_speeds ?? [],
-            phase: p.phase ?? null,
-            error_code: p.error_code,
-            error_message: p.error_message,
-            peers_live: p.peers_live ?? item.peers_live,
-            upload_speed_bps: p.upload_speed_bps ?? item.upload_speed_bps,
-          };
-        });
-        if (!found) {
-          void refreshDownloadsList();
+        pendingProgressMap.set(p.download_id, p);
+        if (progressFlushTimer === null) {
+          progressFlushTimer = setTimeout(flushProgressBatch, 250);
         }
       }),
       listen<AvScanUpdatedPayload>('hmdm://av-scan-updated', (event) => {
@@ -959,6 +1027,8 @@
       }),
     ];
     return () => {
+      if (progressFlushTimer !== null) clearTimeout(progressFlushTimer);
+      if (deferredRefreshTimer !== null) clearTimeout(deferredRefreshTimer);
       for (const p of unlisteners) {
         void p.then((fn) => fn());
       }
@@ -1392,18 +1462,32 @@
           </span>
         </div>
 
-        <div class="flex shrink-0 items-center gap-1 rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-frame)] p-0.5 text-[11px]">
-          {#each statusFilterChips as [chipId, chipLabel]}
+        <div class="flex shrink-0 items-center gap-2">
+          {#if staleQueuedCount > 0}
             <button
               type="button"
-              class="rounded-[5px] px-2 py-0.5 font-medium transition {statusFilter === chipId
-                ? 'bg-[var(--hmdm-surface)] font-semibold text-[var(--hmdm-accent)] shadow-xs'
-                : 'text-[var(--hmdm-text-muted)] hover:text-[var(--hmdm-text)]'}"
-              onclick={() => (statusFilter = chipId)}
+              disabled={clearingStaleQueued}
+              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-frame)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--hmdm-text-muted)] transition hover:bg-[var(--hmdm-danger-soft)] hover:text-[var(--hmdm-danger)] disabled:opacity-50"
+              onclick={() => void handleClearStaleQueued()}
             >
-              {chipLabel}
+              {lang === 'ar'
+                ? `مسح المعلّقة (${staleQueuedCount})`
+                : `Clear queued (${staleQueuedCount})`}
             </button>
-          {/each}
+          {/if}
+          <div class="flex shrink-0 items-center gap-1 rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-frame)] p-0.5 text-[11px]">
+            {#each statusFilterChips as [chipId, chipLabel]}
+              <button
+                type="button"
+                class="rounded-[5px] px-2 py-0.5 font-medium transition {statusFilter === chipId
+                  ? 'bg-[var(--hmdm-surface)] font-semibold text-[var(--hmdm-accent)] shadow-xs'
+                  : 'text-[var(--hmdm-text-muted)] hover:text-[var(--hmdm-text)]'}"
+                onclick={() => (statusFilter = chipId)}
+              >
+                {chipLabel}
+              </button>
+            {/each}
+          </div>
         </div>
       </div>
 
@@ -1857,6 +1941,7 @@
       {downloadDir}
       {useCategorySubfolders}
       {maxConnections}
+      {lastUsedConnections}
       {maxConcurrentDownloads}
       {speedLimitKbps}
       {autoUpdateTools}

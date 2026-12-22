@@ -5,6 +5,7 @@ if (typeof importScripts === 'function' && !globalThis.HmdmMediaRules) {
 const HOST_NAME = 'com.hmdm.host';
 const MAX_RECONNECT_MS = 16000;
 const REQUEST_TIMEOUT_MS = 12000;
+const WAKE_PING_TIMEOUT_MS = 22000;
 const PROBE_TIMEOUT_MS = 30000;
 const MAX_MEDIA_PER_TAB = 25;
 const MAX_PAGE_LINKS = 2000;
@@ -23,7 +24,8 @@ const ALLOWED_CAPTURED_HEADERS = new Set([
 let port = null;
 let reconnectMs = 500;
 let reconnectTimer = null;
-const pendingCallbacks = [];
+let requestSeq = 0;
+const pendingRequests = new Map();
 const requestHeadersCache = new Map();
 const tabMutationQueues = new Map();
 const inspectedManifestUrls = new Set();
@@ -62,8 +64,18 @@ function ensurePort() {
         detail = msg.filename;
       }
       updateSessionStatus('connected', detail);
-      const pending = pendingCallbacks.shift();
-      if (pending) {
+      const reqId = msg && typeof msg.request_id === 'string' ? msg.request_id : null;
+      if (reqId && pendingRequests.has(reqId)) {
+        const pending = pendingRequests.get(reqId);
+        pendingRequests.delete(reqId);
+        clearTimeout(pending.timer);
+        pending.resolve({ ok: true, response: msg });
+        return;
+      }
+      // If a response arrives without request_id, only resolve when no keyed entries were timed out ambiguity-free.
+      if (!reqId && pendingRequests.size === 1) {
+        const [firstKey, pending] = pendingRequests.entries().next().value;
+        pendingRequests.delete(firstKey);
         clearTimeout(pending.timer);
         pending.resolve({ ok: true, response: msg });
       }
@@ -75,13 +87,11 @@ function ensurePort() {
         : 'Native host disconnected';
       port = null;
       updateSessionStatus('disconnected', errMsg);
-      while (pendingCallbacks.length > 0) {
-        const pending = pendingCallbacks.shift();
-        if (pending) {
-          clearTimeout(pending.timer);
-          pending.resolve({ ok: false, error: errMsg });
-        }
+      for (const [, pending] of pendingRequests) {
+        clearTimeout(pending.timer);
+        pending.resolve({ ok: false, error: errMsg });
       }
+      pendingRequests.clear();
       scheduleReconnect();
     });
 
@@ -105,19 +115,21 @@ function sendToNativeHost(payload, timeoutMs) {
       resolve({ ok: false, error: 'Failed to open Native Messaging port' });
       return;
     }
-    const entry = { resolve, timer: null };
-    entry.timer = setTimeout(() => {
-      const idx = pendingCallbacks.indexOf(entry);
-      if (idx !== -1) pendingCallbacks.splice(idx, 1);
-      resolve({ ok: false, error: 'Native host timed out' });
+    requestSeq += 1;
+    const reqId = `req_${Date.now().toString(36)}_${requestSeq}`;
+    const frame = Object.assign({}, payload, { request_id: reqId });
+    const timer = setTimeout(() => {
+      if (pendingRequests.has(reqId)) {
+        pendingRequests.delete(reqId);
+        resolve({ ok: false, error: 'Native host timed out' });
+      }
     }, effectiveTimeout);
-    pendingCallbacks.push(entry);
+    pendingRequests.set(reqId, { resolve, timer });
     try {
-      activePort.postMessage(payload);
+      activePort.postMessage(frame);
     } catch (err) {
-      clearTimeout(entry.timer);
-      const idx = pendingCallbacks.indexOf(entry);
-      if (idx !== -1) pendingCallbacks.splice(idx, 1);
+      clearTimeout(timer);
+      pendingRequests.delete(reqId);
       port = null;
       resolve({ ok: false, error: String(err) });
     }
@@ -913,6 +925,47 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       })();
     });
     return true;
+  }
+
+  if (message?.action === 'ping_wake') {
+    void sendToNativeHost({ type: 'ping' }, WAKE_PING_TIMEOUT_MS).then(sendResponse);
+    return true;
+  }
+
+  if (message?.action === 'fallback_save_in_hmdm_dir') {
+    const dlUrl = typeof message.url === 'string' ? message.url : '';
+    const rawName = String(message.filename || 'media.bin')
+      .replace(/[<>:"/\\|?*\u0000-\u001F]+/g, '_')
+      .replace(/^\.+/, '')
+      .trim() || 'media.bin';
+    if (!dlUrl || !chrome.downloads || !chrome.downloads.download) {
+      sendResponse({ ok: false, error: 'downloads API unavailable' });
+      return false;
+    }
+    try {
+      chrome.downloads.download(
+        {
+          url: dlUrl,
+          filename: `HMDM/${rawName}`,
+          conflictAction: 'uniquify',
+          saveAs: false,
+        },
+        (downloadId) => {
+          if (chrome.runtime.lastError || !downloadId) {
+            sendResponse({
+              ok: false,
+              error: chrome.runtime.lastError ? chrome.runtime.lastError.message : 'failed',
+            });
+          } else {
+            sendResponse({ ok: true, downloadId, filename: `HMDM/${rawName}` });
+          }
+        }
+      );
+      return true;
+    } catch (err) {
+      sendResponse({ ok: false, error: String(err) });
+      return false;
+    }
   }
 
   if (message?.action === 'save_blob_chunk') {

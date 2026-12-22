@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use thiserror::Error;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, HANDLE, WIN32_ERROR,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, HANDLE, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetVolumeInformationW, GetVolumePathNameW,
@@ -335,5 +335,56 @@ impl SleepInhibitorGuard {
 impl Drop for SleepInhibitorGuard {
     fn drop(&mut self) {
         self.coordinator.release();
+    }
+}
+
+/// Clears the NTFS sparse file flag (`FILE_SET_SPARSE_BUFFER { SetSparse: 0 }`) after completion
+/// so completed downloads stop carrying sparse metadata overhead on Windows.
+pub fn disable_ntfs_sparse(file: &std::fs::File) -> std::io::Result<bool> {
+    let handle = HANDLE(file.as_raw_handle());
+    let flag: [u8; 1] = [0u8];
+    let mut bytes_returned = 0u32;
+    // SAFETY: `handle` is borrowed from a live `File`; `flag` is a valid 1-byte `FILE_SET_SPARSE_BUFFER`.
+    let res = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_SPARSE,
+            Some(flag.as_ptr().cast()),
+            flag.len() as u32,
+            None,
+            0,
+            Some(&mut bytes_returned),
+            None,
+        )
+    };
+    match res {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            if matches!(
+                WIN32_ERROR::from_error(&err),
+                Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER)
+            ) {
+                return Ok(false);
+            }
+            Err(std::io::Error::from_raw_os_error(err.code().0))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::NamedTempFile;
+
+    #[test]
+    fn enable_and_disable_ntfs_sparse_graceful() {
+        let mut f = NamedTempFile::new().expect("temp file");
+        f.write_all(b"hello sparse").expect("write");
+        f.flush().expect("flush");
+        let enabled = enable_ntfs_sparse(f.as_file()).expect("enable sparse");
+        let disabled = disable_ntfs_sparse(f.as_file()).expect("disable sparse");
+        // On NTFS both should succeed cleanly; on non-NTFS both return Ok(false).
+        assert_eq!(enabled, disabled);
     }
 }

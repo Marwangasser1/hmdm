@@ -19,7 +19,10 @@
       savedImageInHmdm: 'Image saved in HMDM ✓',
       savedLocal: 'Saved video ✓',
       savedImageLocal: 'Saved image ✓',
-      encryptedFallback: 'Play video fully and retry',
+      encryptedFallback: 'Story still loading — play it through and retry',
+      wakingApp: 'Starting HMDM...',
+      savedInFallbackFolder: 'Saved in Downloads\\HMDM (HMDM was closed)',
+      igUnresolved: 'Could not identify this media — play it briefly and retry',
       failedImage: 'Could not save image',
       encryptedInTabHint: 'Encrypted web video — click Download to save directly in tab.',
       drmBlocked: 'DRM Protected (Cannot Download)',
@@ -47,7 +50,10 @@
       savedImageInHmdm: 'تم حفظ الصورة في HMDM ✓',
       savedLocal: 'تم حفظ الفيديو ✓',
       savedImageLocal: 'تم حفظ الصورة ✓',
-      encryptedFallback: 'شغّل الفيديو بالكامل وحاول تاني',
+      encryptedFallback: 'الستوري لسه بتتحمّل — شغّلها للآخر وحاول تاني',
+      wakingApp: 'جاري تشغيل HMDM...',
+      savedInFallbackFolder: 'تم الحفظ في Downloads\\HMDM (البرنامج كان مقفول)',
+      igUnresolved: 'تعذر تحديد الوسائط — شغّل الفيديو لحظة وحاول تاني',
       failedImage: 'تعذر حفظ الصورة',
       encryptedInTabHint: 'فيديو ويب مشفّر — اضغط تحميل لحفظه مباشرة من التبويب.',
       drmBlocked: 'محمي DRM (غير مدعوم)',
@@ -156,6 +162,7 @@
       qualityProbeSeq += 1;
       closeFloatingPanels();
       hidePopoverSafe();
+      if (typeof hideMinimalAnchor === 'function') hideMinimalAnchor();
     }
   }
 
@@ -707,6 +714,7 @@
 
   function positionForTarget(el, kind) {
     syncSpaNavigation();
+    if (isMinimalSite) return;
     const eligible = kind === 'image' ? isImageEligible(el) : isVideoEligible(el);
     if (isCurrentSiteHidden() || !eligible) {
       hidePopoverSafe();
@@ -805,13 +813,78 @@
     return btoa(binary);
   }
 
-  async function sendBlobToHmdm(blob, filename, mimeType, categoryHint) {
+  async function fallbackSaveViaBrowserInHmdm(blob, filename) {
+    const blobUrl = URL.createObjectURL(blob);
+    const res = await new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          { action: 'fallback_save_in_hmdm_dir', url: blobUrl, filename },
+          (reply) => {
+            if (chrome.runtime.lastError) resolve({ ok: false });
+            else resolve(reply || { ok: false });
+          }
+        );
+      } catch (_) {
+        resolve({ ok: false });
+      }
+    });
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    if (res && res.ok) {
+      return { ok: true, savedLocally: true, savedInHmdmFolder: true, filename: res.filename || filename };
+    }
+    return { ok: false, error: 'Could not save file' };
+  }
+
+  async function validateBlobIntegrity(blob, categoryHint) {
+    const rules = globalThis.HmdmMediaRules;
+    if (!blob || blob.size === 0) return { ok: false, reason: 'empty' };
+    const lowerMime = String(blob.type || '').toLowerCase();
+    const isImage = categoryHint === 'images' || lowerMime.startsWith('image/');
+    if (isImage) {
+      if (rules && typeof rules.validateImageMagicBytes === 'function') {
+        const head = await blob.slice(0, 32).arrayBuffer();
+        return rules.validateImageMagicBytes(new Uint8Array(head));
+      }
+      return { ok: true };
+    }
+    if (lowerMime.includes('mp4') || categoryHint === 'video') {
+      if (rules && typeof rules.validateMp4BlobBoxes === 'function') {
+        return await rules.validateMp4BlobBoxes(blob);
+      }
+    }
+    return { ok: true };
+  }
+
+  async function sendBlobToHmdm(blob, filename, mimeType, categoryHint, onStatus) {
     if (!blob || blob.size === 0) return { ok: false };
-    if (blob.size > MAX_IN_TAB_BLOB_BYTES) {
-      triggerBlobDownload(blob, filename);
-      return { ok: true, savedLocally: true, filename };
+    const dict = STRINGS[uiLang] || STRINGS.en;
+
+    const valid = await validateBlobIntegrity(blob, categoryHint);
+    if (!valid || !valid.ok) {
+      return { ok: false, invalidMedia: true, error: dict.encryptedFallback };
     }
 
+    if (blob.size > MAX_IN_TAB_BLOB_BYTES) {
+      return await fallbackSaveViaBrowserInHmdm(blob, filename);
+    }
+
+    // Wake HMDM cleanly with 22s budget before uploading chunks so cold boots never drop into Downloads\.
+    if (typeof onStatus === 'function') onStatus(dict.wakingApp, 'info');
+    const pingReply = await new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage({ action: 'ping_wake' }, (res) => {
+          if (chrome.runtime.lastError) resolve({ ok: false });
+          else resolve(res || { ok: false });
+        });
+      } catch (_) {
+        resolve({ ok: false });
+      }
+    });
+    if (!pingReply || !pingReply.ok || (pingReply.response && pingReply.response.type === 'error')) {
+      return await fallbackSaveViaBrowserInHmdm(blob, filename);
+    }
+
+    if (typeof onStatus === 'function') onStatus(dict.sending, 'info');
     const transferId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
     const totalChunks = Math.max(1, Math.ceil(blob.size / BLOB_CHUNK_BYTES));
 
@@ -851,7 +924,6 @@
       });
 
       if (!reply || !reply.ok || (reply.response && reply.response.type === 'error')) {
-        // Only fall back to browser download when HMDM desktop bridge itself is unreachable.
         const errText = String((reply && (reply.error || reply.response?.message)) || '').toLowerCase();
         const unreachable =
           Boolean(reply?.bridgeDown) ||
@@ -861,8 +933,7 @@
           errText.includes('receiving end does not exist') ||
           errText.includes('message port closed');
         if (unreachable && seq === 0) {
-          triggerBlobDownload(blob, filename);
-          return { ok: true, savedLocally: true, filename };
+          return await fallbackSaveViaBrowserInHmdm(blob, filename);
         }
         return { ok: false, error: (reply && (reply.error || reply.response?.message)) || 'Failed to save to HMDM' };
       }
@@ -1148,7 +1219,12 @@
     const isSwUrl = (u) =>
       Boolean(u && rules && typeof rules.isEncryptedSwMediaUrl === 'function' && rules.isEncryptedSwMediaUrl(u));
 
-    if (videoSrc.startsWith('blob:')) {
+    const isEncryptedHost = Boolean(
+      rules && typeof rules.isEncryptedWebAppHost === 'function' && rules.isEncryptedWebAppHost(location.hostname)
+    );
+    // Only encrypted web messaging apps treat MSE/blob: URLs as in-tab blobs.
+    // Standard video sites use MSE blob: URLs backed by page URLs / manifests that probe_media handles.
+    if (videoSrc.startsWith('blob:') && isEncryptedHost) {
       return { kind: 'blob', videoSrc };
     }
 
@@ -1169,9 +1245,6 @@
       return { kind: 'sw', swUrl, tabInfo };
     }
 
-    const isEncryptedHost = Boolean(
-      rules && typeof rules.isEncryptedWebAppHost === 'function' && rules.isEncryptedWebAppHost(location.hostname)
-    );
     const videoHttpSrc =
       videoSrc && (videoSrc.startsWith('http://') || videoSrc.startsWith('https://')) && !isSwUrl(videoSrc)
         ? videoSrc
@@ -1586,8 +1659,533 @@
     );
   }
 
+  // Background probe pre-warming for capsule video sites (reuses Rust 300s probe_cache).
+  const prewarmedUrls = new Map();
+  let prewarmTimer = null;
+
+  function scheduleProbePrewarm(videoEl) {
+    const rules = globalThis.HmdmMediaRules;
+    if (rules && typeof rules.isEncryptedWebAppHost === 'function' && rules.isEncryptedWebAppHost(location.hostname)) {
+      return;
+    }
+    if (prewarmTimer) clearTimeout(prewarmTimer);
+    prewarmTimer = setTimeout(() => {
+      prewarmTimer = null;
+      void (async () => {
+        const target = await resolveMediaTarget(videoEl);
+        if (!target || target.kind !== 'http' || !target.url) return;
+        const now = Date.now();
+        const last = prewarmedUrls.get(target.url) || 0;
+        if (now - last < 240000) return;
+        prewarmedUrls.set(target.url, now);
+        if (prewarmedUrls.size > 40) {
+          const oldest = prewarmedUrls.keys().next().value;
+          if (oldest !== undefined) prewarmedUrls.delete(oldest);
+        }
+        try {
+          chrome.runtime.sendMessage(
+            {
+              action: 'probe_media',
+              url: target.url,
+              page_url: location.href,
+              headers: target.headers || {},
+            },
+            () => {
+              void chrome.runtime.lastError;
+            }
+          );
+        } catch (_) {}
+      })();
+    }, 350);
+  }
+
+  // =========================================================================
+  // Minimal Story-Arrow Adapter for Instagram & WhatsApp Web
+  // =========================================================================
+  const siteUiMode =
+    globalThis.HmdmMediaRules && typeof globalThis.HmdmMediaRules.detectSiteUiMode === 'function'
+      ? globalThis.HmdmMediaRules.detectSiteUiMode(location.hostname)
+      : 'capsule';
+  const isMinimalSite = siteUiMode === 'minimal_icon';
+  const isInstagramSite =
+    location.hostname === 'instagram.com' || location.hostname.endsWith('.instagram.com');
+
+  let minHost = null;
+  let minShadow = null;
+  let minBtn = null;
+  let minToast = null;
+  let minActiveFrame = null;
+  let minActiveContainer = null;
+  let minBusy = false;
+  let minToastTimer = null;
+  const minResolvedCache = new WeakMap();
+
+  function ensureMinimalAnchor() {
+    if (minHost && minShadow && minBtn) return;
+    minHost = document.createElement('hmdm-anchor');
+    minHost.style.cssText = [
+      'all: initial',
+      'position: absolute',
+      'inset-block-start: 10px',
+      'inset-inline-end: 10px',
+      'z-index: 2147483640',
+      'pointer-events: auto',
+      'display: none',
+    ].join(';');
+    minShadow = minHost.attachShadow({ mode: 'closed' });
+
+    minBtn = document.createElement('button');
+    minBtn.type = 'button';
+    minBtn.setAttribute('aria-label', (STRINGS[uiLang] || STRINGS.en).download);
+    minBtn.title = (STRINGS[uiLang] || STRINGS.en).download;
+    minBtn.style.cssText = [
+      'all: initial',
+      'width: 34px',
+      'height: 34px',
+      'border-radius: 9999px',
+      'display: inline-flex',
+      'align-items: center',
+      'justify-content: center',
+      'background: rgba(15, 17, 23, 0.56)',
+      'border: 1px solid rgba(255, 255, 255, 0.22)',
+      'backdrop-filter: blur(6px)',
+      '-webkit-backdrop-filter: blur(6px)',
+      'color: #ffffff',
+      'cursor: pointer',
+      'box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35)',
+      'transition: background 140ms ease, transform 120ms ease, border-color 140ms ease',
+    ].join(';');
+
+    const setArrowIcon = (kind) => {
+      if (kind === 'done') {
+        minBtn.innerHTML =
+          '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>';
+      } else if (kind === 'spin') {
+        minBtn.innerHTML =
+          '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#8c9cff" stroke-width="2.4" stroke-linecap="round"><path d="M12 3a9 9 0 0 1 9 9"/></svg>';
+      } else if (kind === 'err') {
+        minBtn.innerHTML =
+          '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#f87171" stroke-width="2.6" stroke-linecap="round"><path d="M12 8v5M12 16.5v.5"/></svg>';
+      } else {
+        minBtn.innerHTML =
+          '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/></svg>';
+      }
+    };
+    minBtn.__setIcon = setArrowIcon;
+    setArrowIcon('idle');
+
+    minToast = document.createElement('div');
+    minToast.style.cssText = [
+      'display: none',
+      'position: absolute',
+      'inset-block-start: 40px',
+      'inset-inline-end: 0',
+      'max-width: 240px',
+      'padding: 5px 9px',
+      'border-radius: 6px',
+      'background: rgba(15, 17, 23, 0.92)',
+      'border: 1px solid rgba(255, 255, 255, 0.16)',
+      'color: #eef0f6',
+      'font-family: "Segoe UI", Tahoma, Arial, sans-serif',
+      'font-size: 11px',
+      'line-height: 1.35',
+      'white-space: nowrap',
+      'box-shadow: 0 6px 18px rgba(0,0,0,0.45)',
+    ].join(';');
+
+    minBtn.addEventListener('mouseenter', () => {
+      minBtn.style.background = 'rgba(15, 17, 23, 0.84)';
+      minBtn.style.borderColor = 'rgba(140, 156, 255, 0.72)';
+      minBtn.style.transform = 'scale(1.06)';
+    });
+    minBtn.addEventListener('mouseleave', () => {
+      minBtn.style.background = 'rgba(15, 17, 23, 0.56)';
+      minBtn.style.borderColor = 'rgba(255, 255, 255, 0.22)';
+      minBtn.style.transform = 'scale(1)';
+    });
+
+    const swallow = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+    };
+    minBtn.addEventListener('pointerdown', swallow);
+    minBtn.addEventListener('dblclick', swallow);
+    minBtn.addEventListener('click', (e) => {
+      swallow(e);
+      void handleMinimalAnchorClick();
+    });
+
+    minShadow.appendChild(minBtn);
+    minShadow.appendChild(minToast);
+  }
+
+  function showMinimalToast(text, tone) {
+    if (!minToast) return;
+    if (minToastTimer) clearTimeout(minToastTimer);
+    minToast.textContent = text;
+    minToast.dir = uiLang === 'ar' ? 'rtl' : 'ltr';
+    minToast.style.color = tone === 'done' ? '#4ade80' : tone === 'error' ? '#fca5a5' : '#eef0f6';
+    minToast.style.display = 'block';
+    minToastTimer = setTimeout(() => {
+      if (minToast) minToast.style.display = 'none';
+    }, 2600);
+  }
+
+  function findMinimalContainer(target) {
+    if (!target || typeof target.closest !== 'function') return null;
+    if (minHost && target === minHost) return minActiveContainer;
+    if (isInstagramSite) {
+      const article = target.closest('article');
+      if (article) return article;
+      const dialog = target.closest('[role="dialog"]');
+      if (dialog) return dialog;
+      const sec = target.closest('section');
+      if (sec) {
+        const r = sec.getBoundingClientRect();
+        if (r.width >= 240 && r.height >= 260) return sec;
+      }
+      const media = target.closest('video, img');
+      if (media) return media.parentElement;
+      return null;
+    }
+    // WhatsApp Web: chat media bubble, full-screen viewer, or status viewer
+    const media = target.closest('video, img');
+    if (media && (isVideoEligible(media) || isImageEligible(media))) {
+      return media.parentElement || media;
+    }
+    const viewer = target.closest('[data-animate-media-viewer], [data-testid="media-viewer"], [role="dialog"]');
+    if (viewer) return viewer;
+    return null;
+  }
+
+  function getClippingFrame(container) {
+    if (!container || typeof container.querySelector !== 'function') return null;
+    // Prefer the largest visible media element inside the container, then climb to its overflow:hidden clipping frame.
+    const candidates = Array.from(container.querySelectorAll('video, img')).filter((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width < 180 || r.height < 160) return false;
+      if (r.bottom <= 0 || r.right <= 0 || r.top >= window.innerHeight || r.left >= window.innerWidth) return false;
+      if (el.tagName === 'IMG' && !isImageEligible(el)) return false;
+      return true;
+    });
+    if (candidates.length === 0) return null;
+
+    // Pick the element whose center is most visible inside viewport (avoids clipped carousel Slide 2).
+    const bestMedia = candidates
+      .map((el) => {
+        const r = el.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const inView = cx >= 0 && cx <= window.innerWidth && cy >= 0 && cy <= window.innerHeight;
+        return { el, area: r.width * r.height, inView };
+      })
+      .sort((a, b) => (Number(b.inView) - Number(a.inView)) || (b.area - a.area))[0].el;
+
+    let frame = bestMedia.parentElement;
+    while (frame && frame !== container && frame !== document.body) {
+      try {
+        const st = window.getComputedStyle(frame);
+        const r = frame.getBoundingClientRect();
+        if (
+          r.width >= 180 &&
+          r.height >= 160 &&
+          (st.overflow === 'hidden' || st.overflowX === 'hidden' || st.overflow === 'clip')
+        ) {
+          return frame;
+        }
+      } catch (_) {}
+      frame = frame.parentElement;
+    }
+    return bestMedia.parentElement || container;
+  }
+
+  function computeCornerOffset(frame) {
+    // Avoid Instagram Reels `•••` / Stories mute+pause+`•••` / WhatsApp viewer buttons in top-end corner.
+    let offsetTop = 10;
+    let offsetEnd = 10;
+    try {
+      const fRect = frame.getBoundingClientRect();
+      const buttons = frame.querySelectorAll('button, [role="button"], a[role="button"]');
+      let maxOccupiedFromRight = 0;
+      let storyBarDetected = false;
+      for (const b of buttons) {
+        if (minHost && minHost.contains(b)) continue;
+        const r = b.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0 || r.width > 120 || r.height > 72) continue;
+        const distFromRight = fRect.right - r.left;
+        const distFromTop = r.top - fRect.top;
+        if (distFromTop >= -4 && distFromTop <= 64 && r.right >= fRect.right - 160 && r.left <= fRect.right) {
+          if (distFromRight > maxOccupiedFromRight && distFromRight < fRect.width * 0.6) {
+            maxOccupiedFromRight = distFromRight;
+          }
+          if (distFromTop > 14 && distFromTop < 48) {
+            storyBarDetected = true;
+          }
+        }
+      }
+      if (maxOccupiedFromRight > 0) {
+        offsetEnd = Math.round(Math.min(fRect.width - 46, maxOccupiedFromRight + 10));
+        if (storyBarDetected) offsetTop = 16;
+      }
+    } catch (_) {}
+    return { offsetTop, offsetEnd };
+  }
+
+  function mountMinimalAnchor(container, frame) {
+    if (!frame || isCurrentSiteHidden()) return;
+    ensureMinimalAnchor();
+    minActiveContainer = container;
+    minActiveFrame = frame;
+    try {
+      if (window.getComputedStyle(frame).position === 'static') {
+        frame.style.position = 'relative';
+      }
+    } catch (_) {}
+    if (minHost.parentElement !== frame) {
+      frame.appendChild(minHost);
+    }
+    const { offsetTop, offsetEnd } = computeCornerOffset(frame);
+    minHost.style.insetBlockStart = `${offsetTop}px`;
+    minHost.style.insetInlineEnd = `${offsetEnd}px`;
+    minHost.style.display = 'block';
+    const dict = STRINGS[uiLang] || STRINGS.en;
+    minBtn.title = dict.download;
+    minBtn.setAttribute('aria-label', dict.download);
+  }
+
+  function hideMinimalAnchor() {
+    if (minHost) minHost.style.display = 'none';
+    minActiveFrame = null;
+    minActiveContainer = null;
+  }
+
+  function pickActiveSlideInFrame(container, frame) {
+    const fRect = frame.getBoundingClientRect();
+    const els = Array.from(container.querySelectorAll('video, img')).filter((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width < 160 || r.height < 140) return false;
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      return cx >= fRect.left - 8 && cx <= fRect.right + 8 && cy >= fRect.top - 8 && cy <= fRect.bottom + 8;
+    });
+    const vid = els.find((el) => el.tagName === 'VIDEO');
+    if (vid) return { kind: 'video', el: vid };
+    const img = els.find((el) => el.tagName === 'IMG' && isImageEligible(el));
+    if (img) return { kind: 'image', el: img };
+    return null;
+  }
+
+  function lookupInstagramObserver(code, storyId) {
+    if (!code && !storyId) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const reqId = `ig_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          window.removeEventListener('message', onMsg);
+          resolve(null);
+        }
+      }, 450);
+      function onMsg(ev) {
+        if (ev.source !== window || !ev.data || ev.data.type !== 'hmdm_ig_lookup_result') return;
+        if (ev.data.reqId !== reqId) return;
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          window.removeEventListener('message', onMsg);
+          resolve(ev.data.item || null);
+        }
+      }
+      window.addEventListener('message', onMsg);
+      window.postMessage({ type: 'hmdm_ig_lookup', reqId, code: code || null, storyId: storyId || null }, '*');
+    });
+  }
+
+  async function resolveInstagramClick(container, frame, active) {
+    const rules = globalThis.HmdmMediaRules;
+    const dict = STRINGS[uiLang] || STRINGS.en;
+
+    if (active.kind === 'image') {
+      const url = resolveBestImageUrl(active.el);
+      if (!url || !url.startsWith('http')) return { ok: false, error: dict.failedImage };
+      const filename =
+        rules && typeof rules.buildSmartMediaFilename === 'function'
+          ? rules.buildSmartMediaFilename(location.href, document.title || '', url, '', 'image', new Date())
+          : makeLocalFilename('image/jpeg', 'image');
+      return await new Promise((resolve) => {
+        chrome.runtime.sendMessage(
+          {
+            action: 'download_media',
+            url,
+            page_url: location.href,
+            title: document.title || '',
+            filename,
+            source_kind: 'direct',
+            headers: { Referer: 'https://www.instagram.com/' },
+            subtitles: [],
+          },
+          (reply) => {
+            if (chrome.runtime.lastError || !reply || !reply.ok || reply.response?.type === 'error') {
+              resolve({ ok: false, error: dict.failedImage });
+            } else {
+              resolve({ ok: true, savedInHmdm: true });
+            }
+          }
+        );
+      });
+    }
+
+    // Video: element-first via shortcode/storyId + ig_observer.js progressive video_versions[0].url
+    let postHref = location.href;
+    const postLink = container && container.querySelector ? container.querySelector('a[href*="/p/"], a[href*="/reel/"], a[href*="/reels/"]') : null;
+    if (postLink && postLink.href) postHref = postLink.href;
+    const parsedCode =
+      rules && typeof rules.extractInstagramShortcode === 'function'
+        ? rules.extractInstagramShortcode(postHref) || rules.extractInstagramShortcode(location.href)
+        : null;
+    const obsItem = parsedCode
+      ? await lookupInstagramObserver(parsedCode.code, parsedCode.storyId)
+      : null;
+
+    let videoUrl = null;
+    if (obsItem) {
+      if (Array.isArray(obsItem.carousel) && obsItem.carousel.length > 0) {
+        const hit = obsItem.carousel.find((s) => s && s.videoUrl);
+        if (hit) videoUrl = hit.videoUrl;
+      }
+      if (!videoUrl && obsItem.videoUrl) videoUrl = obsItem.videoUrl;
+    }
+
+    if (videoUrl) {
+      minResolvedCache.set(container, { url: videoUrl });
+      const filename =
+        rules && typeof rules.buildSmartMediaFilename === 'function'
+          ? rules.buildSmartMediaFilename(postHref, document.title || '', videoUrl, 'video/mp4', 'video', new Date())
+          : makeLocalFilename('video/mp4', 'video');
+      return await new Promise((resolve) => {
+        chrome.runtime.sendMessage(
+          {
+            action: 'download_media',
+            url: videoUrl,
+            page_url: postHref,
+            title: document.title || '',
+            filename,
+            source_kind: 'direct',
+            headers: { Referer: 'https://www.instagram.com/' },
+            subtitles: [],
+          },
+          (reply) => {
+            if (chrome.runtime.lastError || !reply || !reply.ok || reply.response?.type === 'error') {
+              resolve({ ok: false, error: dict.failed });
+            } else {
+              resolve({ ok: true, savedInHmdm: true });
+            }
+          }
+        );
+      });
+    }
+
+    // Strict fallback: ONLY match tabMedia by efg assetId / storyId — never download random older clips.
+    const tabInfo = await new Promise((resolve) => {
+      chrome.runtime.sendMessage({ action: 'get_tab_media' }, (res) => {
+        if (chrome.runtime.lastError) resolve({ ok: false });
+        else resolve(res || { ok: false });
+      });
+    });
+    const list = Array.isArray(tabInfo?.media) ? tabInfo.media : [];
+    const exactMatch = parsedCode?.storyId
+      ? list.find((m) => m && !m.isDrm && m.assetId && String(m.assetId) === String(parsedCode.storyId))
+      : null;
+    if (exactMatch && exactMatch.url) {
+      const filename =
+        rules && typeof rules.buildSmartMediaFilename === 'function'
+          ? rules.buildSmartMediaFilename(postHref, document.title || '', exactMatch.url, 'video/mp4', 'video', new Date())
+          : makeLocalFilename('video/mp4', 'video');
+      return await new Promise((resolve) => {
+        chrome.runtime.sendMessage(
+          {
+            action: 'download_media',
+            url: exactMatch.url,
+            audio_url: exactMatch.audioUrl || null,
+            page_url: postHref,
+            title: document.title || '',
+            filename,
+            source_kind: exactMatch.kind || 'direct',
+            headers: Object.assign({ Referer: 'https://www.instagram.com/' }, exactMatch.headers || {}),
+            subtitles: exactMatch.subtitles || [],
+          },
+          (reply) => {
+            if (chrome.runtime.lastError || !reply || !reply.ok || reply.response?.type === 'error') {
+              resolve({ ok: false, error: dict.failed });
+            } else {
+              resolve({ ok: true, savedInHmdm: true });
+            }
+          }
+        );
+      });
+    }
+
+    return { ok: false, error: dict.igUnresolved };
+  }
+
+  async function handleMinimalAnchorClick() {
+    if (minBusy || !minActiveContainer || !minActiveFrame) return;
+    minBusy = true;
+    const dict = STRINGS[uiLang] || STRINGS.en;
+    minBtn.__setIcon('spin');
+    try {
+      const active = pickActiveSlideInFrame(minActiveContainer, minActiveFrame);
+      if (!active) {
+        minBtn.__setIcon('err');
+        showMinimalToast(dict.igUnresolved, 'error');
+        return;
+      }
+
+      let res;
+      if (isInstagramSite) {
+        res = await resolveInstagramClick(minActiveContainer, minActiveFrame, active);
+      } else if (active.kind === 'image') {
+        res = await saveImageFromTabContext(active.el, resolveBestImageUrl(active.el));
+      } else {
+        const videoSrc = resolveVideoSourceUrl(active.el);
+        const saved = await tryInTabDirectSave(videoSrc, 'video');
+        if (saved.ok) {
+          res = await sendBlobToHmdm(saved.blob, saved.filename, saved.mimeType, 'video', (txt, tone) => {
+            showMinimalToast(txt, tone);
+          });
+        } else {
+          res = { ok: false, error: dict.encryptedFallback };
+        }
+      }
+
+      if (res && res.ok) {
+        minBtn.__setIcon('done');
+        const msg = res.savedInHmdmFolder
+          ? dict.savedInFallbackFolder
+          : active.kind === 'image'
+            ? (res.savedInHmdm ? dict.savedImageInHmdm : dict.savedImageLocal)
+            : (res.savedInHmdm ? dict.savedInHmdm : dict.savedLocal);
+        showMinimalToast(msg, 'done');
+      } else {
+        minBtn.__setIcon('err');
+        showMinimalToast((res && res.error) || dict.encryptedFallback, 'error');
+      }
+    } catch (_) {
+      minBtn.__setIcon('err');
+      showMinimalToast(dict.failed, 'error');
+    } finally {
+      setTimeout(() => {
+        minBusy = false;
+        if (minBtn) minBtn.__setIcon('idle');
+      }, 1500);
+    }
+  }
+
   function evaluatePointerAt(x, y) {
     syncSpaNavigation();
+    if (isMinimalSite) return;
     if (isCurrentSiteHidden()) {
       hidePopoverSafe();
       return;
@@ -1628,6 +2226,7 @@
         hideTimeout = null;
       }
       positionForTarget(hitVideo, 'video');
+      scheduleProbePrewarm(hitVideo);
       if (!hitVideo.paused) {
         scheduleInactivityAutoHide(2400);
       }
@@ -1686,8 +2285,15 @@
         const key = videoIdentityKey(video);
         if (dismissedForKey === key || downloadedForKey === key) return;
         if (!isVideoEligible(video)) return;
+        if (isMinimalSite) {
+          const container = findMinimalContainer(video);
+          const frame = container ? getClippingFrame(container) : null;
+          if (container && frame) mountMinimalAnchor(container, frame);
+          return;
+        }
         activeVideo = video;
         positionForVideo(video);
+        scheduleProbePrewarm(video);
         scheduleInactivityAutoHide(2600);
       },
       { passive: true }
@@ -1734,19 +2340,37 @@
     });
   }
 
-  document.addEventListener(
-    'pointermove',
-    (e) => {
-      lastPointer.x = e.clientX;
-      lastPointer.y = e.clientY;
-      if (pointerRaf !== null) return;
-      pointerRaf = requestAnimationFrame(() => {
-        pointerRaf = null;
-        evaluatePointerAt(lastPointer.x, lastPointer.y);
-      });
-    },
-    { passive: true, capture: true }
-  );
+  if (isMinimalSite) {
+    document.addEventListener(
+      'pointerover',
+      (e) => {
+        syncSpaNavigation();
+        if (isCurrentSiteHidden() || minBusy) return;
+        const t = e.target;
+        if (minHost && (t === minHost || minHost.contains(t))) return;
+        const container = findMinimalContainer(t);
+        if (!container) return;
+        const frame = getClippingFrame(container);
+        if (!frame) return;
+        mountMinimalAnchor(container, frame);
+      },
+      { passive: true, capture: true }
+    );
+  } else {
+    document.addEventListener(
+      'pointermove',
+      (e) => {
+        lastPointer.x = e.clientX;
+        lastPointer.y = e.clientY;
+        if (pointerRaf !== null) return;
+        pointerRaf = requestAnimationFrame(() => {
+          pointerRaf = null;
+          evaluatePointerAt(lastPointer.x, lastPointer.y);
+        });
+      },
+      { passive: true, capture: true }
+    );
+  }
 
   document.addEventListener(
     'pointerdown',
