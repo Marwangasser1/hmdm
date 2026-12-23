@@ -1,0 +1,99 @@
+{
+  "filenames": [
+    {
+      "label": "clean_arabic_title",
+      "input": "فيلم وثائقي رائع - الحلقة 1.mp4",
+      "expected": "فيلم وثائقي رائع - الحلقة 1.mp4"
+    },
+    {
+      "label": "bidi_rlo_spoofing",
+      "input": "فيلم\u202E4pm.exe",
+      "expected": "فيلم4pm.exe"
+    },
+    {
+      "label": "all_bidi_controls_stripped",
+      "input": "\u200E\u200F\u202A\u202B\u202C\u202D\u202E\u2066\u2067\u2068\u2069\u061Cوثائقي.mp4",
+      "expected": "وثائقي.mp4"
+    },
+    {
+      "label": "windows_invalid_chars",
+      "input": "a<b>c:d\"e/f\\g|h?i*j.mp4",
+      "expected": "a_b_c_d_e_f_g_h_i_j.mp4"
+    },
+    {
+      "label": "reserved_con_exact",
+      "input": "CON",
+      "expected": "_CON"
+    },
+    {
+      "label": "reserved_prn_exact",
+      "input": "PRN",
+      "expected": "_PRN"
+    },
+    {
+      "label": "reserved_aux_exact",
+      "input": "AUX",
+      "expected": "_AUX"
+    },
+    {
+      "label": "reserved_nul_with_ext",
+      "input": "Nul.txt",
+      "expected": "_Nul.txt"
+    },
+    {
+      "label": "reserved_con_with_ext",
+      "input": "con.mp4",
+      "expected": "_con.mp4"
+    },
+    {
+      "label": "reserved_com1",
+      "input": "COM1",
+      "expected": "_COM1"
+    },
+    {
+      "label": "reserved_com9",
+      "input": "COM9.log",
+      "expected": "_COM9.log"
+    },
+    {
+      "label": "reserved_lpt1",
+      "input": "LPT1",
+      "expected": "_LPT1"
+    },
+    {
+      "label": "reserved_lpt9",
+      "input": "lpt9.mp4",
+      "expected": "_lpt9.mp4"
+    },
+    {
+      "label": "trailing_dots_and_spaces",
+      "input": "  movie...   ",
+      "expected": "movie"
+    },
+    {
+      "label": "unicode_nfc_normalization",
+      "input": "Cafe\u0301.mp4",
+      "expected": "Caf\u00e9.mp4"
+    },
+    {
+      "label": "empty_dots_only_fallback",
+      "input": "...",
+      "expected": "download"
+    }
+  ],
+  "long_arabic_stem_input": "فيلم_وثائقي_طويل_جدا_عن_التاريخ_والحضارة_والعلوم_والفنون_والعمارة_الإسلامية_في_مصر_والعالم_العربي_الجزء_الأول_نسخة_عالية_الجودة_متوافقة_مع_كل_الأجهزة_المنزلية_والهواتف_الذكية_والشاشات_الكبيرة_مباشر_بدون_تقطيع_حفظ_نهائي_للمكتبة_العائلية_الكبيرة_رقم_واحد_2026.mp4",
+  "content_disposition": [
+    {
+      "header": "attachment; filename=\"fallback.mp4\"; filename*=UTF-8''%D9%81%D9%8A%D9%84%D9%85%20%D8%B9%D8%B1%D8%A8%D9%8A.mp4",
+      "expected": "فيلم عربي.mp4"
+    },
+    {
+      "header": "attachment; filename=\"Documentary_01.mp4\"",
+      "expected": "Documentary_01.mp4"
+    },
+    {
+      "header": "attachment; filename=plain_name.zip",
+      "expected": "plain_name.zip"
+    }
+  ]
+}

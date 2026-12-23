@@ -1,0 +1,6 @@
+INFO : Parsing https://cdn.example.com/episode.m3u8
+Vid 1920x1080 | 5400 Kbps ━━━━━━━ 45.20% 120/265 142.50MB/315.20MB 12.40MBps 00:00:14
+Aud ar | 128 Kbps ━━━━━━━ 100.00% 265/265 18.40MB/18.40MB 6.10MBps 00:00:00
+INFO : Muxing to C:\Users\Test\Videos\HMDM\episode.mp4
+WARN : Encrypted: CENC (Widevine DRM detected)
+INFO : Done

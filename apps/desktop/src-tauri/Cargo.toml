@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 [lib]
 name = "hmdm_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -21,4 +24,20 @@ core-engine = { path = "../../../crates/core-engine" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon"] }
-tokio = { version = "1", features = ["time"] }
+tauri-plugin-process = "2"
+tauri-plugin-updater = "2"
+tokio = { version = "1", features = ["io-util", "process", "sync", "time"] }
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Data_Xml_Dom",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]

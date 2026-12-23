@@ -1,81 +1,758 @@
 <!doctype html>
-<html lang="ar" dir="rtl">
+<html lang="en" dir="ltr" data-theme="auto">
 <head>
   <meta charset="UTF-8" />
-  <title>HMDM Integration</title>
+  <title>HMDM</title>
+  <script src="popup_theme_init.js"></script>
   <style>
+    :root,
+    :root[data-theme="daylight"],
+    :root[data-theme="auto"] {
+      color-scheme: light;
+      --hmdm-radius-sm: 5px;
+      --hmdm-radius: 6px;
+      --hmdm-frame: #f6f7fb;
+      --hmdm-surface: #ffffff;
+      --hmdm-surface-subtle: #eef0f6;
+      --hmdm-surface-hover: #e4e7f0;
+      --hmdm-border: #d8dce8;
+      --hmdm-border-subtle: #e9ecf4;
+      --hmdm-text: #161822;
+      --hmdm-text-muted: #555b70;
+      --hmdm-accent: #4453d9;
+      --hmdm-accent-hover: #3846c4;
+      --hmdm-accent-soft: rgba(68, 83, 217, 0.11);
+      --hmdm-accent-fg: #3b49cc;
+      --hmdm-accent-text: #ffffff;
+      --hmdm-seg-done: #16a34a;
+      --hmdm-seg-done-soft: #f0fdf4;
+      --hmdm-seg-done-border: #bbf7d0;
+      --hmdm-seg-active: #0ea5e9;
+      --hmdm-seg-track: #e4e7f0;
+      --hmdm-danger: #dc2626;
+      --hmdm-danger-soft: #fef2f2;
+      --hmdm-danger-border: #fecaca;
+      --hmdm-warning: #d97706;
+      --hmdm-menu-shadow: 0 8px 20px rgba(22, 24, 34, 0.16);
+    }
+
+    :root[data-theme="graphite"] {
+      color-scheme: dark;
+      --hmdm-frame: #14151a;
+      --hmdm-surface: #1b1c23;
+      --hmdm-surface-subtle: #22242e;
+      --hmdm-surface-hover: #2a2d3a;
+      --hmdm-border: #2e3140;
+      --hmdm-border-subtle: #232634;
+      --hmdm-text: #eef0f6;
+      --hmdm-text-muted: #9aa0b4;
+      --hmdm-accent: #4c5ee8;
+      --hmdm-accent-hover: #3f50db;
+      --hmdm-accent-soft: rgba(140, 156, 255, 0.16);
+      --hmdm-accent-fg: #8c9cff;
+      --hmdm-accent-text: #ffffff;
+      --hmdm-seg-done: #22c55e;
+      --hmdm-seg-done-soft: rgba(34, 197, 94, 0.12);
+      --hmdm-seg-done-border: rgba(34, 197, 94, 0.34);
+      --hmdm-seg-active: #38bdf8;
+      --hmdm-seg-track: #272a36;
+      --hmdm-danger: #f87171;
+      --hmdm-danger-soft: rgba(248, 113, 113, 0.13);
+      --hmdm-danger-border: rgba(248, 113, 113, 0.35);
+      --hmdm-warning: #f59e0b;
+      --hmdm-menu-shadow: 0 10px 26px rgba(0, 0, 0, 0.52);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root[data-theme="auto"] {
+        color-scheme: dark;
+        --hmdm-frame: #14151a;
+        --hmdm-surface: #1b1c23;
+        --hmdm-surface-subtle: #22242e;
+        --hmdm-surface-hover: #2a2d3a;
+        --hmdm-border: #2e3140;
+        --hmdm-border-subtle: #232634;
+        --hmdm-text: #eef0f6;
+        --hmdm-text-muted: #9aa0b4;
+        --hmdm-accent: #4c5ee8;
+        --hmdm-accent-hover: #3f50db;
+        --hmdm-accent-soft: rgba(140, 156, 255, 0.16);
+        --hmdm-accent-fg: #8c9cff;
+        --hmdm-accent-text: #ffffff;
+        --hmdm-seg-done: #22c55e;
+        --hmdm-seg-done-soft: rgba(34, 197, 94, 0.12);
+        --hmdm-seg-done-border: rgba(34, 197, 94, 0.34);
+        --hmdm-seg-active: #38bdf8;
+        --hmdm-seg-track: #272a36;
+        --hmdm-danger: #f87171;
+        --hmdm-danger-soft: rgba(248, 113, 113, 0.13);
+        --hmdm-danger-border: rgba(248, 113, 113, 0.35);
+        --hmdm-warning: #f59e0b;
+        --hmdm-menu-shadow: 0 10px 26px rgba(0, 0, 0, 0.52);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
     body {
-      width: 310px;
+      width: 320px;
+      min-height: 240px;
       margin: 0;
-      padding: 14px;
+      background: var(--hmdm-surface);
+      color: var(--hmdm-text);
       font-family: "Segoe UI", Tahoma, Arial, sans-serif;
-      background: #0f172a;
-      color: #f1f5f9;
+      font-size: 13px;
+      line-height: 1.45;
     }
-    h1 {
-      margin: 0 0 6px;
-      font-size: 16px;
-      color: #34d399;
-    }
-    p {
-      margin: 0 0 12px;
-      font-size: 12px;
-      color: #94a3b8;
-    }
-    button {
-      width: 100%;
+
+    .header {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
       padding: 10px 12px;
-      border: 0;
-      border-radius: 8px;
+      background: var(--hmdm-frame);
+      border-bottom: 1px solid var(--hmdm-border);
+      overflow: visible;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand-icon {
+      width: 38px;
+      height: 38px;
+      object-fit: contain;
+      flex-shrink: 0;
+      filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.28));
+    }
+
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .brand-title {
       font-size: 14px;
       font-weight: 700;
+      color: var(--hmdm-text);
+      line-height: 1.2;
+      letter-spacing: 0.01em;
+    }
+
+    .brand-sub {
+      font-size: 11px;
+      color: var(--hmdm-text-muted);
+      line-height: 1.45;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .gear-menu-wrap {
+      position: relative;
+      flex-shrink: 0;
+    }
+
+    .gear-btn {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius-sm);
+      background: var(--hmdm-surface);
+      color: var(--hmdm-text-muted);
       cursor: pointer;
-      background: #059669;
-      color: #ffffff;
+      flex-shrink: 0;
+      transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
     }
-    button:hover {
-      background: #10b981;
+
+    .gear-btn:hover,
+    .gear-btn[aria-expanded="true"] {
+      background: var(--hmdm-surface-hover);
+      color: var(--hmdm-text);
+      border-color: var(--hmdm-accent);
     }
-    button.secondary {
-      margin-top: 8px;
-      padding: 8px 12px;
-      font-size: 13px;
-      background: #1e293b;
-      color: #e2e8f0;
-      border: 1px solid #334155;
-    }
-    button.secondary:hover {
-      background: #334155;
-    }
-    .status {
-      margin: 0 0 10px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      background: #020617;
-      border: 1px solid #1e293b;
-      font-size: 12px;
-      color: #cbd5e1;
-    }
-    pre {
-      margin: 12px 0 0;
+
+    .settings-panel {
+      position: absolute;
+      top: calc(100% + 6px);
+      inset-inline-end: 0;
+      z-index: 50;
+      width: 236px;
+      margin: 0;
       padding: 10px;
-      border-radius: 8px;
-      background: #020617;
-      border: 1px solid #1e293b;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-surface);
+      box-shadow: var(--hmdm-menu-shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .settings-panel[hidden] {
+      display: none;
+    }
+
+    .settings-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .settings-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--hmdm-text-muted);
+      white-space: nowrap;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius-sm);
+      overflow: hidden;
+      background: var(--hmdm-surface);
+      flex-shrink: 0;
+    }
+
+    .seg-btn {
+      border: 0;
+      background: transparent;
+      color: var(--hmdm-text-muted);
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+      line-height: 1.4;
+      white-space: nowrap;
+    }
+
+    .seg-btn + .seg-btn {
+      border-inline-start: 1px solid var(--hmdm-border-subtle);
+    }
+
+    .seg-btn:hover {
+      background: var(--hmdm-surface-hover);
+      color: var(--hmdm-text);
+    }
+
+    .seg-btn.active {
+      background: var(--hmdm-accent);
+      color: var(--hmdm-accent-text);
+    }
+
+    .content {
+      padding: 12px;
+      background: var(--hmdm-surface);
+    }
+
+    .status-card {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-surface-subtle);
+      margin-bottom: 10px;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--hmdm-text-muted);
+    }
+
+    .dot.connected {
+      background: var(--hmdm-seg-done);
+    }
+
+    .dot.connecting {
+      background: var(--hmdm-warning);
+    }
+
+    .dot.disconnected,
+    .dot.error {
+      background: var(--hmdm-danger);
+    }
+
+    .status-body {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .status-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--hmdm-text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .status-detail {
+      font-size: 11px;
+      color: var(--hmdm-text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .btn {
+      width: 100%;
+      padding: 8px 12px;
+      border-radius: var(--hmdm-radius);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: inherit;
+      transition: background-color 0.12s ease, border-color 0.12s ease;
+    }
+
+    .btn-primary {
+      border: 1px solid var(--hmdm-accent);
+      background: var(--hmdm-accent);
+      color: var(--hmdm-accent-text);
+    }
+
+    .btn-primary:hover {
+      background: var(--hmdm-accent-hover);
+      border-color: var(--hmdm-accent-hover);
+    }
+
+    .btn-secondary {
+      border: 1px solid var(--hmdm-border);
+      background: var(--hmdm-surface-subtle);
+      color: var(--hmdm-text);
+    }
+
+    .btn-secondary:hover {
+      background: var(--hmdm-surface-hover);
+    }
+
+    .btn:disabled {
+      opacity: 0.65;
+      cursor: wait;
+    }
+
+    .result-banner {
+      margin-top: 10px;
+      padding: 7px 10px;
+      border-radius: var(--hmdm-radius);
+      font-size: 12px;
+      border: 1px solid var(--hmdm-border);
+      background: var(--hmdm-surface-subtle);
+      color: var(--hmdm-text);
+      word-break: break-word;
+    }
+
+    .result-banner.ok {
+      border-color: var(--hmdm-seg-done-border);
+      background: var(--hmdm-seg-done-soft);
+      color: var(--hmdm-seg-done);
+    }
+
+    .result-banner.err {
+      border-color: var(--hmdm-danger-border);
+      background: var(--hmdm-danger-soft);
+      color: var(--hmdm-danger);
+    }
+
+    details.tech-details {
+      margin-top: 8px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-surface-subtle);
+    }
+
+    details.tech-details summary {
+      padding: 6px 10px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--hmdm-text-muted);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    details.tech-details pre {
+      margin: 0;
+      padding: 8px 10px;
+      border-top: 1px solid var(--hmdm-border);
+      background: var(--hmdm-frame);
+      color: var(--hmdm-text);
+      font-family: Consolas, "Courier New", monospace;
       font-size: 11px;
       white-space: pre-wrap;
       word-break: break-word;
-      direction: ltr;
+      max-height: 140px;
+      overflow-y: auto;
+      overflow-x: auto;
+    }
+
+    .media-card {
+      margin-bottom: 10px;
+      padding: 8px 10px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-surface-subtle);
+    }
+
+    .media-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+
+    .media-heading {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--hmdm-text-muted);
+    }
+
+    .media-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .media-item {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 6px 8px;
+      border: 1px solid var(--hmdm-border-subtle);
+      border-radius: var(--hmdm-radius-sm);
+      background: var(--hmdm-surface);
+    }
+
+    .media-item-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .media-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .media-qual-btn {
+      flex-shrink: 0;
+      padding: 4px 7px;
+      border-radius: var(--hmdm-radius-sm);
+      border: 1px solid var(--hmdm-border);
+      background: var(--hmdm-surface-subtle);
+      color: var(--hmdm-text);
+      font-size: 11px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .media-qual-btn:hover {
+      background: var(--hmdm-surface-hover);
+      border-color: var(--hmdm-accent);
+    }
+
+    .media-qual-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding-top: 6px;
+      padding-inline-end: 2px;
+      border-top: 1px solid var(--hmdm-border-subtle);
+      max-height: 210px;
+      overflow-y: auto;
+    }
+
+    .media-qual-option {
+      flex: 0 0 auto;
+      width: 100%;
+      min-height: 28px;
+      text-align: start;
+      padding: 5px 7px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius-sm);
+      background: var(--hmdm-surface-subtle);
+      color: var(--hmdm-text);
+      font-size: 11px;
+      font-weight: 600;
+      line-height: 1.35;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .media-qual-option:hover {
+      background: var(--hmdm-surface-hover);
+      border-color: var(--hmdm-accent);
+    }
+
+    .media-qual-note {
+      font-size: 11px;
+      color: var(--hmdm-text-muted);
+      padding: 3px 2px;
+    }
+
+    .media-qual-note.err {
+      color: var(--hmdm-danger);
+    }
+
+    .media-page-actions {
+      display: flex;
+      align-items: stretch;
+      gap: 6px;
+    }
+
+    .media-page-actions .btn {
+      flex: 1;
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+
+    .btn-compact {
+      padding: 6px 10px;
+      font-size: 12px;
+    }
+
+    .media-meta {
+      min-width: 0;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .media-name {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--hmdm-text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .media-tags {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+
+    .media-tag {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: var(--hmdm-radius-sm);
+      border: 1px solid var(--hmdm-border);
+      background: var(--hmdm-surface-subtle);
+      color: var(--hmdm-text-muted);
+    }
+
+    .media-dl-btn {
+      flex-shrink: 0;
+      padding: 4px 9px;
+      border-radius: var(--hmdm-radius-sm);
+      border: 1px solid var(--hmdm-accent);
+      background: var(--hmdm-accent);
+      color: var(--hmdm-accent-text);
+      font-size: 11px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+    }
+
+    .media-dl-btn:hover {
+      background: var(--hmdm-accent-hover);
+      border-color: var(--hmdm-accent-hover);
+    }
+
+    .media-empty {
+      font-size: 11px;
+      color: var(--hmdm-text-muted);
+    }
+
+    .drm-banner {
+      padding: 6px 8px;
+      border-radius: var(--hmdm-radius-sm);
+      border: 1px solid var(--hmdm-danger-border);
+      background: var(--hmdm-danger-soft);
+      color: var(--hmdm-danger);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .toggle-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+      padding: 7px 10px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-surface-subtle);
+      cursor: pointer;
+    }
+
+    .toggle-label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--hmdm-text);
+    }
+
+    .toggle-input {
+      accent-color: var(--hmdm-accent);
+      cursor: pointer;
+    }
+
+    .site-restore-btn {
+      width: 100%;
+      margin-bottom: 8px;
+      padding: 6px 10px;
+      border: 1px solid var(--hmdm-border);
+      border-radius: var(--hmdm-radius);
+      background: var(--hmdm-accent-soft);
+      color: var(--hmdm-accent-fg);
+      font-size: 11px;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+    }
+
+    .site-restore-btn[hidden] {
+      display: none;
     }
   </style>
 </head>
 <body>
-  <h1>HMDM — هاني منسي داونلود مانجر</h1>
-  <p>Phase 0 Native Messaging Connection Check</p>
-  <div id="portStatus" class="status">حالة المنفذ: جاري الفحص...</div>
-  <button id="testBtn" type="button">اختبار الاتصال بـ HMDM</button>
-  <button id="pingBtn" class="secondary" type="button">فحص سريع (Ping)</button>
-  <pre id="output">اضغط لاختبار الاتصال بالتطبيق...</pre>
+  <header class="header">
+    <div class="brand">
+      <img class="brand-icon" src="icons/128x128.png" alt="HMDM" />
+      <div class="brand-text">
+        <span class="brand-title" dir="ltr">HMDM</span>
+        <span id="brandSub" class="brand-sub">Desktop Integration</span>
+      </div>
+    </div>
+    <div id="gearMenuWrap" class="gear-menu-wrap">
+      <button
+        id="settingsToggle"
+        class="gear-btn"
+        type="button"
+        title="Settings"
+        aria-label="Settings"
+        aria-expanded="false"
+        aria-controls="settingsPanel"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path
+            d="M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4Z"
+            stroke="currentColor"
+            stroke-width="1.8"
+          />
+          <path
+            d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
+
+      <div id="settingsPanel" class="settings-panel" role="dialog" aria-label="Settings" hidden>
+        <div class="settings-row">
+          <span id="labelLanguage" class="settings-label">Language</span>
+          <div class="seg-group" role="group" aria-label="Language">
+            <button id="langEn" class="seg-btn active" type="button" dir="ltr">EN</button>
+            <button id="langAr" class="seg-btn" type="button" dir="rtl">العربية</button>
+          </div>
+        </div>
+        <div class="settings-row">
+          <span id="labelTheme" class="settings-label">Theme</span>
+          <div class="seg-group" role="group" aria-label="Theme">
+            <button id="themeAuto" class="seg-btn active" type="button">Auto</button>
+            <button id="themeDaylight" class="seg-btn" type="button">Daylight</button>
+            <button id="themeGraphite" class="seg-btn" type="button">Graphite</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="content">
+    <div class="status-card">
+      <span id="statusDot" class="dot"></span>
+      <div class="status-body">
+        <div id="statusLabel" class="status-label">Checking bridge...</div>
+        <div id="statusDetail" class="status-detail" dir="ltr">com.hmdm.host</div>
+      </div>
+    </div>
+
+    <section class="media-card">
+      <div class="media-header">
+        <span id="mediaHeading" class="media-heading">Detected Media</span>
+      </div>
+      <div id="mediaContainer" class="media-list">
+        <div id="mediaEmpty" class="media-empty">No streams captured on this tab yet.</div>
+      </div>
+    </section>
+
+    <label class="toggle-card" for="interceptToggle">
+      <span id="interceptLabel" class="toggle-label">Capture browser downloads</span>
+      <input id="interceptToggle" class="toggle-input" type="checkbox" checked />
+    </label>
+
+    <button id="unhideSiteBtn" class="site-restore-btn" type="button" hidden>
+      Re-enable button on this site
+    </button>
+
+    <div class="actions">
+      <button id="grabLinksBtn" class="btn btn-secondary btn-compact" type="button">Grab all links on page</button>
+      <button id="testBtn" class="btn btn-primary" type="button">Connect to HMDM</button>
+      <button id="pingBtn" class="btn btn-secondary" type="button">Quick Ping</button>
+    </div>
+
+    <div id="resultBanner" class="result-banner">Ready to verify desktop link.</div>
+
+    <details class="tech-details">
+      <summary id="detailsSummary">Technical details</summary>
+      <pre id="output" dir="ltr">{}</pre>
+    </details>
+  </main>
+
+  <script src="media_rules.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

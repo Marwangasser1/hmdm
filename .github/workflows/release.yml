@@ -1,0 +1,218 @@
+name: HMDM Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install and build desktop frontend
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          bun run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build Native Messaging Host (release)
+        shell: pwsh
+        run: cargo build --release -p nmh-bridge
+
+      - name: Build Tauri NSIS installer (with signed updater artifacts when secrets are configured)
+        working-directory: apps/desktop
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+          }
+          $isTag = $env:GITHUB_REF -like 'refs/tags/v*'
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            if ($isTag) {
+              throw 'Missing TAURI_SIGNING_PRIVATE_KEY secret! Add it under GitHub -> Settings -> Secrets and variables -> Actions before publishing a tagged v* release.'
+            }
+            Write-Warning 'TAURI_SIGNING_PRIVATE_KEY is not set; running unsigned dry-run build (createUpdaterArtifacts=false).'
+            bunx @tauri-apps/cli@2 build --bundles nsis --config src-tauri/tauri.release.bundle.json --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          } else {
+            bunx @tauri-apps/cli@2 build --bundles nsis --config src-tauri/tauri.release.bundle.json
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Copy NSIS installer and updater signatures into dist/
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $nsisFiles = Get-ChildItem -LiteralPath 'target/release/bundle/nsis' -File |
+            Where-Object { $_.Name -match '\.(exe|sig|zip)$' }
+          if (-not ($nsisFiles | Where-Object { $_.Extension -eq '.exe' })) {
+            throw 'No NSIS installer .exe found under target/release/bundle/nsis'
+          }
+          foreach ($f in $nsisFiles) {
+            Copy-Item -LiteralPath $f.FullName -Destination (Join-Path 'dist' $f.Name) -Force
+          }
+
+      - name: Package browser extensions ($0 stores)
+        shell: powershell
+        run: ./scripts/pack-extensions.ps1
+
+      - name: Package portable ZIP and generate SHA256SUMS.txt
+        shell: pwsh
+        run: ./scripts/pack-portable.ps1
+
+      # ------------------------------------------------------------------
+      # Optional SignPath Foundation Free OSS Code Signing
+      # To enable after the GitHub repository becomes Public and SignPath
+      # approves your project, configure these GitHub settings:
+      #   Repository Variable: SIGNPATH_ENABLED = true
+      #   Repository Variable: SIGNPATH_ORGANIZATION_ID = <org-uuid>
+      #   Repository Variable: SIGNPATH_PROJECT_SLUG = <project-slug>
+      #   Repository Variable: SIGNPATH_SIGNING_POLICY_SLUG = <policy-slug>
+      #   Repository Secret:   SIGNPATH_API_TOKEN = <api-token>
+      # See docs/STORE-SUBMISSION-FREE.md for full setup instructions.
+      # ------------------------------------------------------------------
+      - name: Upload unsigned executables for SignPath signing
+        id: upload-unsigned
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hmdm-unsigned-windows
+          path: |
+            dist/*.exe
+          if-no-files-found: error
+
+      - name: Sign Windows executables with SignPath Foundation
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed
+
+      - name: Replace dist executables with signed artifacts, re-sign updater sigs, and refresh checksums
+        if: vars.SIGNPATH_ENABLED == 'true'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD)) {
+            Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem -LiteralPath 'dist-signed' -Filter '*.exe' -File -Recurse | ForEach-Object {
+            $dest = Join-Path 'dist' $_.Name
+            Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+            if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+              Push-Location -LiteralPath 'apps/desktop'
+              try {
+                $absDest = (Resolve-Path -LiteralPath (Join-Path '../..' $dest)).Path
+                bunx @tauri-apps/cli@2 signer sign $absDest
+                if ($LASTEXITCODE -ne 0) { throw "Failed to re-sign updater artifact: $absDest" }
+              } finally {
+                Pop-Location
+              }
+            }
+          }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $artifacts = Get-ChildItem -LiteralPath 'dist' -File |
+            Where-Object { $_.Extension -in @('.zip', '.exe') } |
+            Sort-Object Name
+          $lines = foreach ($file in $artifacts) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          [System.IO.File]::WriteAllText('dist/SHA256SUMS.txt', (($lines -join "`n") + "`n"), $utf8NoBom)
+
+      - name: Generate Tauri updater latest.json
+        shell: pwsh
+        run: |
+          $sigFile = Get-ChildItem -LiteralPath 'dist' -Filter '*.exe.sig' -File | Select-Object -First 1
+          if (-not $sigFile) {
+            Write-Host 'No .exe.sig found (unsigned dry run); skipping latest.json generation.'
+            exit 0
+          }
+          $exeName = $sigFile.Name.Substring(0, $sigFile.Name.Length - 4)
+          $exePath = Join-Path 'dist' $exeName
+          if (-not (Test-Path -LiteralPath $exePath)) {
+            throw "Expected installer beside signature not found: $exePath"
+          }
+          $cargoLines = Get-Content -LiteralPath 'Cargo.toml' -Encoding UTF8
+          $inPkg = $false
+          $version = ''
+          foreach ($line in $cargoLines) {
+            if ($line -match '^\s*\[workspace\.package\]\s*$') { $inPkg = $true; continue }
+            if ($inPkg -and $line -match '^\s*\[') { break }
+            if ($inPkg -and $line -match '^\s*version\s*=\s*"([^"]+)"') { $version = $Matches[1]; break }
+          }
+          if (-not $version) { throw 'Could not read version from Cargo.toml' }
+          $tag = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME } else { "v$version" }
+          $sigText = (Get-Content -LiteralPath $sigFile.FullName -Raw -Encoding UTF8).Trim()
+          $manifest = [ordered]@{
+            version = $version
+            notes = "HMDM $tag — see GitHub Release notes for details."
+            pub_date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            platforms = [ordered]@{
+              'windows-x86_64' = [ordered]@{
+                signature = $sigText
+                url = "https://github.com/Marwangasser1/hmdm/releases/download/$tag/$exeName"
+              }
+            }
+          }
+          $json = $manifest | ConvertTo-Json -Depth 5
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText('dist/latest.json', ($json + "`n"), $utf8NoBom)
+          Write-Host "[PASS] Generated dist/latest.json for $tag ($exeName)"
+
+      - name: Upload release bundle workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hmdm-release-windows
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/*.sig
+            dist/latest.json
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/*.exe
+            dist/*.sig
+            dist/latest.json
+            dist/SHA256SUMS.txt
