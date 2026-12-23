@@ -12,6 +12,8 @@
   import {
     formatBytes,
     type AppInfo,
+    type AppUpdateCheckResult,
+    type AppUpdateProgressPayload,
     type BrowserDiagnostic,
     type DriveSpaceInfo,
     type IpcEventPayload,
@@ -71,6 +73,18 @@
     torrentStopSeedingDefault?: boolean;
     onToggleTorrentStopSeedingDefault?: (checked: boolean) => void;
     lastUsedConnections?: number | null;
+    autoCheckAppUpdates?: boolean;
+    appUpdateInfo?: AppUpdateCheckResult | null;
+    checkingAppUpdate?: boolean;
+    installingAppUpdate?: boolean;
+    appUpdateProgress?: AppUpdateProgressPayload | null;
+    appUpdateError?: string | null;
+    confirmPauseForUpdate?: boolean;
+    activeDownloadsForUpdate?: number;
+    onToggleAutoCheckAppUpdates?: (checked: boolean) => void;
+    onCheckAppUpdate?: () => void;
+    onInstallOrOpenAppUpdate?: (forcePause?: boolean) => void;
+    onCancelPauseForUpdate?: () => void;
   }
 
   let {
@@ -120,6 +134,18 @@
     torrentStopSeedingDefault,
     onToggleTorrentStopSeedingDefault,
     lastUsedConnections = null,
+    autoCheckAppUpdates = true,
+    appUpdateInfo = null,
+    checkingAppUpdate = false,
+    installingAppUpdate = false,
+    appUpdateProgress = null,
+    appUpdateError = null,
+    confirmPauseForUpdate = false,
+    activeDownloadsForUpdate = 0,
+    onToggleAutoCheckAppUpdates,
+    onCheckAppUpdate,
+    onInstallOrOpenAppUpdate,
+    onCancelPauseForUpdate,
   }: Props = $props();
 
   const USDT_BEP20_ADDRESS = '0x8ae68fa5c840e90503f6b8c1f81ad4a45db91cfc';
@@ -1085,6 +1111,143 @@
 
       <!-- TAB 5: TOOLS & UPDATES -->
       {:else if activeTab === 'tools'}
+        <!-- HMDM Desktop App Updates ($0 GitHub Releases + Portable) -->
+        {@const updPct =
+          appUpdateProgress && appUpdateProgress.total_bytes && appUpdateProgress.total_bytes > 0
+            ? Math.min(100, Math.round((appUpdateProgress.downloaded_bytes / appUpdateProgress.total_bytes) * 100))
+            : null}
+        <div class="space-y-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-bold">{t.appUpdateHeading}</span>
+                <span class="rounded-[4px] border border-[var(--hmdm-accent)]/40 bg-[var(--hmdm-accent-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--hmdm-accent)]">
+                  <bdi dir="ltr">v{appInfo?.version ?? '0.3.0'}</bdi>
+                </span>
+                <span class="rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-0.5 text-[10px] font-semibold text-[var(--hmdm-text-muted)]">
+                  {appInfo?.is_portable ? t.appUpdatePortableBadge : t.appUpdateInstalledBadge}
+                </span>
+              </div>
+              <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.appUpdateAutoCheckDesc}</p>
+            </div>
+            <button
+              type="button"
+              disabled={checkingAppUpdate || installingAppUpdate}
+              class="shrink-0 rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-3 py-1.5 text-[11px] font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)] disabled:opacity-55"
+              onclick={() => onCheckAppUpdate?.()}
+            >
+              {checkingAppUpdate ? t.appUpdateCheckingBtn : t.appUpdateCheckBtn}
+            </button>
+          </div>
+
+          <label class="flex cursor-pointer items-center gap-2 text-[11px]">
+            <input
+              type="checkbox"
+              class="accent-[var(--hmdm-accent)]"
+              checked={autoCheckAppUpdates}
+              onchange={(e) => onToggleAutoCheckAppUpdates?.((e.currentTarget as HTMLInputElement).checked)}
+            />
+            <span class="font-semibold">{t.appUpdateAutoCheckTitle}</span>
+          </label>
+
+          {#if appInfo?.is_portable}
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] text-[var(--hmdm-text-muted)]">
+              {t.appUpdatePortableHint}
+            </div>
+          {/if}
+
+          {#if appUpdateInfo?.status === 'up_to_date'}
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-2.5 py-1.5 text-[11px] font-semibold text-[var(--hmdm-seg-done)]">
+              ✓ {t.appUpdateUpToDate}
+            </div>
+          {:else if appUpdateInfo?.status === 'no_release_yet'}
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px] text-[var(--hmdm-text-muted)]">
+              {t.appUpdateNoRelease}
+            </div>
+          {:else if appUpdateInfo?.status === 'available'}
+            <div class="space-y-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-accent)]/40 bg-[var(--hmdm-accent-soft)] p-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-bold text-[var(--hmdm-text)]">
+                  {t.appUpdateAvailablePrefix} <bdi dir="ltr">v{appUpdateInfo.latest_version}</bdi>
+                </span>
+                {#if !installingAppUpdate}
+                  <button
+                    type="button"
+                    class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-3 py-1 text-[11px] font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)]"
+                    onclick={() => onInstallOrOpenAppUpdate?.(false)}
+                  >
+                    {appUpdateInfo.is_portable || appUpdateInfo.action === 'open_release_page'
+                      ? t.appUpdateDownloadPortableBtn
+                      : t.appUpdateInstallBtn}
+                  </button>
+                {/if}
+              </div>
+
+              {#if appUpdateInfo.notes}
+                <details class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px]">
+                  <summary class="cursor-pointer font-semibold text-[var(--hmdm-text-muted)]">
+                    {t.appUpdateReleaseNotesLabel}
+                  </summary>
+                  <pre class="mt-1.5 whitespace-pre-wrap font-sans text-[11px] text-[var(--hmdm-text)]">{appUpdateInfo.notes}</pre>
+                </details>
+              {/if}
+
+              {#if confirmPauseForUpdate && !installingAppUpdate}
+                <div class="flex flex-wrap items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-warning-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px]">
+                  <span class="font-medium text-[var(--hmdm-warning)]">
+                    {t.appUpdateActiveWarnTitle} <bdi dir="ltr">({activeDownloadsForUpdate})</bdi>
+                  </span>
+                  <div class="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-warning)] px-2.5 py-0.5 font-bold text-black hover:opacity-90"
+                      onclick={() => onInstallOrOpenAppUpdate?.(true)}
+                    >
+                      {t.appUpdateConfirmPauseBtn}
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] px-2 py-0.5 text-[var(--hmdm-text-muted)]"
+                      onclick={() => onCancelPauseForUpdate?.()}
+                    >
+                      {t.cancelBtn}
+                    </button>
+                  </div>
+                </div>
+              {/if}
+
+              {#if installingAppUpdate && appUpdateProgress}
+                <div class="space-y-1">
+                  <div class="flex items-center justify-between text-[11px] text-[var(--hmdm-text-muted)]">
+                    <span>
+                      {appUpdateProgress.phase === 'pausing_downloads'
+                        ? t.appUpdatePausing
+                        : appUpdateProgress.phase === 'installing'
+                          ? t.appUpdateInstalling
+                          : t.appUpdateDownloading}
+                    </span>
+                    {#if updPct !== null}
+                      <span><bdi dir="ltr">{updPct}%</bdi></span>
+                    {/if}
+                  </div>
+                  <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--hmdm-surface)]">
+                    <div
+                      class="h-full bg-[var(--hmdm-accent)] transition-all"
+                      style:width={updPct !== null ? `${updPct}%` : '45%'}
+                    ></div>
+                  </div>
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          {#if appUpdateError}
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] px-2.5 py-1.5 text-[11px] text-[var(--hmdm-danger)]">
+              {appUpdateError}
+            </div>
+          {/if}
+        </div>
+
         <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
           <input
             type="checkbox"
@@ -1178,6 +1341,17 @@
               <span class="rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-0.5 font-semibold text-[var(--hmdm-text-muted)]">
                 {t.aboutLicenseValue}
               </span>
+              <button
+                type="button"
+                disabled={checkingAppUpdate || installingAppUpdate}
+                class="rounded-[4px] border border-[var(--hmdm-accent)]/40 bg-[var(--hmdm-surface)] px-2.5 py-0.5 font-semibold text-[var(--hmdm-accent)] hover:bg-[var(--hmdm-accent-soft)] disabled:opacity-55"
+                onclick={() => {
+                  activeTab = 'tools';
+                  onCheckAppUpdate?.();
+                }}
+              >
+                {checkingAppUpdate ? t.appUpdateCheckingBtn : t.appUpdateCheckBtn}
+              </button>
             </div>
           </div>
 

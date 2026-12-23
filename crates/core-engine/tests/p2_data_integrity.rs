@@ -297,7 +297,7 @@ async fn p2_1_abrupt_abort_wal_reopen_and_resume_matches_sha256() {
         cfg.checkpoint_interval = Duration::from_millis(20);
         // Slow the server slightly so cancellation fires around ~40%.
         let slow_mode = ScriptedMode {
-            chunk_delay: Duration::from_millis(15),
+            chunk_delay: Duration::from_millis(35),
             ..mode.clone()
         };
         let slow_addr = spawn_scripted_server(slow_mode).await;

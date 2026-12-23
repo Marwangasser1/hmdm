@@ -199,6 +199,19 @@ const QUEUE_SELECT_COLUMNS: &str =
     "id, name, max_concurrent, schedule_enabled, start_time, stop_time,
     post_action, days_mask, retry_count, move_failed_to_end";
 
+/// Returns `true` when `exe_dir` contains `portable.flag`.
+pub fn is_portable_mode(exe_dir: Option<&Path>) -> bool {
+    exe_dir.is_some_and(|dir| dir.join(PORTABLE_FLAG_FILE).is_file())
+}
+
+/// [`is_portable_mode`] for the running process.
+pub fn current_is_portable() -> bool {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    is_portable_mode(exe_dir.as_deref())
+}
+
 /// Resolves the HMDM data root (SQLite DB + managed tools).
 ///
 /// Portable mode: when `exe_dir` contains `portable.flag`, data lives in `<exe_dir>\data`.
@@ -207,8 +220,8 @@ pub fn resolve_data_root(
     exe_dir: Option<&Path>,
     local_appdata: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = exe_dir {
-        if dir.join(PORTABLE_FLAG_FILE).is_file() {
+    if is_portable_mode(exe_dir) {
+        if let Some(dir) = exe_dir {
             return Some(dir.join("data"));
         }
     }

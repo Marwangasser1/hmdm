@@ -1,3 +1,4 @@
+pub mod app_updater;
 pub mod batch;
 pub mod db;
 pub mod defender;

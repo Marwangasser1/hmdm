@@ -3,6 +3,26 @@ export interface AppInfo {
   full_name: string;
   version: string;
   pipe_name: string;
+  is_portable?: boolean;
+}
+
+export interface AppUpdateCheckResult {
+  status: 'up_to_date' | 'available' | 'no_release_yet' | 'error';
+  current_version: string;
+  latest_version: string | null;
+  notes: string | null;
+  pub_date: string | null;
+  is_portable: boolean;
+  action: 'in_app_install' | 'open_release_page' | 'none';
+  release_url: string;
+  message: string | null;
+}
+
+export interface AppUpdateProgressPayload {
+  phase: 'downloading' | 'pausing_downloads' | 'installing' | string;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  message: string | null;
 }
 
 export interface ToolEntry {

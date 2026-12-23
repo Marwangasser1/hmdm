@@ -19,7 +19,7 @@
   import BottomInspector from './lib/components/BottomInspector.svelte';
   import DownloadDialog from './lib/components/DownloadDialog.svelte';
   import DownloadDetailsModal from './lib/components/DownloadDetailsModal.svelte';
-  import OptionsModal from './lib/components/OptionsModal.svelte';
+  import OptionsModal, { type OptionsTab } from './lib/components/OptionsModal.svelte';
   import BatchModal from './lib/components/BatchModal.svelte';
   import SiteGrabberModal from './lib/components/SiteGrabberModal.svelte';
   import SchedulerModal from './lib/components/SchedulerModal.svelte';
@@ -30,6 +30,8 @@
     formatEta,
     formatSpeed,
     type AppInfo,
+    type AppUpdateCheckResult,
+    type AppUpdateProgressPayload,
     type CategoryFilter,
     type DownloadCompletedPayload,
     type DownloadItem,
@@ -81,6 +83,15 @@
   let maxConcurrentDownloads = $state(3);
   let speedLimitKbps = $state(0);
   let autoUpdateTools = $state(true);
+  let autoCheckAppUpdates = $state(true);
+  let appUpdateInfo = $state<AppUpdateCheckResult | null>(null);
+  let appUpdateDismissedVersion = $state<string | null>(null);
+  let checkingAppUpdate = $state(false);
+  let installingAppUpdate = $state(false);
+  let appUpdateProgress = $state<AppUpdateProgressPayload | null>(null);
+  let appUpdateError = $state<string | null>(null);
+  let confirmPauseForUpdate = $state(false);
+  let activeDownloadsForUpdate = $state(0);
   let autostartEnabled = $state(false);
   let debridTimeoutSecs = $state(120);
   let preferH264Aac = $state(true);
@@ -115,6 +126,7 @@
 
   let detailsItemId = $state<number | null>(null);
   let showOptions = $state(false);
+  let optionsInitialTab = $state<OptionsTab>('general');
   let showBatch = $state(false);
   let showGrabber = $state(false);
   let pendingPageLinks = $state<OpenPageLinksPayload | null>(null);
@@ -510,6 +522,77 @@
     void persistSetting('auto_update_tools', checked);
   }
 
+  function toggleAutoCheckAppUpdates(checked: boolean) {
+    autoCheckAppUpdates = checked;
+    void persistSetting('auto_check_app_updates', checked);
+  }
+
+  async function handleCheckAppUpdate() {
+    if (checkingAppUpdate) return;
+    checkingAppUpdate = true;
+    appUpdateError = null;
+    confirmPauseForUpdate = false;
+    try {
+      const res = await invoke<AppUpdateCheckResult>('check_app_update');
+      appUpdateInfo = res;
+      if (res.status === 'available' && res.latest_version !== appUpdateDismissedVersion) {
+        appUpdateDismissedVersion = null;
+      }
+      if (res.status === 'error' && res.message) {
+        appUpdateError = res.message;
+      }
+    } catch (err) {
+      appUpdateError = String(err);
+    } finally {
+      checkingAppUpdate = false;
+    }
+  }
+
+  async function handleInstallOrOpenAppUpdate(forcePause = false) {
+    if (!appUpdateInfo || appUpdateInfo.status !== 'available' || installingAppUpdate) return;
+    appUpdateError = null;
+    if (appUpdateInfo.is_portable || appUpdateInfo.action === 'open_release_page') {
+      try {
+        await invoke('open_external_url', { url: appUpdateInfo.release_url });
+      } catch (err) {
+        appUpdateError = String(err);
+      }
+      return;
+    }
+
+    if (!forcePause) {
+      const liveBackendCount = await invoke<number>('get_active_download_count').catch(() => 0);
+      const uiDownloadingCount = downloads.filter((d) => d.status === 'downloading').length;
+      const activeCount = Math.max(liveBackendCount, uiDownloadingCount);
+      if (activeCount > 0) {
+        activeDownloadsForUpdate = activeCount;
+        confirmPauseForUpdate = true;
+        return;
+      }
+    }
+
+    confirmPauseForUpdate = false;
+    installingAppUpdate = true;
+    appUpdateProgress = {
+      phase: 'downloading',
+      downloaded_bytes: 0,
+      total_bytes: null,
+      message: null,
+    };
+    try {
+      await invoke('install_app_update');
+    } catch (err) {
+      appUpdateError = String(err);
+      installingAppUpdate = false;
+      appUpdateProgress = null;
+    }
+  }
+
+  function openOptionsTab(tab: OptionsTab) {
+    optionsInitialTab = tab;
+    showOptions = true;
+  }
+
   function changeDebridTimeoutSecs(secs: number) {
     const safe = Math.max(15, Math.min(300, Math.round(secs)));
     debridTimeoutSecs = safe;
@@ -687,6 +770,9 @@
     }
     if (typeof settings.auto_update_tools === 'boolean') {
       autoUpdateTools = settings.auto_update_tools;
+    }
+    if (typeof settings.auto_check_app_updates === 'boolean') {
+      autoCheckAppUpdates = settings.auto_check_app_updates;
     }
     if (typeof settings.debrid_slow_timeout_secs === 'number') {
       debridTimeoutSecs = settings.debrid_slow_timeout_secs;
@@ -1029,6 +1115,18 @@
       listen<boolean>('hmdm://mini-window-changed', (event) => {
         miniWindowOpen = Boolean(event.payload);
       }),
+      listen<AppUpdateCheckResult>('hmdm://app-update-available', (event) => {
+        const res = event.payload;
+        if (res.status === 'available') {
+          if (appUpdateInfo?.latest_version !== res.latest_version) {
+            appUpdateDismissedVersion = null;
+          }
+          appUpdateInfo = res;
+        }
+      }),
+      listen<AppUpdateProgressPayload>('hmdm://app-update-progress', (event) => {
+        appUpdateProgress = event.payload;
+      }),
     ];
     return () => {
       if (progressFlushTimer !== null) clearTimeout(progressFlushTimer);
@@ -1275,6 +1373,111 @@
     >
       <span class="truncate">{errorMsg}</span>
       <button type="button" class="text-[11px] font-bold" onclick={() => (errorMsg = null)}>×</button>
+    </div>
+  {/if}
+
+  {#if appUpdateInfo?.status === 'available' && appUpdateInfo.latest_version !== appUpdateDismissedVersion}
+    {@const pct =
+      appUpdateProgress && appUpdateProgress.total_bytes && appUpdateProgress.total_bytes > 0
+        ? Math.min(100, Math.round((appUpdateProgress.downloaded_bytes / appUpdateProgress.total_bytes) * 100))
+        : null}
+    <div
+      class="mx-3 mt-2 flex flex-col gap-1.5 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-accent)]/40 bg-[var(--hmdm-accent-soft)] px-3 py-2 text-xs"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2 font-semibold text-[var(--hmdm-text)]">
+          <span class="rounded-[4px] bg-[var(--hmdm-accent)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--hmdm-accent-text)]">
+            <bdi dir="ltr">v{appUpdateInfo.latest_version}</bdi>
+          </span>
+          <span>{t.appUpdateAvailablePrefix} <bdi dir="ltr">v{appUpdateInfo.latest_version}</bdi></span>
+          {#if appUpdateInfo.is_portable || appUpdateInfo.action === 'open_release_page'}
+            <span class="rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-1.5 py-0.5 text-[10px] text-[var(--hmdm-text-muted)]">
+              {t.appUpdatePortableBadge}
+            </span>
+          {/if}
+        </div>
+        <div class="flex items-center gap-1.5">
+          {#if !installingAppUpdate}
+            <button
+              type="button"
+              class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-2.5 py-1 text-[11px] font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)]"
+              onclick={() => void handleInstallOrOpenAppUpdate(false)}
+            >
+              {appUpdateInfo.is_portable || appUpdateInfo.action === 'open_release_page'
+                ? t.appUpdateDownloadPortableBtn
+                : t.appUpdateInstallBtn}
+            </button>
+            <button
+              type="button"
+              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[11px] text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]"
+              onclick={() => openOptionsTab('tools')}
+            >
+              {t.appUpdateDetailsBtn}
+            </button>
+            <button
+              type="button"
+              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-1 text-[11px] text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]"
+              onclick={() => {
+                confirmPauseForUpdate = false;
+                appUpdateDismissedVersion = appUpdateInfo?.latest_version ?? null;
+              }}
+            >
+              {t.appUpdateLaterBtn}
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      {#if confirmPauseForUpdate && !installingAppUpdate}
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-warning-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[11px]">
+          <span class="font-medium text-[var(--hmdm-warning)]">
+            {t.appUpdateActiveWarnTitle} <bdi dir="ltr">({activeDownloadsForUpdate})</bdi>
+          </span>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-warning)] px-2.5 py-0.5 font-bold text-black hover:opacity-90"
+              onclick={() => void handleInstallOrOpenAppUpdate(true)}
+            >
+              {t.appUpdateConfirmPauseBtn}
+            </button>
+            <button
+              type="button"
+              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] px-2 py-0.5 text-[var(--hmdm-text-muted)]"
+              onclick={() => (confirmPauseForUpdate = false)}
+            >
+              {t.cancelBtn}
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if installingAppUpdate && appUpdateProgress}
+        <div class="space-y-1">
+          <div class="flex items-center justify-between text-[11px] text-[var(--hmdm-text-muted)]">
+            <span>
+              {appUpdateProgress.phase === 'pausing_downloads'
+                ? t.appUpdatePausing
+                : appUpdateProgress.phase === 'installing'
+                  ? t.appUpdateInstalling
+                  : t.appUpdateDownloading}
+            </span>
+            {#if pct !== null}
+              <span><bdi dir="ltr">{pct}%</bdi></span>
+            {/if}
+          </div>
+          <div class="h-1.5 w-full overflow-hidden rounded-full bg-[var(--hmdm-surface)]">
+            <div
+              class="h-full bg-[var(--hmdm-accent)] transition-all"
+              style:width={pct !== null ? `${pct}%` : '45%'}
+            ></div>
+          </div>
+        </div>
+      {/if}
+
+      {#if appUpdateError}
+        <div class="text-[11px] font-medium text-[var(--hmdm-danger)]">{appUpdateError}</div>
+      {/if}
     </div>
   {/if}
 
@@ -1937,6 +2140,7 @@
 
   {#if showOptions}
     <OptionsModal
+      initialTab={optionsInitialTab}
       {lang}
       {theme}
       {density}
@@ -1949,6 +2153,14 @@
       {maxConcurrentDownloads}
       {speedLimitKbps}
       {autoUpdateTools}
+      {autoCheckAppUpdates}
+      {appUpdateInfo}
+      {checkingAppUpdate}
+      {installingAppUpdate}
+      {appUpdateProgress}
+      {appUpdateError}
+      {confirmPauseForUpdate}
+      {activeDownloadsForUpdate}
       {autostartEnabled}
       {debridTimeoutSecs}
       {preferH264Aac}
@@ -1962,7 +2174,14 @@
       {toolStatuses}
       {toolsBootstrap}
       {t}
-      onClose={() => (showOptions = false)}
+      onClose={() => {
+        showOptions = false;
+        optionsInitialTab = 'general';
+      }}
+      onToggleAutoCheckAppUpdates={toggleAutoCheckAppUpdates}
+      onCheckAppUpdate={() => void handleCheckAppUpdate()}
+      onInstallOrOpenAppUpdate={(force) => void handleInstallOrOpenAppUpdate(force)}
+      onCancelPauseForUpdate={() => (confirmPauseForUpdate = false)}
       onSelectLang={selectLang}
       onSelectTheme={selectTheme}
       onSelectDensity={selectDensity}

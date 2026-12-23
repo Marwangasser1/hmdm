@@ -223,6 +223,28 @@ export interface UiDictionary {
   // Tools & Updates Tab
   optAutoUpdateToolsTitle: string;
   optAutoUpdateToolsDesc: string;
+  appUpdateHeading: string;
+  appUpdateCurrentLabel: string;
+  appUpdateInstalledBadge: string;
+  appUpdatePortableBadge: string;
+  appUpdateAutoCheckTitle: string;
+  appUpdateAutoCheckDesc: string;
+  appUpdateCheckBtn: string;
+  appUpdateCheckingBtn: string;
+  appUpdateUpToDate: string;
+  appUpdateNoRelease: string;
+  appUpdateAvailablePrefix: string;
+  appUpdateInstallBtn: string;
+  appUpdateDownloadPortableBtn: string;
+  appUpdatePortableHint: string;
+  appUpdateLaterBtn: string;
+  appUpdateDetailsBtn: string;
+  appUpdateDownloading: string;
+  appUpdatePausing: string;
+  appUpdateInstalling: string;
+  appUpdateActiveWarnTitle: string;
+  appUpdateConfirmPauseBtn: string;
+  appUpdateReleaseNotesLabel: string;
   closeIconLabel: string;
   ipcHeading: string;
   ipcDesc: string;
@@ -642,6 +664,30 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     optAutoUpdateToolsTitle: 'Update download engines automatically in background',
     optAutoUpdateToolsDesc:
       'Automatically keeps yt-dlp, deno, N_m3u8DL-RE, and ffmpeg up to date without manual clicks.',
+    appUpdateHeading: 'HMDM App Updates',
+    appUpdateCurrentLabel: 'Current version',
+    appUpdateInstalledBadge: 'Installed',
+    appUpdatePortableBadge: 'Portable',
+    appUpdateAutoCheckTitle: 'Check for HMDM updates automatically',
+    appUpdateAutoCheckDesc:
+      'Quietly reads static GitHub Releases latest.json with zero telemetry. Never restarts during active downloads.',
+    appUpdateCheckBtn: 'Check for App Updates',
+    appUpdateCheckingBtn: 'Checking...',
+    appUpdateUpToDate: 'You are on the latest version.',
+    appUpdateNoRelease: 'No published GitHub Release found yet.',
+    appUpdateAvailablePrefix: 'New version available:',
+    appUpdateInstallBtn: 'Update & Restart',
+    appUpdateDownloadPortableBtn: 'Download Portable Update',
+    appUpdatePortableHint:
+      'Portable mode detected — update by downloading the latest ZIP from GitHub Releases and keeping your data/ folder.',
+    appUpdateLaterBtn: 'Later',
+    appUpdateDetailsBtn: 'Details',
+    appUpdateDownloading: 'Downloading & verifying update...',
+    appUpdatePausing: 'Pausing active downloads safely before restarting...',
+    appUpdateInstalling: 'Launching installer and restarting HMDM...',
+    appUpdateActiveWarnTitle: 'Active downloads will be paused and saved safely before restarting:',
+    appUpdateConfirmPauseBtn: 'Pause & Update Now',
+    appUpdateReleaseNotesLabel: 'Release notes',
     closeIconLabel: 'Close',
     ipcHeading: 'Browser Native Messaging Log',
     ipcDesc: 'Live messages received over the local Windows Named Pipe from the HMDM extension.',
@@ -1053,6 +1099,30 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     optAutoUpdateToolsTitle: 'تحديث محركات التحميل تلقائيًا في الخلفية',
     optAutoUpdateToolsDesc:
       'يحدّث yt-dlp وdeno وN_m3u8DL-RE وffmpeg تلقائيًا دون الحاجة لأي تدخل يدوي.',
+    appUpdateHeading: 'تحديثات برنامج HMDM',
+    appUpdateCurrentLabel: 'الإصدار الحالي',
+    appUpdateInstalledBadge: 'مثبّت',
+    appUpdatePortableBadge: 'محمول (Portable)',
+    appUpdateAutoCheckTitle: 'فحص تحديثات البرنامج تلقائيًا',
+    appUpdateAutoCheckDesc:
+      'يقرأ ملف latest.json الثابت من GitHub Releases بهدوء بدون أي تتبع، ولا يعيد التشغيل أبدًا أثناء التحميل.',
+    appUpdateCheckBtn: 'فحص تحديثات البرنامج',
+    appUpdateCheckingBtn: 'جاري الفحص...',
+    appUpdateUpToDate: 'أنت على أحدث إصدار حاليًا.',
+    appUpdateNoRelease: 'لم يتم نشر إصدار رسمي على GitHub Releases بعد.',
+    appUpdateAvailablePrefix: 'يتوفر إصدار جديد:',
+    appUpdateInstallBtn: 'تحديث وإعادة التشغيل',
+    appUpdateDownloadPortableBtn: 'تحميل التحديث المحمول',
+    appUpdatePortableHint:
+      'تم اكتشاف الوضع المحمول — يمكنك تحميل أحدث ملف ZIP من GitHub Releases مع الاحتفاظ بمجلد data/ الخاص بك.',
+    appUpdateLaterBtn: 'لاحقًا',
+    appUpdateDetailsBtn: 'التفاصيل',
+    appUpdateDownloading: 'جاري تحميل التحديث والتحقق من التوقيع...',
+    appUpdatePausing: 'جاري إيقاف التحميلات النشطة مؤقتًا وحفظها بأمان...',
+    appUpdateInstalling: 'جاري تشغيل المثبّت وإعادة تشغيل HMDM...',
+    appUpdateActiveWarnTitle: 'سيتم إيقاف التحميلات النشطة مؤقتًا وحفظ تقدمها بأمان قبل إعادة التشغيل:',
+    appUpdateConfirmPauseBtn: 'إيقاف مؤقت وتحديث الآن',
+    appUpdateReleaseNotesLabel: 'ملاحظات الإصدار',
     closeIconLabel: 'إغلاق',
     ipcHeading: 'سجل اتصال إضافة المتصفح',
     ipcDesc: 'آخر الرسائل المستقبَلة عبر قناة Windows Named Pipe المحلية من إضافة HMDM.',

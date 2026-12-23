@@ -432,7 +432,7 @@ async fn pause_and_resume_rewinds_64kb_and_completes_intact() {
     let expected_sha = sha256_hex(&payload);
     let mut behavior = MockBehavior::new(payload.clone(), "\"resume-v1\"");
     behavior.chunk_size = 32 * 1024;
-    behavior.chunk_delay = Duration::from_millis(12);
+    behavior.chunk_delay = Duration::from_millis(30);
     let addr = spawn_mock_http_server(behavior.clone()).await;
 
     let db_path = dir.path().join("hmdm.sqlite");

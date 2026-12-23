@@ -30,6 +30,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",
@@ -41,6 +42,17 @@
       "nsis": {
         "installMode": "currentUser",
         "installerHooks": "nsis/hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZCQjdDQ0E3M0Y2RDI0RjAKUldUd0pHMC9wOHkzYTg3ZExYbDZJdTY3bmJBWmdlQzVDb21hazZrTEtHck5oNUthOE9YNzJCVXgK",
+      "endpoints": [
+        "https://github.com/Marwangasser1/hmdm/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }

@@ -8,14 +8,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use core_engine::app_updater::{
+    evaluate_manifest_update, fetch_latest_manifest, is_auto_check_app_updates_enabled,
+    release_page_url_for_version, AppUpdateCheckResult, AppUpdateStatus, UpdateActionKind,
+    DEFAULT_UPDATER_ENDPOINT, GITHUB_RELEASES_LATEST_URL,
+};
 use core_engine::batch::{
     detect_numeric_sequence, expand_batch_pattern, parse_url_list, smart_probe_padding,
     DetectedBatchSequence, SmartProbeResult,
 };
 use core_engine::db::{
-    Database, DownloadDialogUpdate, DownloadRecord, DownloadSourceKind, DownloadStatus,
-    DownloadWithSegments, NewDownload, QueueRecord, SegmentInput, SegmentRecord, SegmentState,
-    SiteConnectionRecord, StreamInput, StreamType,
+    current_is_portable, Database, DownloadDialogUpdate, DownloadRecord, DownloadSourceKind,
+    DownloadStatus, DownloadWithSegments, NewDownload, QueueRecord, SegmentInput, SegmentRecord,
+    SegmentState, SiteConnectionRecord, StreamInput, StreamType,
 };
 use core_engine::defender::{scan_file_with_defender, AvScanOutcome};
 use core_engine::formats::FormatPreset;
@@ -74,6 +79,7 @@ use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_updater::UpdaterExt;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{mpsc, watch};
 use win_dialogs::{
@@ -88,6 +94,8 @@ const AUTO_UPDATE_INTERVAL_SECS: u64 = 43_200;
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_PROBE_CACHE_ENTRIES: usize = 200;
 const SCHEDULER_TICK_SECS: u64 = 15;
+const APP_UPDATE_INITIAL_DELAY_SECS: u64 = 25;
+const APP_UPDATE_CHECK_INTERVAL_SECS: u64 = 21_600;
 const MAX_TORRENT_HTTP_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CONCURRENT_BLOB_TRANSFERS: usize = 4;
 const MAX_BLOB_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
@@ -138,6 +146,15 @@ pub struct AppInfo {
     pub full_name: String,
     pub version: String,
     pub pipe_name: String,
+    pub is_portable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AppUpdateProgressPayload {
+    pub phase: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -296,6 +313,7 @@ struct AppState {
     fast_video_plans: Arc<Mutex<HashMap<i64, FastVideoPlan>>>,
     pending_dialog: Mutex<Option<OpenDownloadDialogPayload>>,
     tools_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    app_update_lock: Arc<tokio::sync::Mutex<()>>,
     tools_bootstrap: Arc<Mutex<ToolsBootstrapState>>,
     torrent_manager: Arc<TorrentManager>,
     probe_cache: Arc<Mutex<HashMap<String, (Instant, IpcResponse)>>>,
@@ -309,6 +327,242 @@ struct AppState {
 #[tauri::command]
 fn get_app_info(state: tauri::State<'_, AppState>) -> AppInfo {
     state.info.clone()
+}
+
+#[tauri::command]
+fn get_active_download_count(state: tauri::State<'_, AppState>) -> usize {
+    state.active_jobs.lock().map(|m| m.len()).unwrap_or(0)
+}
+
+fn clean_updater_no_release(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("404")
+        || lower.contains("not found")
+        || lower.contains("could not find")
+        || lower.contains("no release")
+}
+
+async fn run_app_update_check(app: &AppHandle, state: &AppState) -> AppUpdateCheckResult {
+    let current = state.info.version.clone();
+    let is_portable = state.info.is_portable;
+
+    if is_portable {
+        return match fetch_latest_manifest(DEFAULT_UPDATER_ENDPOINT).await {
+            Ok(Some(manifest)) => evaluate_manifest_update(&current, &manifest, true),
+            Ok(None) => AppUpdateCheckResult {
+                status: AppUpdateStatus::NoReleaseYet,
+                current_version: current,
+                latest_version: None,
+                notes: None,
+                pub_date: None,
+                is_portable: true,
+                action: UpdateActionKind::None,
+                release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
+                message: Some("No published GitHub Release found yet.".to_string()),
+            },
+            Err(err) => AppUpdateCheckResult {
+                status: AppUpdateStatus::Error,
+                current_version: current,
+                latest_version: None,
+                notes: None,
+                pub_date: None,
+                is_portable: true,
+                action: UpdateActionKind::None,
+                release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
+                message: Some(redact_log_line(&err)),
+            },
+        };
+    }
+
+    let updater = match app.updater() {
+        Ok(u) => u,
+        Err(err) => {
+            return AppUpdateCheckResult {
+                status: AppUpdateStatus::Error,
+                current_version: current,
+                latest_version: None,
+                notes: None,
+                pub_date: None,
+                is_portable: false,
+                action: UpdateActionKind::None,
+                release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
+                message: Some(redact_log_line(&err.to_string())),
+            };
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => AppUpdateCheckResult {
+            status: AppUpdateStatus::Available,
+            current_version: current,
+            release_url: release_page_url_for_version(&update.version),
+            latest_version: Some(update.version.clone()),
+            notes: update.body.clone(),
+            pub_date: update.date.map(|d| d.to_string()),
+            is_portable: false,
+            action: UpdateActionKind::InAppInstall,
+            message: None,
+        },
+        Ok(None) => AppUpdateCheckResult {
+            status: AppUpdateStatus::UpToDate,
+            current_version: current,
+            latest_version: None,
+            notes: None,
+            pub_date: None,
+            is_portable: false,
+            action: UpdateActionKind::None,
+            release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
+            message: None,
+        },
+        Err(err) => {
+            let msg = err.to_string();
+            if clean_updater_no_release(&msg) {
+                AppUpdateCheckResult {
+                    status: AppUpdateStatus::NoReleaseYet,
+                    current_version: current,
+                    latest_version: None,
+                    notes: None,
+                    pub_date: None,
+                    is_portable: false,
+                    action: UpdateActionKind::None,
+                    release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
+                    message: Some("No published GitHub Release found yet.".to_string()),
+                }
+            } else {
+                AppUpdateCheckResult {
+                    status: AppUpdateStatus::Error,
+                    current_version: current,
+                    latest_version: None,
+                    notes: None,
+                    pub_date: None,
+                    is_portable: false,
+                    action: UpdateActionKind::None,
+                    release_url: GITHUB_RELEASES_LATEST_URL.to_string(),
+                    message: Some(redact_log_line(&msg)),
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn check_app_update(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<AppUpdateCheckResult, String> {
+    Ok(run_app_update_check(&app, state.inner()).await)
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    if state.info.is_portable {
+        return Err(
+            "Portable builds update via GitHub Releases download instead of the in-app installer."
+                .to_string(),
+        );
+    }
+
+    let _guard = state.app_update_lock.lock().await;
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Failed to initialize updater: {e}"))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("Failed to verify update: {e}"))?
+    else {
+        return Err("HMDM is already up to date.".to_string());
+    };
+
+    let _ = app.emit(
+        "hmdm://app-update-progress",
+        AppUpdateProgressPayload {
+            phase: "downloading".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: None,
+        },
+    );
+
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let last_emitted = Arc::new(AtomicU64::new(0));
+    let dl_app = app.clone();
+    let dl_counter = Arc::clone(&downloaded);
+    let emit_counter = Arc::clone(&last_emitted);
+
+    // Download and verify Ed25519 signature BEFORE pausing any active downloads.
+    let bytes = update
+        .download(
+            move |chunk_len, content_len| {
+                let total_dl =
+                    dl_counter.fetch_add(chunk_len as u64, Ordering::Relaxed) + (chunk_len as u64);
+                let prev = emit_counter.load(Ordering::Relaxed);
+                let hit_end = content_len.is_some_and(|t| total_dl >= t);
+                if prev == 0 || hit_end || total_dl.saturating_sub(prev) >= 128 * 1024 {
+                    emit_counter.store(total_dl, Ordering::Relaxed);
+                    let _ = dl_app.emit(
+                        "hmdm://app-update-progress",
+                        AppUpdateProgressPayload {
+                            phase: "downloading".to_string(),
+                            downloaded_bytes: total_dl,
+                            total_bytes: content_len,
+                            message: None,
+                        },
+                    );
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("Update download or signature check failed: {e}"))?;
+
+    // Pause active downloads cleanly and wait briefly for checkpoints to flush.
+    let active_count = state.active_jobs.lock().map(|m| m.len()).unwrap_or(0);
+    if active_count > 0 {
+        let _ = app.emit(
+            "hmdm://app-update-progress",
+            AppUpdateProgressPayload {
+                phase: "pausing_downloads".to_string(),
+                downloaded_bytes: downloaded.load(Ordering::Relaxed),
+                total_bytes: None,
+                message: Some(format!(
+                    "Pausing {active_count} active download(s) safely..."
+                )),
+            },
+        );
+        if let Ok(jobs) = state.active_jobs.lock() {
+            for tx in jobs.values() {
+                let _ = tx.send(true);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let remaining = state.active_jobs.lock().map(|m| m.len()).unwrap_or(0);
+            if remaining == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    let _ = app.emit(
+        "hmdm://app-update-progress",
+        AppUpdateProgressPayload {
+            phase: "installing".to_string(),
+            downloaded_bytes: downloaded.load(Ordering::Relaxed),
+            total_bytes: None,
+            message: None,
+        },
+    );
+
+    state.quitting.store(true, Ordering::SeqCst);
+    update
+        .install(bytes)
+        .map_err(|e| format!("Failed to launch update installer: {e}"))?;
+    app.restart();
 }
 
 #[tauri::command]
@@ -5365,6 +5619,7 @@ pub fn run() {
             full_name: "Hany Mansi Download Manager".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             pipe_name: pipe_name.clone(),
+            is_portable: current_is_portable(),
         },
         quitting: AtomicBool::new(false),
         pipe_server: Mutex::new(None),
@@ -5376,6 +5631,7 @@ pub fn run() {
         fast_video_plans: Arc::new(Mutex::new(HashMap::new())),
         pending_dialog: Mutex::new(None),
         tools_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
+        app_update_lock: Arc::new(tokio::sync::Mutex::new(())),
         tools_bootstrap: Arc::new(Mutex::new(ToolsBootstrapState::default())),
         torrent_manager: Arc::new(TorrentManager::new(default_download_dir())),
         probe_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -5387,9 +5643,14 @@ pub fn run() {
     };
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
+            get_active_download_count,
+            check_app_update,
+            install_app_update,
             get_tools_manifest,
             get_recent_ipc_events,
             get_tools_status,
@@ -5476,6 +5737,30 @@ pub fn run() {
                         break;
                     }
                     run_scheduler_tick(&scheduler_handle).await;
+                }
+            });
+
+            // Quiet zero-telemetry check for app updates against static GitHub Releases latest.json.
+            let updater_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(APP_UPDATE_INITIAL_DELAY_SECS)).await;
+                loop {
+                    let state = updater_handle.state::<AppState>();
+                    if state.quitting.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let auto_enabled = state
+                        .db
+                        .lock()
+                        .map(|db| is_auto_check_app_updates_enabled(&db))
+                        .unwrap_or(true);
+                    if auto_enabled {
+                        let result = run_app_update_check(&updater_handle, state.inner()).await;
+                        if result.status == AppUpdateStatus::Available {
+                            let _ = updater_handle.emit("hmdm://app-update-available", &result);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(APP_UPDATE_CHECK_INTERVAL_SECS)).await;
                 }
             });
 
@@ -5750,6 +6035,7 @@ mod tests {
             full_name: "Hany Mansi Download Manager".to_string(),
             version: "0.1.0".to_string(),
             pipe_name: r"\\.\pipe\hmdm-ipc-test".to_string(),
+            is_portable: false,
         };
         let _ = db.update_download_status(
             inserted.download.id,
