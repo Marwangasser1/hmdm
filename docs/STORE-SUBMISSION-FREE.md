@@ -8,7 +8,7 @@ This guide covers **100% free (`$0`) distribution** for HMDM `v0.3.0`:
 - **SignPath Foundation** (`$0` OSS Windows code signing, pre-wired in [`.github/workflows/release.yml`](../.github/workflows/release.yml))
 
 > **Prerequisite:** Package all store ZIPs first via `./scripts/pack-extensions.ps1` (or build the Edge bundle locally via `./scripts/pack-edge-extension.ps1`).  
-> **Privacy Policy URL (publish repository first):** link directly to `PRIVACY.md` on the default branch.  
+> **Privacy Policy URL:** `https://github.com/Marwangasser1/hmdm/blob/main/PRIVACY.md`  
 > **Policy Check (ADR-004):** Ensure zero references to restricted video platforms inside `extensions/browser-mv3/`.
 
 ---
@@ -115,7 +115,7 @@ Zero analytics, telemetry, remote code, or DRM circumvention are included.
 
 ### AMO Reviewer Notes (Copy/Paste)
 ```text
-This WebExtension is a companion bridge for the open-source Windows desktop application HMDM (Hany Mansi Download Manager, https://github.com/<owner>/hmdm).
+This WebExtension is a companion bridge for the open-source Windows desktop application HMDM (Hany Mansi Download Manager, https://github.com/Marwangasser1/hmdm).
 
 Local Native Messaging Host:
 - Host ID: com.hmdm.host
@@ -144,7 +144,7 @@ Privacy & Policy Notes:
 ### Submission Steps
 1. Sign in to the Opera Add-ons developer portal (`$0` registration).
 2. Click **Upload new extension** and submit `dist/hmdm-opera-extension-v0.3.0.zip`.
-3. Provide the English (and optional Arabic) listing text from Section 1, screenshots (`640x400` or `1280x800`), icon assets, and `PRIVACY.md` URL.
+3. Provide the English (and optional Arabic) listing text from Section 1, screenshots (**preferred `612x408`**, max `800x600`, vs `1280x800` for Edge/Firefox), icon assets, and `https://github.com/Marwangasser1/hmdm/blob/main/PRIVACY.md` URL.
 4. In the **Notes to reviewer** field, explain that `com.hmdm.host` is a local-only Windows Native Messaging bridge registered in `HKCU\Software\Opera Software\Opera Stable\NativeMessagingHosts\com.hmdm.host` and that zero data leaves the user's PC.
 5. Note: Opera uses the Chromium `com.hmdm.host.json` manifest. Once Opera issues a published Extension ID, add `"chrome-extension://<OPERA_EXT_ID>/"` to `allowed_origins`.
 
@@ -174,8 +174,8 @@ Until you optionally choose to pay the one-time `$5` Chrome Web Store developer 
 Once the HMDM GitHub repository is **Public**, SignPath Foundation offers free Authenticode code signing for eligible open-source projects to reduce Windows SmartScreen warnings.
 
 ### Setup Steps
-1. Switch the GitHub repository visibility to **Public** with an OSI-approved license (`MIT`, already declared in `Cargo.toml`) and a clean commit history.
-2. Apply at `https://signpath.org/terms/` (OSS Foundation program) with your repository URL, project description, and build workflow (`.github/workflows/release.yml`).
+1. The GitHub repository (`https://github.com/Marwangasser1/hmdm`) is **Public** with an OSI-approved **MIT License** (`LICENSE`), clean commit history, and a published **Code Signing Policy** in `README.md`.
+2. Apply at `https://signpath.org/open-source` (OSS Foundation program) with your repository URL, project description, and build workflow (`.github/workflows/release.yml`).
 3. After approval, log in to `https://app.signpath.io/`, create/confirm:
    - Organization (`Organization ID` UUID)
    - Project (`Project Slug`, e.g., `hmdm`)

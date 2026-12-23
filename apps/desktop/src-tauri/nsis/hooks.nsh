@@ -38,6 +38,7 @@ FunctionEnd
   Call HMDM_EscapeBackslashesFn
   Pop $R9
 
+  ; Chromium browsers Native Messaging manifest
   FileOpen $R8 "$LOCALAPPDATA\HMDM\com.hmdm.host.json" w
   FileWrite $R8 '{$\r$\n'
   FileWrite $R8 '  "name": "com.hmdm.host",$\r$\n'
@@ -50,9 +51,26 @@ FunctionEnd
   FileWrite $R8 '}$\r$\n'
   FileClose $R8
 
-  ; HKCU Native Messaging Host registration (Chrome + Edge, no Admin)
+  ; Firefox Native Messaging manifest
+  FileOpen $R8 "$LOCALAPPDATA\HMDM\com.hmdm.host.firefox.json" w
+  FileWrite $R8 '{$\r$\n'
+  FileWrite $R8 '  "name": "com.hmdm.host",$\r$\n'
+  FileWrite $R8 '  "description": "HMDM Native Messaging Host Bridge (Firefox)",$\r$\n'
+  FileWrite $R8 '  "path": "$R9",$\r$\n'
+  FileWrite $R8 '  "type": "stdio",$\r$\n'
+  FileWrite $R8 '  "allowed_extensions": [$\r$\n'
+  FileWrite $R8 '    "hmdm@hanymansi.dev"$\r$\n'
+  FileWrite $R8 '  ]$\r$\n'
+  FileWrite $R8 '}$\r$\n'
+  FileClose $R8
+
+  ; HKCU Native Messaging Host registration (all 6 supported browsers, no Admin)
   WriteRegStr HKCU "Software\Google\Chrome\NativeMessagingHosts\com.hmdm.host" "" "$LOCALAPPDATA\HMDM\com.hmdm.host.json"
   WriteRegStr HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.hmdm.host" "" "$LOCALAPPDATA\HMDM\com.hmdm.host.json"
+  WriteRegStr HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.hmdm.host" "" "$LOCALAPPDATA\HMDM\com.hmdm.host.json"
+  WriteRegStr HKCU "Software\Vivaldi\NativeMessagingHosts\com.hmdm.host" "" "$LOCALAPPDATA\HMDM\com.hmdm.host.json"
+  WriteRegStr HKCU "Software\Opera Software\Opera Stable\NativeMessagingHosts\com.hmdm.host" "" "$LOCALAPPDATA\HMDM\com.hmdm.host.json"
+  WriteRegStr HKCU "Software\Mozilla\NativeMessagingHosts\com.hmdm.host" "" "$LOCALAPPDATA\HMDM\com.hmdm.host.firefox.json"
 
   ; Per-user background Autostart (--minimized starts silently in Tray)
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "HMDM" '"$INSTDIR\hmdm.exe" --minimized'
@@ -64,6 +82,11 @@ FunctionEnd
 !macro NSIS_HOOK_POSTUNINSTALL
   DeleteRegKey HKCU "Software\Google\Chrome\NativeMessagingHosts\com.hmdm.host"
   DeleteRegKey HKCU "Software\Microsoft\Edge\NativeMessagingHosts\com.hmdm.host"
+  DeleteRegKey HKCU "Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\com.hmdm.host"
+  DeleteRegKey HKCU "Software\Vivaldi\NativeMessagingHosts\com.hmdm.host"
+  DeleteRegKey HKCU "Software\Opera Software\Opera Stable\NativeMessagingHosts\com.hmdm.host"
+  DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.hmdm.host"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "HMDM"
   Delete "$LOCALAPPDATA\HMDM\com.hmdm.host.json"
+  Delete "$LOCALAPPDATA\HMDM\com.hmdm.host.firefox.json"
 !macroend

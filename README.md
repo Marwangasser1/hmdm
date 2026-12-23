@@ -56,10 +56,11 @@
 - **ساحب الموقع من 4 خطوات (`Site Grabber`):** `URL & Depth` ← `Filters` ← `Select Links` ← `Folder/Queue & Enqueue`، مع استقبال روابط الصفحات المولَّدة بـ **JavaScript** مباشرة من المتصفح.
 - **إضافة متصفح موحدة (`MV3`, صفر كود خاص بمنصات مقيَّدة):**
   - قائمة **اختيار الجودة المدمجة (`▾`)** مع **تسخين مسبق في الخلفية (`probe_media` pre-warming)** وتظهر حتى عند استخدام مشغّلات `blob:` MSE القياسية.
-  - **زر سهم دائري مصغّر (`minimal_icon`)** داخل Instagram وWhatsApp Web (عنصر Shadow DOM مغلق يثبت داخل الإطار المرئي ولا يطارد الماوس أو يغطي `•••`)، وقراءة سلبية آمنة (`ig_observer.js`) لا تعدّل الطلبات ولا تقرأ الكوكيز.
+  - **زر سهم دائري مصغّر (`minimal_icon`)** عبر **9 عائلات مواقع تواصل ومراسلة** (Instagram, WhatsApp Web, Facebook, Threads, X/Twitter, TikTok, Telegram Web, Pinterest مع تفادي زر `Save`, وReddit) — عنصر Shadow DOM مغلق يثبت داخل الإطار المرئي ولا يطارد الماوس أو يغطي `•••` أو أزرار شريط حالة واتساب، وقراءة سلبية آمنة (`ig_observer.js`) لا تعدّل الطلبات ولا تقرأ الكوكيز، مع إبقاء مواقع الفيديو الطويل على الكبسولة الكاملة الثابتة.
   - ربط **`request_id`** عبر Native Messaging ومهلة استيقاظ **20 ثانية** لتفادي تضارب الردود أو السقوط خارج مجلد `Downloads\HMDM\`.
   - تبويبا **Speed & Engine** و**Browser** مبسّطان من بطاقات واضحة مع قسم `Advanced` / `Technical details` مطوي.
   - **`Alt+Click`** لتجاوز الالتقاط مؤقتًا + الحفاظ على تنزيل ملفات **`blob:` / Service Worker** مباشرة داخل التبويب مع تحقق MP4 قبل الحفظ.
+- **التحديث التلقائي المجاني (`$0` Auto-Updater):** فحص هادي بدون أي تتبّع عبر `latest.json` الموقّع بـ Ed25519 على GitHub Releases (يتحقق من التوقيع ويوقف التحميلات النشطة بأمان قبل إعادة التشغيل؛ وفي الوضع المحمول يفتح صفحة الإصدار على GitHub).
 - **الوضع المحمول (`Portable Mode`):** وجود ملف `portable.flag` بجانب `hmdm.exe` يحوّل قاعدة البيانات والإعدادات والأدوات إلى `<exe_dir>\data\` للاستخدام من فلاشة USB.
 
 ---
@@ -76,6 +77,17 @@
 | **توقيع الكود (SignPath Foundation)** | `$0` | مُجهّز اختياريًا داخل [release.yml](./.github/workflows/release.yml) عند تحويل المستودع إلى Public |
 
 راجع دليل النشر الكامل في [docs/STORE-SUBMISSION-FREE.md](./docs/STORE-SUBMISSION-FREE.md) وسياسة الخصوصية في [PRIVACY.md](./PRIVACY.md).
+
+---
+
+## Code Signing Policy / سياسة توقيع الكود
+
+- **License:** HMDM is 100% open-source under the [MIT License](./LICENSE).
+- **Privacy:** Zero telemetry, analytics, or remote servers — see [PRIVACY.md](./PRIVACY.md).
+- **Build Pipeline:** All official Windows releases are built transparently from this public repository by GitHub Actions ([`.github/workflows/release.yml`](./.github/workflows/release.yml)), producing `HMDM` NSIS installer, `Portable ZIP`, browser extension packages, signed updater manifests (`latest.json` + `.sig`), and `SHA256SUMS.txt`.
+- **Code Signing Program:** Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) *(enabled on official releases once Foundation approval completes; `SIGNPATH_ENABLED=true`)*.
+- **Signing Scope:** First-party HMDM Windows executables (`hmdm.exe`, `hmdm-nmh.exe`, and the NSIS installer). Third-party helper tools fetched optionally at runtime (`yt-dlp`, `Deno`, `N_m3u8DL-RE`, `FFmpeg`) are verified by pinned SHA-256 hashes in `tools.json`.
+- **Committers & Approvers:** [`@Marwangasser1`](https://github.com/Marwangasser1) (maintainer and sole signing approver).
 
 ---
 

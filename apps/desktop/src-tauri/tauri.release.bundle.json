@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "../../../target/release/hmdm-nmh.exe": "hmdm-nmh.exe",
+      "../../../extensions/browser-mv3": "extension"
+    }
+  }
+}
