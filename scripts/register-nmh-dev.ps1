@@ -1,7 +1,9 @@
 param(
-    [Parameter(Mandatory = $true)]
     [ValidatePattern('^[a-p]{32}$')]
-    [string[]]$ExtensionId,
+    [string[]]$ExtensionId = @(
+        'pcbbdckhbnfgaafjppoladnldnlbfebd',
+        'npooggihicekechajagjpdaednkngmdb'
+    ),
 
     [string]$TargetExe,
 
@@ -29,6 +31,13 @@ $appDataDir = Join-Path $env:LOCALAPPDATA 'HMDM'
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 # 1. Chromium-family Native Messaging Host manifest (Chrome, Edge, Brave, Vivaldi, Opera)
+$uniqueExtensionIds = @()
+foreach ($extId in $ExtensionId) {
+    $cleanId = $extId.Trim().ToLowerInvariant()
+    if ($cleanId -and ($uniqueExtensionIds -notcontains $cleanId)) {
+        $uniqueExtensionIds += $cleanId
+    }
+}
 $chromiumManifestPath = Join-Path $appDataDir 'com.hmdm.host.json'
 $chromiumManifest = [ordered]@{
     name = 'com.hmdm.host'
@@ -36,7 +45,7 @@ $chromiumManifest = [ordered]@{
     path = $resolvedExe
     type = 'stdio'
     allowed_origins = @(
-        $ExtensionId | ForEach-Object { "chrome-extension://$_/" }
+        $uniqueExtensionIds | ForEach-Object { "chrome-extension://$_/" }
     )
 }
 $chromiumJson = $chromiumManifest | ConvertTo-Json -Depth 4
@@ -79,4 +88,4 @@ if (-not (Test-Path -LiteralPath $firefoxRegPath)) {
 Set-ItemProperty -LiteralPath $firefoxRegPath -Name '(Default)' -Value $firefoxManifestPath
 Write-Output "Registered: $firefoxRegPath -> $firefoxManifestPath"
 
-Write-Output ("Native Messaging registered for Chromium IDs: " + ($ExtensionId -join ', ') + " | Firefox ID: $FirefoxExtensionId")
+Write-Output ("Native Messaging registered for Chromium IDs: " + ($uniqueExtensionIds -join ', ') + " | Firefox ID: $FirefoxExtensionId")

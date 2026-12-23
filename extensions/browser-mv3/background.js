@@ -31,6 +31,18 @@ const tabMutationQueues = new Map();
 const inspectedManifestUrls = new Set();
 const bypassTracker = globalThis.HmdmMediaRules.createBypassTracker(15000);
 
+function isPermanentNativeHostError(errMsg) {
+  return /forbidden|not found|access.*denied/i.test(String(errMsg || ''));
+}
+
+const RETRYABLE_IPC_TYPES = new Set([
+  'ping',
+  'hello',
+  'show_main',
+  'probe_media',
+  'enqueue_download',
+]);
+
 function updateSessionStatus(status, detail) {
   chrome.storage.session
     .set({
@@ -86,13 +98,16 @@ function ensurePort() {
         ? chrome.runtime.lastError.message
         : 'Native host disconnected';
       port = null;
-      updateSessionStatus('disconnected', errMsg);
+      const permanent = isPermanentNativeHostError(errMsg);
+      updateSessionStatus(permanent ? 'error' : 'disconnected', errMsg);
       for (const [, pending] of pendingRequests) {
         clearTimeout(pending.timer);
         pending.resolve({ ok: false, error: errMsg });
       }
       pendingRequests.clear();
-      scheduleReconnect();
+      if (!permanent) {
+        scheduleReconnect();
+      }
     });
 
     port = nextPort;
@@ -104,7 +119,7 @@ function ensurePort() {
   }
 }
 
-function sendToNativeHost(payload, timeoutMs) {
+function sendToNativeHost(payload, timeoutMs, allowRetry = true) {
   const effectiveTimeout =
     typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
       ? timeoutMs
@@ -133,6 +148,22 @@ function sendToNativeHost(payload, timeoutMs) {
       port = null;
       resolve({ ok: false, error: String(err) });
     }
+  }).then((result) => {
+    const reqType = payload && typeof payload.type === 'string' ? payload.type : '';
+    const errText = result && result.error ? String(result.error) : '';
+    const canRetry =
+      allowRetry &&
+      result &&
+      result.ok === false &&
+      RETRYABLE_IPC_TYPES.has(reqType) &&
+      errText !== 'Native host timed out' &&
+      !isPermanentNativeHostError(errText);
+    if (!canRetry) {
+      return result;
+    }
+    return new Promise((resolve) => setTimeout(resolve, 150)).then(() =>
+      sendToNativeHost(payload, effectiveTimeout, false)
+    );
   });
 }
 
@@ -779,17 +810,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message?.action === 'send_hello') {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const activeUrl = tabs && tabs[0] && tabs[0].url ? tabs[0].url : null;
-      void sendToNativeHost({
-        type: 'hello',
-        source: 'browser-mv3',
-        tab_url: activeUrl,
-      }).then(sendResponse);
+      void sendToNativeHost(
+        {
+          type: 'hello',
+          source: 'browser-mv3',
+          tab_url: activeUrl,
+        },
+        WAKE_PING_TIMEOUT_MS
+      ).then(sendResponse);
     });
     return true;
   }
 
   if (message?.action === 'ping') {
-    void sendToNativeHost({ type: 'ping' }).then(sendResponse);
+    void sendToNativeHost({ type: 'ping' }, WAKE_PING_TIMEOUT_MS).then(sendResponse);
     return true;
   }
 

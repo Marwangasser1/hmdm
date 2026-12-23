@@ -171,6 +171,7 @@
     { name: 'Firefox Add-ons (AMO)', tag: 'Firefox', color: 'var(--hmdm-warning)' },
     { name: 'Opera Add-ons', tag: 'Opera', color: 'var(--hmdm-danger)' },
   ];
+  const EDGE_STORE_EXT_ID = 'pcbbdckhbnfgaafjppoladnldnlbfebd';
 
   const THEME_MODES: ThemePreference[] = ['auto', 'daylight', 'graphite'];
   const CONNECTION_PRESETS = [4, 8, 16, 32];
@@ -192,6 +193,8 @@
   let repairingId = $state<string | null>(null);
   let repairingAll = $state(false);
   let repairNotice = $state<string | null>(null);
+  let customExtId = $state('');
+  let linkingCustomId = $state(false);
 
   let diagCopied = $state(false);
   let copiedKey = $state<'usdt' | 'instapay' | null>(null);
@@ -352,6 +355,25 @@
     }
   }
 
+  async function handleLinkCustomExtId() {
+    const trimmed = customExtId.trim();
+    if (!trimmed) return;
+    linkingCustomId = true;
+    repairNotice = null;
+    errorMsg = null;
+    try {
+      browserDiagnostics = await invoke<BrowserDiagnostic[]>('add_custom_extension_id', {
+        extensionId: trimmed,
+      });
+      customExtId = '';
+      repairNotice = lang === 'ar' ? 'تم ربط معرّف الإضافة بنجاح' : 'Extension ID linked successfully';
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      linkingCustomId = false;
+    }
+  }
+
   async function handleBrowseFolder() {
     errorMsg = null;
     try {
@@ -399,7 +421,7 @@
         cls: 'border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] text-[var(--hmdm-text-muted)]',
       };
     }
-    if (b.status === 'ok' || (b.nmh_registered && b.manifest_exists && b.nmh_binary_valid)) {
+    if (b.status === 'healthy' || b.status === 'ok') {
       return {
         label: t.optBrowserStatusOk,
         cls: 'border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] text-[var(--hmdm-seg-done)]',
@@ -1010,13 +1032,20 @@
             {#each browserDiagnostics.filter((x) => x.installed) as b (b.id)}
               {@const badge = browserStatusBadge(b)}
               <li class="flex flex-wrap items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] px-3 py-2">
-                <div class="flex items-center gap-2">
-                  <span class="font-bold"><bdi dir="ltr">{b.name}</bdi></span>
-                  <span class="rounded-[4px] border px-1.5 py-0.5 text-[10px] font-semibold {badge.cls}">
-                    {badge.label}
-                  </span>
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span class="font-bold"><bdi dir="ltr">{b.name}</bdi></span>
+                    <span class="rounded-[4px] border px-1.5 py-0.5 text-[10px] font-semibold {badge.cls}">
+                      {badge.label}
+                    </span>
+                  </div>
+                  {#if b.status === 'needs_repair' && b.message}
+                    <p class="mt-0.5 text-[10.5px] text-[var(--hmdm-warning)]">
+                      <bdi dir="ltr">{b.message}</bdi>
+                    </p>
+                  {/if}
                 </div>
-                {#if b.status !== 'ok'}
+                {#if b.status !== 'healthy' && b.status !== 'ok'}
                   <button
                     type="button"
                     disabled={repairingId === b.id}
@@ -1075,6 +1104,33 @@
             <code class="block rounded bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-[10.5px] text-[var(--hmdm-text-muted)]">
               <bdi dir="ltr">%LOCALAPPDATA%\Programs\HMDM\extension\</bdi>
             </code>
+            <div class="space-y-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="text-[10.5px] font-bold text-[var(--hmdm-text-muted)]">
+                  {lang === 'ar' ? 'معرّف إضافة Edge الرسمي (CRX ID)' : 'Official Edge Store CRX ID'}
+                </span>
+                <code class="select-all rounded bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--hmdm-accent)]">
+                  <bdi dir="ltr">{EDGE_STORE_EXT_ID}</bdi>
+                </code>
+              </div>
+              <div class="flex flex-wrap items-center gap-2 border-t border-[var(--hmdm-border-subtle)] pt-2">
+                <input
+                  type="text"
+                  dir="ltr"
+                  bind:value={customExtId}
+                  placeholder={lang === 'ar' ? 'أضف Extension ID (32 حرف a–p أو chrome-extension://...)' : 'Link custom Extension ID (32 chars a–p or chrome-extension://...)'}
+                  class="min-w-0 flex-1 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1 font-mono text-[10.5px] text-[var(--hmdm-text)]"
+                />
+                <button
+                  type="button"
+                  disabled={linkingCustomId || !customExtId.trim()}
+                  class="shrink-0 rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)] disabled:opacity-50"
+                  onclick={() => void handleLinkCustomExtId()}
+                >
+                  {lang === 'ar' ? 'ربط المعرّف' : 'Link ID'}
+                </button>
+              </div>
+            </div>
             <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-2.5">
               <div class="mb-1.5 flex items-center justify-between gap-2">
                 <span class="font-bold">{t.ipcHeading}</span>
