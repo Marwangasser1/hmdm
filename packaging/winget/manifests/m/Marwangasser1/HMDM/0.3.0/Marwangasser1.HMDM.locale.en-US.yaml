@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: Marwangasser1.HMDM
+PackageVersion: 0.3.0
+PackageLocale: en-US
+Publisher: Marwan Gasser
+PublisherUrl: https://github.com/Marwangasser1
+PublisherSupportUrl: https://github.com/Marwangasser1/hmdm/issues
+PrivacyUrl: https://github.com/Marwangasser1/hmdm/blob/main/PRIVACY.md
+Author: Marwan Gasser
+PackageName: HMDM
+PackageUrl: https://github.com/Marwangasser1/hmdm
+License: MIT
+LicenseUrl: https://github.com/Marwangasser1/hmdm/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Marwan Gasser and HMDM Contributors
+CopyrightUrl: https://github.com/Marwangasser1/hmdm/blob/main/LICENSE
+ShortDescription: Open-source Windows download manager with multi-segment HTTP, HLS/DASH, BitTorrent, and local-only browser integration.
+Description: |-
+  HMDM (Hany Mansi Download Manager) is a free, open-source Windows download manager built with Rust, Tauri, Svelte 5, and SQLite.
+  It combines an IDM Classic UI (Warm Daylight, Graphite Dark, and Auto themes with English LTR and Arabic RTL support) with a multi-segment HTTP engine, HLS/DASH stream capture, pure-Rust BitTorrent/Magnet support, and 100% local browser integration over Windows Native Messaging and per-user Named Pipes with zero telemetry.
+Moniker: hmdm
+Tags:
+  - download-manager
+  - downloader
+  - bittorrent
+  - hls
+  - rust
+  - tauri
+  - open-source
+  - windows
+ReleaseNotesUrl: https://github.com/Marwangasser1/hmdm/releases/tag/v0.3.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

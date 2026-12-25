@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: Marwangasser1.HMDM
+PackageVersion: 0.3.0
+InstallerLocale: en-US
+InstallerType: nullsoft
+Scope: user
+UpgradeBehavior: install
+InstallerSwitches:
+  Silent: /S
+  SilentWithProgress: /S
+ReleaseDate: 2026-12-23
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Marwangasser1/hmdm/releases/download/v0.3.0/HMDM_0.3.0_x64-setup.exe
+    InstallerSha256: DF57F6FB7E3CF363E63E8058DBB19AEF8F668F3689D07CBADF3BC7EDD98A39A1
+ManifestType: installer
+ManifestVersion: 1.6.0
