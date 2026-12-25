@@ -401,17 +401,38 @@ static SHARED_DEFAULT_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> =
     std::sync::OnceLock::new();
 const DEFAULT_SHARED_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpClientOptions {
+    pub connect_timeout: std::time::Duration,
+    pub proxy: Option<crate::proxy::ProxyConfig>,
+    pub enable_http2: bool,
+}
+
+impl Default for HttpClientOptions {
+    fn default() -> Self {
+        Self {
+            connect_timeout: DEFAULT_SHARED_CONNECT_TIMEOUT,
+            proxy: None,
+            enable_http2: false,
+        }
+    }
+}
+
 fn build_fresh_platform_http_client(
-    connect_timeout: std::time::Duration,
+    opts: &HttpClientOptions,
 ) -> Result<reqwest::Client, ToolError> {
     // ADR-002 locks pure-Rust `ring` crypto (instead of `aws-lc-rs`) to avoid CMake/NASM build friction on Windows.
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| ToolError::Http(format!("TLS setup failed: {e}")))?
         .with_platform_verifier()
         .with_no_client_auth();
+
+    if opts.enable_http2 {
+        tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    }
 
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
@@ -428,30 +449,68 @@ fn build_fresh_platform_http_client(
         attempt.follow()
     });
 
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .use_preconfigured_tls(tls)
-        .http1_only()
         .pool_idle_timeout(std::time::Duration::from_secs(90))
         .pool_max_idle_per_host(32)
         .redirect(redirect_policy)
-        .connect_timeout(connect_timeout)
-        .user_agent(concat!("HMDM/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(opts.connect_timeout)
+        .user_agent(concat!("HMDM/", env!("CARGO_PKG_VERSION")));
+
+    if opts.enable_http2 {
+        builder = builder
+            .http2_adaptive_window(true)
+            .http2_keep_alive_while_idle(true);
+    } else {
+        builder = builder.http1_only();
+    }
+
+    if let Some(ref proxy_cfg) = opts.proxy {
+        match proxy_cfg.mode {
+            crate::proxy::ProxyMode::Direct => {
+                builder = builder.no_proxy();
+            }
+            crate::proxy::ProxyMode::System => {}
+            crate::proxy::ProxyMode::Manual => {
+                if let Some(proxy) = crate::proxy::to_reqwest_proxy(proxy_cfg)
+                    .map_err(|e| ToolError::Http(format!("proxy configuration failed: {e}")))?
+                {
+                    builder = builder.proxy(proxy);
+                }
+            }
+        }
+    }
+
+    builder
         .build()
         .map_err(|e| ToolError::Http(format!("HTTP client init failed: {e}")))
+}
+
+pub fn build_platform_http_client_with_options(
+    opts: &HttpClientOptions,
+) -> Result<reqwest::Client, ToolError> {
+    if opts.connect_timeout == DEFAULT_SHARED_CONNECT_TIMEOUT
+        && opts.proxy.is_none()
+        && !opts.enable_http2
+    {
+        if let Some(client) = SHARED_DEFAULT_HTTP_CLIENT.get() {
+            return Ok(client.clone());
+        }
+        let client = build_fresh_platform_http_client(opts)?;
+        let _ = SHARED_DEFAULT_HTTP_CLIENT.set(client.clone());
+        return Ok(client);
+    }
+    build_fresh_platform_http_client(opts)
 }
 
 pub fn build_platform_http_client_with_connect_timeout(
     connect_timeout: std::time::Duration,
 ) -> Result<reqwest::Client, ToolError> {
-    if connect_timeout == DEFAULT_SHARED_CONNECT_TIMEOUT {
-        if let Some(client) = SHARED_DEFAULT_HTTP_CLIENT.get() {
-            return Ok(client.clone());
-        }
-        let client = build_fresh_platform_http_client(connect_timeout)?;
-        let _ = SHARED_DEFAULT_HTTP_CLIENT.set(client.clone());
-        return Ok(client);
-    }
-    build_fresh_platform_http_client(connect_timeout)
+    build_platform_http_client_with_options(&HttpClientOptions {
+        connect_timeout,
+        proxy: None,
+        enable_http2: false,
+    })
 }
 
 fn validate_tool_download_url(

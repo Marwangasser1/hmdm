@@ -12,6 +12,7 @@ pub mod mp4_check;
 pub mod pipe;
 pub mod power;
 pub mod preflight;
+pub mod proxy;
 pub mod router;
 pub mod sanitize;
 pub mod scheduler;

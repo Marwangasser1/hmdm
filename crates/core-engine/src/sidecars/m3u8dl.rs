@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use tokio::process::Child;
 
 use crate::job_object::{spawn_isolated_tokio, JobObjectGuard};
+use crate::proxy::{n_m3u8dl_proxy_args, ProxyConfig};
 use crate::sanitize::sanitize_filename;
 use crate::security::build_sidecar_args;
 use crate::sidecars::{strip_ansi_codes, validate_http_header, SidecarError, SidecarProgress};
@@ -32,6 +33,13 @@ pub enum M3u8Event {
 }
 
 pub fn build_m3u8dl_args(spec: &M3u8JobSpec) -> Result<Vec<String>, SidecarError> {
+    build_m3u8dl_args_with_proxy(spec, None)
+}
+
+pub fn build_m3u8dl_args_with_proxy(
+    spec: &M3u8JobSpec,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Vec<String>, SidecarError> {
     let clean_name = sanitize_filename(&spec.save_name);
     let mut flags: Vec<String> = vec![
         "--save-dir".to_string(),
@@ -67,6 +75,10 @@ pub fn build_m3u8dl_args(spec: &M3u8JobSpec) -> Result<Vec<String>, SidecarError
         let (clean_k, clean_v) = validate_http_header(k, v)?;
         flags.push("-H".to_string());
         flags.push(format!("{clean_k}: {clean_v}"));
+    }
+
+    if let Some(proxy_cfg) = proxy {
+        flags.extend(n_m3u8dl_proxy_args(proxy_cfg)?);
     }
 
     let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
@@ -194,6 +206,14 @@ pub fn spawn_m3u8dl(
     spec: &M3u8JobSpec,
     exe_path: &Path,
 ) -> Result<(JobObjectGuard, Child), SidecarError> {
+    spawn_m3u8dl_with_proxy(spec, exe_path, None)
+}
+
+pub fn spawn_m3u8dl_with_proxy(
+    spec: &M3u8JobSpec,
+    exe_path: &Path,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(JobObjectGuard, Child), SidecarError> {
     if !exe_path.is_file() {
         return Err(SidecarError::MissingBinary(exe_path.display().to_string()));
     }
@@ -202,7 +222,7 @@ pub fn spawn_m3u8dl(
             spec.ffmpeg_path.display().to_string(),
         ));
     }
-    let args = build_m3u8dl_args(spec)?;
+    let args = build_m3u8dl_args_with_proxy(spec, proxy)?;
     Ok(spawn_isolated_tokio(
         exe_path,
         &args,

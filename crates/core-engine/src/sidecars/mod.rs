@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::job_object::JobError;
+use crate::proxy::ProxyError;
 use crate::security::SecurityError;
 use crate::tools::ToolError;
 
@@ -23,6 +24,8 @@ pub struct SidecarProgress {
 pub enum SidecarError {
     #[error("Security check failed: {0}")]
     Security(#[from] SecurityError),
+    #[error("Proxy configuration failed: {0}")]
+    Proxy(#[from] ProxyError),
     #[error("Job Object error: {0}")]
     Job(#[from] JobError),
     #[error("Tool verification failed: {0}")]
