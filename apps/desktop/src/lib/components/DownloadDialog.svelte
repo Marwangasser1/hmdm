@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { FORMAT_GROUPS, type FormatPresetId } from '../formats';
   import type { Lang, UiDictionary } from '../i18n';
+  import ZipPreviewModal from './ZipPreviewModal.svelte';
   import {
     formatBytes,
     formatDuration,
@@ -82,11 +83,35 @@
   let submitting = $state(false);
   let localError = $state<string | null>(null);
   let lastProbedUrl = '';
+  let showZipPreview = $state(false);
 
   function isTorrentSource(raw: string): boolean {
     const trimmed = raw.trim().toLowerCase();
     return trimmed.startsWith('magnet:?') || trimmed.endsWith('.torrent');
   }
+
+  function isHttpUrl(raw: string): boolean {
+    const lower = raw.trim().toLowerCase();
+    return lower.startsWith('http://') || lower.startsWith('https://');
+  }
+
+  function urlPathEndsWithZip(raw: string): boolean {
+    const trimmed = raw.trim();
+    if (!isHttpUrl(trimmed)) return false;
+    const withoutFragment = trimmed.split('#', 1)[0];
+    const withoutQuery = withoutFragment.split('?', 1)[0];
+    return withoutQuery.toLowerCase().endsWith('.zip');
+  }
+
+  let canPreviewZip = $derived.by(() => {
+    const trimmed = urlInput.trim();
+    if (!isHttpUrl(trimmed)) return false;
+    if (urlPathEndsWithZip(trimmed)) return true;
+    const probedName = probeResult?.suggested_filename?.trim().toLowerCase() ?? '';
+    if (probedName.endsWith('.zip')) return true;
+    const typedName = filenameInput.trim().toLowerCase();
+    return typedName.endsWith('.zip');
+  });
 
   let isTorrentMode = $derived(
     Boolean(torrentInfo) || probeResult?.route === 'torrent' || isTorrentSource(urlInput)
@@ -501,6 +526,15 @@
           >
             {t.dlgProbeBtn}
           </button>
+          {#if canPreviewZip}
+            <button
+              type="button"
+              class="shrink-0 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-accent)] bg-[var(--hmdm-accent-soft)] px-3 py-1.5 font-semibold text-[var(--hmdm-accent)] transition hover:bg-[var(--hmdm-accent)] hover:text-[var(--hmdm-accent-text)]"
+              onclick={() => (showZipPreview = true)}
+            >
+              {t.dlgPreviewZipBtn}
+            </button>
+          {/if}
         </div>
       </div>
 
@@ -864,3 +898,12 @@
     </div>
   </div>
 </div>
+
+{#if showZipPreview}
+  <ZipPreviewModal
+    url={urlInput.trim()}
+    initialSaveDir={saveDir.trim() || defaultSaveDir}
+    {t}
+    onClose={() => (showZipPreview = false)}
+  />
+{/if}

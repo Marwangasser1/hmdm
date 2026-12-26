@@ -91,6 +91,10 @@ use core_engine::visual_nsfw::{
     ensure_visual_nsfw_assets_installed, inspect_visual_nsfw_status, is_scannable_image_path,
     is_visual_nsfw_filter_enabled, scan_image_file_if_ready, VisualNsfwStatus, VisualScanOutcome,
 };
+use core_engine::zip_preview::{
+    download_remote_zip_entry_with_options, preview_remote_zip_with_options,
+    sanitize_zip_entry_path, ZipPreviewEntry, ZipPreviewResult,
+};
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -3228,6 +3232,358 @@ async fn crawl_site_links(
             enforce_content_safety(&link.url, Some(root), None, Some(&link.filename)).is_ok()
         })
         .collect())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ZipSelectiveExtractReport {
+    pub extracted_count: usize,
+    pub failed_count: usize,
+    pub saved_paths: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+fn derive_zip_archive_stem(url: &str) -> String {
+    let raw_seg = validate_download_url(url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
+                .map(decode_percent_value)
+        })
+        .unwrap_or_default();
+
+    let trimmed = raw_seg.trim();
+    let without_ext = if trimmed.len() > 4
+        && trimmed.is_char_boundary(trimmed.len() - 4)
+        && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".zip")
+    {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+
+    let stem = sanitize_filename(without_ext);
+    if stem.is_empty() || stem == "." || stem == ".." {
+        "zip_archive".to_string()
+    } else {
+        stem
+    }
+}
+
+fn resolve_zip_entry_destination_path(
+    archive_root: &Path,
+    entry: &ZipPreviewEntry,
+) -> Result<PathBuf, String> {
+    if entry.is_dir {
+        return Err(format!("ZIP entry '{}' is a directory", entry.raw_name));
+    }
+    if entry.is_encrypted {
+        return Err(format!(
+            "Encrypted ZIP entry '{}' is not supported",
+            entry.raw_name
+        ));
+    }
+
+    // Defense-in-depth validation on both raw_name and safe_relative_path against Zip Slip.
+    sanitize_zip_entry_path(&entry.raw_name).map_err(|e| e.to_string())?;
+    let safe_rel = sanitize_zip_entry_path(&entry.safe_relative_path).map_err(|e| e.to_string())?;
+
+    // Reject masquerading executables (including Bidi-override spoofs in raw_name).
+    let raw_decision = check_masquerading_filename(&entry.raw_name);
+    if raw_decision.blocked {
+        return Err(format_safety_decision_error(&raw_decision));
+    }
+
+    let segments: Vec<&str> = safe_rel.split('/').filter(|s| !s.is_empty()).collect();
+    let (leaf, parent_dirs) = segments
+        .split_last()
+        .ok_or_else(|| format!("Invalid empty ZIP entry path '{}'", entry.raw_name))?;
+
+    let leaf_decision = check_masquerading_filename(leaf);
+    if leaf_decision.blocked {
+        return Err(format_safety_decision_error(&leaf_decision));
+    }
+
+    let mut current_dir = archive_root.to_path_buf();
+    for dir_seg in parent_dirs {
+        current_dir = build_safe_output_path(&current_dir, dir_seg).map_err(|e| e.to_string())?;
+    }
+
+    let safe_target = build_safe_output_path(&current_dir, leaf).map_err(|e| e.to_string())?;
+    let unique_path = resolve_unique_final_path(&safe_target);
+
+    if !unique_path.starts_with(archive_root) {
+        return Err(format!(
+            "Unsafe ZIP entry path '{}' escaped destination folder",
+            entry.raw_name
+        ));
+    }
+
+    Ok(unique_path)
+}
+
+#[tauri::command]
+async fn preview_remote_zip(
+    state: tauri::State<'_, AppState>,
+    url: String,
+    headers: Option<BTreeMap<String, String>>,
+) -> Result<ZipPreviewResult, String> {
+    let trimmed = url.trim().to_string();
+    let headers_map = headers.unwrap_or_default();
+    let referer = header_referer(&headers_map);
+    enforce_content_safety(&trimmed, None, referer, None)?;
+
+    let client_opts = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        read_active_http_client_options(&db)
+    };
+
+    preview_remote_zip_with_options(&trimmed, &headers_map, false, &client_opts)
+        .await
+        .map_err(|e| redact_proxy_secrets(&e.to_string(), client_opts.proxy.as_ref()))
+}
+
+#[tauri::command]
+async fn download_remote_zip_entries(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    url: String,
+    entry_indices: Vec<usize>,
+    save_dir: Option<String>,
+    headers: Option<BTreeMap<String, String>>,
+) -> Result<ZipSelectiveExtractReport, String> {
+    let trimmed = url.trim().to_string();
+    let headers_map = headers.unwrap_or_default();
+    let referer = header_referer(&headers_map).map(str::to_string);
+    enforce_content_safety(&trimmed, None, referer.as_deref(), None)?;
+
+    if entry_indices.is_empty() {
+        return Err("No ZIP entries selected for extraction.".to_string());
+    }
+
+    let (client_opts, effective_base_dir, visual_nsfw_enabled, av_enabled) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let opts = read_active_http_client_options(&db);
+        let base_dir = match save_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => resolve_effective_download_dir(&db, Some("compressed")),
+        };
+        (
+            opts,
+            base_dir,
+            is_visual_nsfw_filter_enabled(&db),
+            is_av_scan_enabled(&db),
+        )
+    };
+
+    let preview = preview_remote_zip_with_options(&trimmed, &headers_map, false, &client_opts)
+        .await
+        .map_err(|e| redact_proxy_secrets(&e.to_string(), client_opts.proxy.as_ref()))?;
+
+    enforce_content_safety(&preview.url, None, referer.as_deref(), None)?;
+
+    let archive_stem = derive_zip_archive_stem(&preview.url);
+    let archive_root =
+        build_safe_output_path(&effective_base_dir, &archive_stem).map_err(|e| e.to_string())?;
+
+    let mut seen_indices = HashSet::new();
+    let unique_indices: Vec<usize> = entry_indices
+        .into_iter()
+        .filter(|idx| seen_indices.insert(*idx))
+        .collect();
+
+    let mut report = ZipSelectiveExtractReport {
+        extracted_count: 0,
+        failed_count: 0,
+        saved_paths: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    for idx in unique_indices {
+        let Some(entry) = preview.entries.iter().find(|e| e.index == idx) else {
+            report.failed_count += 1;
+            report
+                .errors
+                .push(format!("ZIP entry index {idx} not found in archive."));
+            continue;
+        };
+
+        if entry.is_dir || entry.is_encrypted {
+            continue;
+        }
+
+        if let Err(err) = enforce_content_safety(
+            &preview.url,
+            None,
+            referer.as_deref(),
+            Some(&entry.safe_relative_path),
+        ) {
+            report.failed_count += 1;
+            report
+                .errors
+                .push(format!("{}: {err}", entry.safe_relative_path));
+            continue;
+        }
+
+        let dest_path = match resolve_zip_entry_destination_path(&archive_root, entry) {
+            Ok(p) => p,
+            Err(err) => {
+                report.failed_count += 1;
+                report
+                    .errors
+                    .push(format!("{}: {err}", entry.safe_relative_path));
+                continue;
+            }
+        };
+
+        let written_bytes = match download_remote_zip_entry_with_options(
+            &preview.url,
+            &headers_map,
+            entry,
+            &dest_path,
+            referer.as_deref(),
+            false,
+            &client_opts,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                report.failed_count += 1;
+                let clean = redact_proxy_secrets(&err.to_string(), client_opts.proxy.as_ref());
+                report
+                    .errors
+                    .push(format!("{}: {clean}", entry.safe_relative_path));
+                continue;
+            }
+        };
+
+        if visual_nsfw_enabled && is_scannable_image_path(&dest_path) {
+            if let Some(tools_base_dir) = default_tools_base_dir() {
+                let scan_path = dest_path.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    scan_image_file_if_ready(&scan_path, &tools_base_dir)
+                })
+                .await
+                .ok();
+                if let Some(VisualScanOutcome::BlockedNsfw {
+                    message_ar,
+                    message_en,
+                    ..
+                }) = outcome
+                {
+                    let _ = std::fs::remove_file(&dest_path);
+                    let bilingual_msg = format!("{message_en} | {message_ar}");
+                    report.failed_count += 1;
+                    report
+                        .errors
+                        .push(format!("{}: {bilingual_msg}", entry.safe_relative_path));
+                    continue;
+                }
+            }
+        }
+
+        let final_name = dest_path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| sanitize_filename(&entry.safe_relative_path));
+        let total_i64 = i64::try_from(written_bytes).unwrap_or(i64::MAX);
+        let category_id = infer_category_id(&final_name).or_else(|| Some("compressed".to_string()));
+        let saved_str = dest_path.display().to_string();
+
+        let inserted_id = match state.db.lock() {
+            Ok(db) => match db.insert_download(&NewDownload {
+                url: preview.url.clone(),
+                final_url: Some(preview.url.clone()),
+                page_url: referer.clone(),
+                source_kind: DownloadSourceKind::Direct,
+                title: Some(entry.safe_relative_path.clone()),
+                filename: final_name,
+                save_path: saved_str.clone(),
+                category_id,
+                queue_id: Some("main".to_string()),
+                priority: 0,
+                total_bytes: Some(total_i64),
+                expected_size_estimated: false,
+                etag: None,
+                last_modified: None,
+                supports_range: true,
+                format_preset: None,
+                format_selector: None,
+                headers_json: None,
+                ..Default::default()
+            }) {
+                Ok(dl_id) => {
+                    let _ = db.update_download_progress_direct(dl_id, total_i64, Some(total_i64));
+                    let _ = db.update_download_status(dl_id, DownloadStatus::Completed, None, None);
+                    if av_enabled {
+                        let _ = db.update_av_scan_result(dl_id, "pending", None);
+                        let _ = app.emit(
+                            "hmdm://av-scan-updated",
+                            AvScanUpdatedPayload {
+                                download_id: dl_id,
+                                status: "pending".to_string(),
+                                detail: None,
+                            },
+                        );
+                    }
+                    Some(dl_id)
+                }
+                Err(e) => {
+                    report.errors.push(format!(
+                        "{}: saved on disk, DB record error: {}",
+                        entry.safe_relative_path,
+                        redact_proxy_secrets(&e.to_string(), client_opts.proxy.as_ref())
+                    ));
+                    None
+                }
+            },
+            Err(e) => {
+                report.errors.push(format!(
+                    "{}: saved on disk, DB lock error: {}",
+                    entry.safe_relative_path,
+                    redact_proxy_secrets(&e.to_string(), client_opts.proxy.as_ref())
+                ));
+                None
+            }
+        };
+
+        if let Some(dl_id) = inserted_id {
+            let _ = app.emit("hmdm://downloads-changed", dl_id);
+            if av_enabled {
+                let scan_app = app.clone();
+                let scan_db = Arc::clone(&state.db);
+                let scan_path = dest_path.clone();
+                tauri::async_runtime::spawn(async move {
+                    let res = scan_file_with_defender(&scan_path).await;
+                    let (status_str, detail) = match res {
+                        AvScanOutcome::Clean => ("clean", None),
+                        AvScanOutcome::ThreatDetected { detail } => {
+                            ("threat_detected", Some(detail))
+                        }
+                        AvScanOutcome::Skipped { reason } => ("skipped", Some(reason)),
+                        AvScanOutcome::Error { detail } => ("error", Some(detail)),
+                    };
+                    if let Ok(guard) = scan_db.lock() {
+                        let _ = guard.update_av_scan_result(dl_id, status_str, detail.as_deref());
+                    }
+                    let _ = scan_app.emit(
+                        "hmdm://av-scan-updated",
+                        AvScanUpdatedPayload {
+                            download_id: dl_id,
+                            status: status_str.to_string(),
+                            detail,
+                        },
+                    );
+                });
+            }
+        }
+
+        report.extracted_count += 1;
+        report.saved_paths.push(saved_str);
+    }
+
+    Ok(report)
 }
 
 #[tauri::command]
@@ -6407,6 +6763,8 @@ pub fn run() {
             smart_probe_batch,
             enqueue_batch_downloads,
             crawl_site_links,
+            preview_remote_zip,
+            download_remote_zip_entries,
             get_visual_nsfw_status,
             install_visual_nsfw_model,
             take_pending_page_links,
@@ -7426,5 +7784,150 @@ mod tests {
                 fail_res.message
             );
         });
+    }
+
+    fn make_zip_entry(
+        raw_name: &str,
+        safe_relative_path: &str,
+        is_dir: bool,
+        is_encrypted: bool,
+    ) -> ZipPreviewEntry {
+        ZipPreviewEntry {
+            index: 0,
+            raw_name: raw_name.to_string(),
+            safe_relative_path: safe_relative_path.to_string(),
+            compressed_size: 128,
+            uncompressed_size: 256,
+            compression_method: 8,
+            crc32: 0x1234_5678,
+            local_header_offset: 0,
+            is_dir,
+            is_encrypted,
+        }
+    }
+
+    #[test]
+    fn test_derive_zip_archive_stem_sanitizes_and_handles_unicode() {
+        assert_eq!(
+            derive_zip_archive_stem("https://example.com/files/release-v1.zip?token=abc"),
+            "release-v1"
+        );
+        assert_eq!(
+            derive_zip_archive_stem("https://example.com/files/My%20Archive.ZIP#section"),
+            "My Archive"
+        );
+        assert_eq!(
+            derive_zip_archive_stem("https://example.com/files/CON.zip"),
+            "_CON"
+        );
+        // Multi-byte UTF-8 filename ending without `.zip` must never panic on char boundary checks
+        assert_eq!(
+            derive_zip_archive_stem("https://example.com/files/%D9%85%D9%84%D9%81"),
+            "ملف"
+        );
+        assert_eq!(derive_zip_archive_stem("https://example.com/"), "download");
+    }
+
+    #[test]
+    fn test_resolve_zip_entry_destination_nested_sanitization_and_collision() {
+        let base = std::env::temp_dir().join(format!("hmdm_zip_nested_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let archive_root = base.join("bundle");
+        std::fs::create_dir_all(&archive_root).expect("mkdir archive_root");
+
+        // 1) Nested relative subdirectories resolve cleanly inside archive_root
+        let nested = make_zip_entry("docs/2026/report.pdf", "docs/2026/report.pdf", false, false);
+        let dest = resolve_zip_entry_destination_path(&archive_root, &nested)
+            .expect("nested entry should resolve cleanly");
+        assert!(dest.starts_with(&archive_root));
+        assert_eq!(
+            dest,
+            archive_root.join("docs").join("2026").join("report.pdf")
+        );
+
+        // 2) Collision appends unique suffix via resolve_unique_final_path
+        std::fs::create_dir_all(dest.parent().expect("parent")).expect("mkdir parent");
+        std::fs::write(&dest, b"existing").expect("write existing");
+        let dest2 = resolve_zip_entry_destination_path(&archive_root, &nested)
+            .expect("collision should resolve uniquely");
+        assert_ne!(dest2, dest);
+        assert!(dest2.starts_with(&archive_root));
+        assert!(dest2
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains("(1)") && n.ends_with(".pdf")));
+
+        // 3) Reserved Windows segment names and invalid characters are sanitized safely
+        let reserved = make_zip_entry(
+            "CON/notes:final?.txt",
+            "_CON/notes_final_.txt",
+            false,
+            false,
+        );
+        let dest_reserved = resolve_zip_entry_destination_path(&archive_root, &reserved)
+            .expect("reserved segment should be sanitized");
+        assert!(dest_reserved.starts_with(&archive_root));
+        assert_eq!(
+            dest_reserved,
+            archive_root.join("_CON").join("notes_final_.txt")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_resolve_zip_entry_destination_rejects_zip_slip_and_masquerading() {
+        let base = std::env::temp_dir().join(format!("hmdm_zip_reject_{}", std::process::id()));
+        let archive_root = base.join("bundle");
+
+        // Zip Slip traversal
+        let slip = make_zip_entry("../../evil.txt", "../../evil.txt", false, false);
+        assert!(
+            resolve_zip_entry_destination_path(&archive_root, &slip).is_err(),
+            "traversal path must be rejected"
+        );
+
+        // Windows drive prefix
+        let drive = make_zip_entry(r"C:\Windows\evil.txt", r"C:\Windows\evil.txt", false, false);
+        assert!(
+            resolve_zip_entry_destination_path(&archive_root, &drive).is_err(),
+            "drive-prefixed path must be rejected"
+        );
+
+        // Absolute path
+        let abs = make_zip_entry("/etc/passwd", "/etc/passwd", false, false);
+        assert!(
+            resolve_zip_entry_destination_path(&archive_root, &abs).is_err(),
+            "absolute path must be rejected"
+        );
+
+        // Deceptive double-extension masquerading executable
+        let masq = make_zip_entry("clips/video.mp4.exe", "clips/video.mp4.exe", false, false);
+        let masq_err = resolve_zip_entry_destination_path(&archive_root, &masq)
+            .expect_err("masquerading executable must be rejected");
+        assert!(
+            masq_err.contains("Content Safety Shield") || masq_err.contains("درع الأمان"),
+            "expected Content Safety Shield error, got: {masq_err}"
+        );
+
+        // Bidi-override spoofing in raw_name even when safe_relative_path stripped bidi char
+        let bidi = make_zip_entry(
+            "reports/invoice_\u{202E}fdp.exe",
+            "reports/invoice_fdp.exe",
+            false,
+            false,
+        );
+        let bidi_err = resolve_zip_entry_destination_path(&archive_root, &bidi)
+            .expect_err("bidi-override executable must be rejected");
+        assert!(
+            bidi_err.contains("Content Safety Shield") || bidi_err.contains("درع الأمان"),
+            "expected Content Safety Shield error for bidi spoof, got: {bidi_err}"
+        );
+
+        // Directory & encrypted entries rejected
+        let dir_entry = make_zip_entry("folder/", "folder", true, false);
+        assert!(resolve_zip_entry_destination_path(&archive_root, &dir_entry).is_err());
+        let enc_entry = make_zip_entry("secret.txt", "secret.txt", false, true);
+        assert!(resolve_zip_entry_destination_path(&archive_root, &enc_entry).is_err());
     }
 }

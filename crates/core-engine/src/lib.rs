@@ -23,3 +23,4 @@ pub mod sidecars;
 pub mod tools;
 pub mod torrent;
 pub mod visual_nsfw;
+pub mod zip_preview;

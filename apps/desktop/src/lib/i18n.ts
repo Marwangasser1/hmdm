@@ -474,6 +474,36 @@ export interface UiDictionary {
   mediaDoneMsg: string;
   mediaOpenOutputBtn: string;
   mediaFailedMsg: string;
+  // Remote ZIP Preview Modal
+  dlgPreviewZipBtn: string;
+  zipPreviewTitle: string;
+  zipArchiveUrlLabel: string;
+  zipTotalSizeLabel: string;
+  zipFetchedSizeLabel: string;
+  zipTotalEntriesLabel: string;
+  zipSavedBandwidthBadge: string;
+  zipLoadingMsg: string;
+  zipRetryBtn: string;
+  zipSearchPlaceholder: string;
+  zipSelectAllBtn: string;
+  zipSelectNoneBtn: string;
+  zipColPath: string;
+  zipColUncompressed: string;
+  zipColCompressed: string;
+  zipBadgeEncrypted: string;
+  zipBadgeDirectory: string;
+  zipEmptyFilter: string;
+  zipEmptyArchive: string;
+  zipSaveToLabel: string;
+  zipDownloadSelectedBtn: string;
+  zipFilesUnit: string;
+  zipFileUnitSingular: string;
+  zipExtractingMsg: string;
+  zipExtractDonePrefix: string;
+  zipExtractFailedSuffix: string;
+  zipOpenFolderBtn: string;
+  zipCloseBtn: string;
+  zipSelectionEmptyError: string;
 }
 
 export const DICTIONARY: Record<Lang, UiDictionary> = {
@@ -956,6 +986,35 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     mediaDoneMsg: 'Finished successfully!',
     mediaOpenOutputBtn: 'Open Output Folder',
     mediaFailedMsg: 'Processing failed:',
+    dlgPreviewZipBtn: 'Preview ZIP Contents',
+    zipPreviewTitle: 'ZIP Archive Preview',
+    zipArchiveUrlLabel: 'Archive URL',
+    zipTotalSizeLabel: 'Archive Size',
+    zipFetchedSizeLabel: 'Fetched for Preview',
+    zipTotalEntriesLabel: 'Entries',
+    zipSavedBandwidthBadge: 'Range Preview',
+    zipLoadingMsg: 'Reading remote ZIP Central Directory...',
+    zipRetryBtn: 'Retry',
+    zipSearchPlaceholder: 'Filter files by name or path...',
+    zipSelectAllBtn: 'Select All',
+    zipSelectNoneBtn: 'Select None',
+    zipColPath: 'File Path',
+    zipColUncompressed: 'Uncompressed',
+    zipColCompressed: 'Compressed',
+    zipBadgeEncrypted: 'Encrypted',
+    zipBadgeDirectory: 'Directory',
+    zipEmptyFilter: 'No entries match your filter.',
+    zipEmptyArchive: 'This ZIP archive has no entries.',
+    zipSaveToLabel: 'Extract To Folder',
+    zipDownloadSelectedBtn: 'Download Selected',
+    zipFilesUnit: 'files',
+    zipFileUnitSingular: 'file',
+    zipExtractingMsg: 'Extracting selected files via HTTP Range...',
+    zipExtractDonePrefix: 'Extracted',
+    zipExtractFailedSuffix: 'failed',
+    zipOpenFolderBtn: 'Open Folder',
+    zipCloseBtn: 'Close',
+    zipSelectionEmptyError: 'Select at least one non-encrypted file to download.',
   },
   ar: {
     subtitle: 'هاني منسي داونلود مانجر',
@@ -1436,5 +1495,34 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     mediaDoneMsg: 'تمت المعالجة بنجاح!',
     mediaOpenOutputBtn: 'فتح مجلد الملف الناتج',
     mediaFailedMsg: 'فشلت المعالجة:',
+    dlgPreviewZipBtn: 'معاينة محتويات ملف ZIP',
+    zipPreviewTitle: 'معاينة محتويات ملف ZIP',
+    zipArchiveUrlLabel: 'رابط الأرشيف',
+    zipTotalSizeLabel: 'حجم الأرشيف الكلي',
+    zipFetchedSizeLabel: 'المُحمّل للمعاينة فقط',
+    zipTotalEntriesLabel: 'عدد العناصر',
+    zipSavedBandwidthBadge: 'معاينة عبر HTTP Range',
+    zipLoadingMsg: 'جاري قراءة فهرس ملف ZIP عن بُعد...',
+    zipRetryBtn: 'إعادة المحاولة',
+    zipSearchPlaceholder: 'ابحث في الملفات بالاسم أو المسار...',
+    zipSelectAllBtn: 'تحديد الكل',
+    zipSelectNoneBtn: 'إلغاء التحديد',
+    zipColPath: 'مسار الملف',
+    zipColUncompressed: 'الحجم الأصلي',
+    zipColCompressed: 'المضغوط',
+    zipBadgeEncrypted: 'مشفّر',
+    zipBadgeDirectory: 'مجلد',
+    zipEmptyFilter: 'لا توجد ملفات مطابقة للبحث.',
+    zipEmptyArchive: 'هذا الأرشيف لا يحتوي على ملفات.',
+    zipSaveToLabel: 'مجلد الاستخراج',
+    zipDownloadSelectedBtn: 'تحميل المحدد',
+    zipFilesUnit: 'ملفات',
+    zipFileUnitSingular: 'ملف',
+    zipExtractingMsg: 'جاري استخراج الملفات المحددة عبر HTTP Range...',
+    zipExtractDonePrefix: 'تم استخراج',
+    zipExtractFailedSuffix: 'فشل',
+    zipOpenFolderBtn: 'فتح المجلد',
+    zipCloseBtn: 'إغلاق',
+    zipSelectionEmptyError: 'اختر ملفًا واحدًا غير مشفّر على الأقل للتحميل.',
   },
 };
