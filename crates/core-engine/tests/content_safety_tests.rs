@@ -2,9 +2,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use core_engine::content_safety::{
-    check_html_adult_metadata, check_redirect_chain_safety, check_url_safety,
-    check_yt_dlp_age_limit, domain_hash64, load_external_blocklist_if_valid, ContentSafetyError,
-    SafetyBlockReason, SafetyCategory,
+    check_html_adult_metadata, check_masquerading_filename, check_redirect_chain_safety,
+    check_url_safety, check_yt_dlp_age_limit, domain_hash64, load_external_blocklist_if_valid,
+    ContentSafetyError, SafetyBlockReason, SafetyCategory,
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -26,6 +26,32 @@ fn build_test_hmsb(adult_hashes: &[u64], gambling_hashes: &[u64]) -> Vec<u8> {
         out.extend_from_slice(&h.to_le_bytes());
     }
     for h in gambling_hashes {
+        out.extend_from_slice(&h.to_le_bytes());
+    }
+    out
+}
+
+fn build_test_hmsb_v2(
+    adult_hashes: &[u64],
+    gambling_hashes: &[u64],
+    malware_hashes: &[u64],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        20 + (adult_hashes.len() + gambling_hashes.len() + malware_hashes.len()) * 8,
+    );
+    out.extend_from_slice(b"HMSB");
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(adult_hashes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(gambling_hashes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(malware_hashes.len() as u32).to_le_bytes());
+    for h in adult_hashes {
+        out.extend_from_slice(&h.to_le_bytes());
+    }
+    for h in gambling_hashes {
+        out.extend_from_slice(&h.to_le_bytes());
+    }
+    for h in malware_hashes {
         out.extend_from_slice(&h.to_le_bytes());
     }
     out
@@ -381,14 +407,226 @@ fn loads_verified_external_blocklist_and_rejects_tampered_or_malformed_files() {
         ContentSafetyError::MalformedBlocklist(_)
     ));
 
-    // 6. Real seeded data/safety_hashes.bin is valid HMSB v1 with non-trivial entries
+    // 6. Valid HMSB v2 binary with adult, gambling, and malware sections
+    let mut malware = vec![
+        domain_hash64("dropper.invalid"),
+        domain_hash64("phish.invalid"),
+    ];
+    malware.sort_unstable();
+    let v2_bytes = build_test_hmsb_v2(&adult, &gambling, &malware);
+    let v2_sha = sha256_hex(&v2_bytes);
+    let v2_path = dir.path().join("valid_v2.bin");
+    fs::write(&v2_path, &v2_bytes).expect("write valid_v2.bin");
+
+    let v2_loaded = load_external_blocklist_if_valid(&v2_path, &v2_sha)
+        .expect("valid verified HMSB v2 blocklist must load");
+    assert_eq!(v2_loaded.len(), 5);
+    assert!(v2_loaded.contains(&domain_hash64("dropper.invalid")));
+    assert!(v2_loaded.contains(&domain_hash64("phish.invalid")));
+
+    // 7. Unsorted malware section in HMSB v2 rejected
+    let unsorted_v2 = build_test_hmsb_v2(&adult, &gambling, &[999, 111]);
+    let unsorted_v2_path = dir.path().join("unsorted_v2.bin");
+    fs::write(&unsorted_v2_path, &unsorted_v2).expect("write unsorted_v2.bin");
+    let unsorted_v2_err =
+        load_external_blocklist_if_valid(&unsorted_v2_path, &sha256_hex(&unsorted_v2))
+            .expect_err("unsorted malware section must be rejected");
+    assert!(matches!(
+        unsorted_v2_err,
+        ContentSafetyError::MalformedBlocklist(_)
+    ));
+
+    // 8. Real seeded data/safety_hashes.bin is valid HMSB v2 with >= 220 entries
     let repo_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/safety_hashes.bin");
     let repo_bytes = fs::read(&repo_bin).expect("read crates/core-engine/data/safety_hashes.bin");
+    assert_eq!(
+        u16::from_le_bytes([repo_bytes[4], repo_bytes[5]]),
+        2,
+        "seeded safety_hashes.bin should be HMSB v2"
+    );
     let repo_loaded = load_external_blocklist_if_valid(&repo_bin, &sha256_hex(&repo_bytes))
         .expect("seeded safety_hashes.bin must parse cleanly");
     assert!(
-        repo_loaded.len() >= 100,
-        "expected >= 100 seeded safety hashes, got {}",
+        repo_loaded.len() >= 220,
+        "expected >= 220 seeded safety hashes (120 adult + 80 gambling + malware), got {}",
         repo_loaded.len()
     );
+}
+
+#[test]
+fn blocks_malware_and_phishing_domains_without_blocking_benign_mainstream_sites() {
+    let malware_urls = [
+        "https://malware.testing.google.test/testing/malware/",
+        "https://sub.malware.testing.google.test/payload.bin",
+        "https://testsafebrowsing.appspot.com/s/phishing.html",
+        "https://phishing.testing.google.test/login",
+        "https://steamcommunnity.com/tradeoffer/new",
+        "https://coinhive.com/lib/coinhive.min.js",
+    ];
+
+    for url in malware_urls {
+        let decision = check_url_safety(url, None, None);
+        assert!(
+            decision.blocked,
+            "expected malware/phishing URL blocked: {url}"
+        );
+        assert!(
+            matches!(
+                decision.reason,
+                Some(SafetyBlockReason::BlockedDomain {
+                    category: SafetyCategory::MalwarePhishing,
+                    ..
+                })
+            ),
+            "expected MalwarePhishing BlockedDomain for {url}, got {:?}",
+            decision.reason
+        );
+        assert!(
+            decision
+                .user_message_ar
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "Arabic message required for malware block"
+        );
+        assert!(
+            decision
+                .user_message_en
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "English message required for malware block"
+        );
+    }
+
+    let via_ref = check_url_safety(
+        "https://cdn.example.net/payload.zip",
+        None,
+        Some("https://testsafebrowsing.appspot.com/s/malware.html"),
+    );
+    assert!(via_ref.blocked);
+    assert!(matches!(
+        via_ref.reason,
+        Some(SafetyBlockReason::BlockedDomain {
+            category: SafetyCategory::MalwarePhishing,
+            ..
+        })
+    ));
+
+    let benign_mainstream = [
+        "https://github.com/Marwangasser1/hmdm/releases/download/v0.3.0/HMDM_0.3.0_x64-setup.exe",
+        "https://www.google.com/search?q=rust",
+        "https://www.microsoft.com/en-us/windows",
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://discord.com/download",
+        "https://steamcommunity.com/",
+        "https://www.paypal.com/",
+        "https://www.apple.com/",
+        "https://my-app.appspot.com/index.html",
+    ];
+    for url in benign_mainstream {
+        let decision = check_url_safety(url, Some(url), None);
+        assert!(
+            !decision.blocked,
+            "benign mainstream URL must NEVER be blocked: {url} -> {:?}",
+            decision.reason
+        );
+    }
+}
+
+#[test]
+fn detects_masquerading_double_extension_executables_and_allows_legitimate_installers() {
+    let deceptive_filenames = [
+        "invoice.pdf.exe",
+        "vacation_clip.mp4.scr",
+        "PHOTO.JPG.EXE",
+        "archive.zip.bat",
+        "report.docx.lnk",
+        "track.mp3.ps1",
+        "readme.txt.vbs",
+        "movie.mkv.cmd",
+        "budget.xlsx.hta",
+        "deck.pptx.js",
+        "avatar.png.pif",
+        "disc.iso.com",
+        "clip.avi.jse",
+        "pic.webp.wsf",
+        "bundle.rar.msc",
+        "backup.7z.vbe",
+        "invoice.pdf.exe   .",
+        "movie.mp4  .scr..",
+        "photo.jpeg\u{202E}.exe",
+        "contract_\u{202E}fdp.exe",
+    ];
+
+    for name in deceptive_filenames {
+        let decision = check_masquerading_filename(name);
+        assert!(
+            decision.blocked,
+            "expected masquerading filename to be blocked: {name:?}"
+        );
+        assert!(
+            matches!(
+                decision.reason,
+                Some(SafetyBlockReason::MasqueradingExecutable { .. })
+            ),
+            "expected MasqueradingExecutable for {name:?}, got {:?}",
+            decision.reason
+        );
+        assert!(decision.user_message_ar.is_some());
+        assert!(decision.user_message_en.is_some());
+    }
+
+    let url_masquerade = check_url_safety(
+        "https://files.example.net/downloads/receipt.pdf.exe",
+        None,
+        None,
+    );
+    assert!(url_masquerade.blocked);
+    assert!(matches!(
+        url_masquerade.reason,
+        Some(SafetyBlockReason::MasqueradingExecutable { .. })
+    ));
+
+    let legitimate_filenames = [
+        "HMDM_0.3.0_x64-setup.exe",
+        "installer.msi",
+        "vcredist_x64.exe",
+        "app.bundle.min.js",
+        "document.pdf",
+        "movie.1080p.mp4",
+        "archive.tar.gz",
+        "backup.2026.01.zip",
+        "pdf.exe",
+        "تثبيت_البرنامج.exe",
+    ];
+    for name in legitimate_filenames {
+        let decision = check_masquerading_filename(name);
+        assert!(
+            !decision.blocked,
+            "legitimate filename must NOT be blocked: {name:?} -> {:?}",
+            decision.reason
+        );
+    }
+}
+
+#[test]
+fn yt_dlp_probe_json_extracts_age_limit_for_enforcement() {
+    let json_18 = r#"{
+        "title": "Age Restricted Clip",
+        "age_limit": 18,
+        "formats": []
+    }"#;
+    let info_18 = core_engine::sidecars::yt_dlp::parse_yt_dlp_probe_json(json_18)
+        .expect("parse age_limit=18 probe json");
+    assert_eq!(info_18.age_limit, Some(18));
+    assert!(check_yt_dlp_age_limit(info_18.age_limit).blocked);
+
+    let json_0 = r#"{
+        "title": "General Tutorial",
+        "age_limit": 0,
+        "formats": []
+    }"#;
+    let info_0 = core_engine::sidecars::yt_dlp::parse_yt_dlp_probe_json(json_0)
+        .expect("parse age_limit=0 probe json");
+    assert_eq!(info_0.age_limit, Some(0));
+    assert!(!check_yt_dlp_age_limit(info_0.age_limit).blocked);
 }

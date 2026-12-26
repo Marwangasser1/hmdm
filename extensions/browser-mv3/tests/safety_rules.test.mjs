@@ -192,7 +192,34 @@ test('evaluatePageSafety blocks on any unsafe signal and stays clean on normal p
   }
 });
 
+test('isBlockedSafetyHost blocks malware and phishing domains without blocking benign mainstream hosts', () => {
+  const malwareDirect = safetyRules.isBlockedSafetyHost('https://malware.testing.google.test/testing/malware/');
+  assert.equal(malwareDirect.blocked, true);
+  assert.equal(malwareDirect.category, 'malware');
+  assert.equal(malwareDirect.matchedHost, 'malware.testing.google.test');
+
+  const phishingSub = safetyRules.isBlockedSafetyHost('https://sub.testsafebrowsing.appspot.com/s/phishing.html');
+  assert.equal(phishingSub.blocked, true);
+  assert.equal(phishingSub.category, 'malware');
+  assert.equal(phishingSub.matchedHost, 'testsafebrowsing.appspot.com');
+
+  const typosquat = safetyRules.isBlockedSafetyHost('https://steamcommunnity.com/login');
+  assert.equal(typosquat.blocked, true);
+  assert.equal(typosquat.category, 'malware');
+
+  for (const safe of [
+    'https://github.com/Marwangasser1/hmdm',
+    'https://www.google.com/imghp',
+    'https://www.microsoft.com/en-us',
+    'https://www.youtube.com/watch?v=123',
+    'https://my-app.appspot.com/',
+  ]) {
+    const res = safetyRules.isBlockedSafetyHost(safe);
+    assert.equal(res.blocked, false, `unexpected block on benign host: ${safe}`);
+  }
+});
+
 test('safety_rules.js maintains ADR-004 hygiene and stores hashed domains rather than plaintext lists', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'safety_rules.js'), 'utf8');
-  assert.doesNotMatch(src, /pornhub\.com|xvideos\.com|bet365\.com/i);
+  assert.doesNotMatch(src, /pornhub\.com|xvideos\.com|bet365\.com|steamcommunnity\.com|testsafebrowsing\.appspot\.com/i);
 });

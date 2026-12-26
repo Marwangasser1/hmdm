@@ -50,6 +50,15 @@ export type ToolStatus =
   | { state: 'installed'; version: string; entrypoint_path: string }
   | { state: 'corrupted'; version: string; reason: string };
 
+export interface VisualNsfwStatus {
+  runtime_installed: boolean;
+  model_installed: boolean;
+  ready: boolean;
+  runtime_path: string;
+  model_path: string;
+  total_size_mb_hint: number;
+}
+
 export interface SegmentView {
   segment_index: number;
   start_byte?: number;

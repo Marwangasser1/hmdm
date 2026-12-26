@@ -21,3 +21,4 @@ pub mod security;
 pub mod sidecars;
 pub mod tools;
 pub mod torrent;
+pub mod visual_nsfw;

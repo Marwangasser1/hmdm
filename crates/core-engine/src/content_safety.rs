@@ -1,4 +1,4 @@
-//! Always-on Content Safety Shield (Adult +18 & Gambling).
+//! Always-on Content Safety Shield (Adult +18, Gambling, Malware/Phishing & Masquerading Executables).
 //!
 //! Hard-coded safety policy: there are intentionally NO bypass flags,
 //! NO disable toggles, and NO configuration overrides in this module.
@@ -16,8 +16,10 @@ const FNV_OFFSET_BASIS_64: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME_64: u64 = 0x0000_0100_0000_01b3;
 
 const HMSB_MAGIC: &[u8; 4] = b"HMSB";
-const HMSB_VERSION: u16 = 1;
-const HMSB_HEADER_LEN: usize = 16;
+const HMSB_VERSION_V1: u16 = 1;
+const HMSB_VERSION_V2: u16 = 2;
+const HMSB_HEADER_LEN_V1: usize = 16;
+const HMSB_HEADER_LEN_V2: usize = 20;
 
 const RTA_LABEL_LOWER: &str = "rta-5042-1996-1400-1577-rta";
 
@@ -32,6 +34,30 @@ const MSG_GAMBLING_AR: &str =
     "تم حظر هذا المحتوى بواسطة درع الأمان المدمج في HMDM (مواقع المقامرة والرهانات غير مدعومة).";
 const MSG_GAMBLING_EN: &str =
     "This content was blocked by HMDM's built-in Content Safety Shield (gambling and betting sites are not permitted).";
+
+const MSG_MALWARE_AR: &str =
+    "تم حظر هذا المحتوى بواسطة درع الأمان المدمج في HMDM (موقع برمجيات خبيثة أو تصيّد احتيالي غير مسموح به).";
+const MSG_MALWARE_EN: &str =
+    "This content was blocked by HMDM's built-in Content Safety Shield (malware or phishing site is not permitted).";
+
+const MSG_MASQUERADING_AR: &str =
+    "تم حظر هذا الملف بواسطة درع الأمان المدمج في HMDM (ملف تنفيذي مخادع بامتداد مزدوج مزيّف).";
+const MSG_MASQUERADING_EN: &str =
+    "This file was blocked by HMDM's built-in Content Safety Shield (deceptive masquerading executable double extension).";
+
+/// Benign media, document, and archive extensions commonly abused as decoys
+/// immediately before a dangerous executable/script extension.
+const BENIGN_MASQUERADE_EXTS: &[&str] = &[
+    "mp4", "mkv", "avi", "mp3", "jpg", "jpeg", "png", "webp", "pdf", "doc", "docx", "xls", "xlsx",
+    "ppt", "pptx", "txt", "zip", "rar", "7z", "iso",
+];
+
+/// Dangerous Windows executable and script extensions blocked when masquerading
+/// behind a decoy media/document/archive extension.
+const DANGEROUS_EXEC_EXTS: &[&str] = &[
+    "exe", "scr", "pif", "com", "bat", "cmd", "vbs", "vbe", "js", "jse", "hta", "ps1", "lnk",
+    "wsf", "msc",
+];
 
 /// Unambiguous explicit tokens checked strictly on whole token boundaries
 /// (never substring matching) so normal domains/paths never false-positive.
@@ -83,6 +109,7 @@ const EXPLICIT_MAGNET_EXTRA_TOKENS: &[&str] = &["nsfw", "18plus", "adultxxx"];
 pub enum SafetyCategory {
     Adult,
     Gambling,
+    MalwarePhishing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +126,10 @@ pub enum SafetyBlockReason {
     },
     ExplicitMagnetOrFilename {
         matched: String,
+    },
+    MasqueradingExecutable {
+        filename: String,
+        pattern: String,
     },
 }
 
@@ -126,6 +157,13 @@ impl ContentSafetyDecision {
                 category: SafetyCategory::Gambling,
                 ..
             } => (MSG_GAMBLING_AR, MSG_GAMBLING_EN),
+            SafetyBlockReason::BlockedDomain {
+                category: SafetyCategory::MalwarePhishing,
+                ..
+            } => (MSG_MALWARE_AR, MSG_MALWARE_EN),
+            SafetyBlockReason::MasqueradingExecutable { .. } => {
+                (MSG_MASQUERADING_AR, MSG_MASQUERADING_EN)
+            }
             _ => (MSG_ADULT_AR, MSG_ADULT_EN),
         };
         Self {
@@ -154,21 +192,23 @@ struct ParsedHmsbSlices<'a> {
     adult_count: usize,
     gambling_bytes: &'a [u8],
     gambling_count: usize,
+    malware_bytes: &'a [u8],
+    malware_count: usize,
 }
 
 static EMBEDDED_VALIDATED: OnceLock<bool> = OnceLock::new();
 
 fn ensure_embedded_valid() -> ParsedHmsbSlices<'static> {
     let parsed = parse_hmsb_slices(EMBEDDED_SAFETY_BIN)
-        .expect("embedded safety_hashes.bin must be valid HMSB v1");
+        .expect("embedded safety_hashes.bin must be valid HMSB v1 or v2");
     EMBEDDED_VALIDATED.get_or_init(|| true);
     parsed
 }
 
 fn parse_hmsb_slices(bytes: &[u8]) -> Result<ParsedHmsbSlices<'_>, ContentSafetyError> {
-    if bytes.len() < HMSB_HEADER_LEN {
+    if bytes.len() < HMSB_HEADER_LEN_V1 {
         return Err(ContentSafetyError::MalformedBlocklist(format!(
-            "file too short ({} bytes, expected >= {HMSB_HEADER_LEN})",
+            "file too short ({} bytes, expected >= {HMSB_HEADER_LEN_V1})",
             bytes.len()
         )));
     }
@@ -178,9 +218,19 @@ fn parse_hmsb_slices(bytes: &[u8]) -> Result<ParsedHmsbSlices<'_>, ContentSafety
         ));
     }
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != HMSB_VERSION {
+    let header_len = match version {
+        HMSB_VERSION_V1 => HMSB_HEADER_LEN_V1,
+        HMSB_VERSION_V2 => HMSB_HEADER_LEN_V2,
+        _ => {
+            return Err(ContentSafetyError::MalformedBlocklist(format!(
+                "unsupported HMSB version {version}"
+            )));
+        }
+    };
+    if bytes.len() < header_len {
         return Err(ContentSafetyError::MalformedBlocklist(format!(
-            "unsupported HMSB version {version}"
+            "file too short for HMSB v{version} ({} bytes, expected >= {header_len})",
+            bytes.len()
         )));
     }
     let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
@@ -192,14 +242,22 @@ fn parse_hmsb_slices(bytes: &[u8]) -> Result<ParsedHmsbSlices<'_>, ContentSafety
 
     let adult_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     let gambling_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    let malware_count = if version == HMSB_VERSION_V2 {
+        u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize
+    } else {
+        0
+    };
 
-    let total_entries = adult_count.checked_add(gambling_count).ok_or_else(|| {
-        ContentSafetyError::MalformedBlocklist("entry count overflow".to_string())
-    })?;
+    let total_entries = adult_count
+        .checked_add(gambling_count)
+        .and_then(|n| n.checked_add(malware_count))
+        .ok_or_else(|| {
+            ContentSafetyError::MalformedBlocklist("entry count overflow".to_string())
+        })?;
     let body_bytes = total_entries.checked_mul(8).ok_or_else(|| {
         ContentSafetyError::MalformedBlocklist("body byte size overflow".to_string())
     })?;
-    let expected_len = HMSB_HEADER_LEN.checked_add(body_bytes).ok_or_else(|| {
+    let expected_len = header_len.checked_add(body_bytes).ok_or_else(|| {
         ContentSafetyError::MalformedBlocklist("total byte size overflow".to_string())
     })?;
 
@@ -210,18 +268,23 @@ fn parse_hmsb_slices(bytes: &[u8]) -> Result<ParsedHmsbSlices<'_>, ContentSafety
         )));
     }
 
-    let adult_end = HMSB_HEADER_LEN + adult_count * 8;
-    let adult_bytes = &bytes[HMSB_HEADER_LEN..adult_end];
-    let gambling_bytes = &bytes[adult_end..expected_len];
+    let adult_end = header_len + adult_count * 8;
+    let gambling_end = adult_end + gambling_count * 8;
+    let adult_bytes = &bytes[header_len..adult_end];
+    let gambling_bytes = &bytes[adult_end..gambling_end];
+    let malware_bytes = &bytes[gambling_end..expected_len];
 
     verify_strictly_ascending(adult_bytes, adult_count, "adult")?;
     verify_strictly_ascending(gambling_bytes, gambling_count, "gambling")?;
+    verify_strictly_ascending(malware_bytes, malware_count, "malware")?;
 
     Ok(ParsedHmsbSlices {
         adult_bytes,
         adult_count,
         gambling_bytes,
         gambling_count,
+        malware_bytes,
+        malware_count,
     })
 }
 
@@ -312,6 +375,9 @@ fn lookup_blocked_host(raw_host: &str) -> Option<(String, SafetyCategory)> {
         if binary_search_u64_le(slices.gambling_bytes, slices.gambling_count, h) {
             return Some((candidate.to_string(), SafetyCategory::Gambling));
         }
+        if binary_search_u64_le(slices.malware_bytes, slices.malware_count, h) {
+            return Some((candidate.to_string(), SafetyCategory::MalwarePhishing));
+        }
         match candidate.find('.') {
             Some(dot_idx) => candidate = &candidate[dot_idx + 1..],
             None => break,
@@ -348,6 +414,64 @@ fn find_explicit_token(text: &str, include_magnet_extras: bool) -> Option<String
     None
 }
 
+fn is_bidi_override_char(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+fn is_bidi_control_char(c: char) -> bool {
+    is_bidi_override_char(c) || matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}')
+}
+
+/// Detects deceptive masquerading executables where a benign media/document/archive
+/// extension is immediately followed by a dangerous executable/script extension
+/// (e.g. `invoice.pdf.exe`, `clip.mp4.scr`), or where Unicode Bidi override controls
+/// spoof a dangerous executable extension.
+///
+/// Legitimate single-extension installers like `HMDM_0.3.0_x64-setup.exe` or
+/// `installer.msi` are never blocked.
+pub fn check_masquerading_filename(filename: &str) -> ContentSafetyDecision {
+    let basename = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let has_bidi_override = basename.chars().any(is_bidi_override_char);
+
+    let stripped: String = basename
+        .chars()
+        .filter(|&c| !is_bidi_control_char(c) && !c.is_control())
+        .collect();
+    let cleaned = stripped
+        .trim()
+        .trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+
+    if cleaned.is_empty() {
+        return ContentSafetyDecision::allow();
+    }
+
+    let parts: Vec<&str> = cleaned.split('.').collect();
+    if parts.len() >= 3 {
+        let last = parts[parts.len() - 1].trim().to_ascii_lowercase();
+        let prev = parts[parts.len() - 2].trim().to_ascii_lowercase();
+        if DANGEROUS_EXEC_EXTS.contains(&last.as_str())
+            && BENIGN_MASQUERADE_EXTS.contains(&prev.as_str())
+        {
+            return ContentSafetyDecision::block(SafetyBlockReason::MasqueradingExecutable {
+                filename: cleaned.to_string(),
+                pattern: format!(".{prev}.{last}"),
+            });
+        }
+    }
+
+    if has_bidi_override && parts.len() >= 2 {
+        let last = parts[parts.len() - 1].trim().to_ascii_lowercase();
+        if DANGEROUS_EXEC_EXTS.contains(&last.as_str()) {
+            return ContentSafetyDecision::block(SafetyBlockReason::MasqueradingExecutable {
+                filename: cleaned.to_string(),
+                pattern: format!("bidi-override+.{last}"),
+            });
+        }
+    }
+
+    ContentSafetyDecision::allow()
+}
+
 fn check_magnet_uri(raw: &str) -> ContentSafetyDecision {
     let query = &raw[8..];
     for pair in query.split('&') {
@@ -361,6 +485,10 @@ fn check_magnet_uri(raw: &str) -> ContentSafetyDecision {
                 return ContentSafetyDecision::block(SafetyBlockReason::ExplicitMagnetOrFilename {
                     matched,
                 });
+            }
+            let masq = check_masquerading_filename(&decoded);
+            if masq.blocked {
+                return masq;
             }
         } else if key.eq_ignore_ascii_case("tr")
             || key.eq_ignore_ascii_case("ws")
@@ -411,6 +539,12 @@ fn check_single_http_like_url(raw: &str) -> Option<ContentSafetyDecision> {
         return Some(ContentSafetyDecision::block(
             SafetyBlockReason::ExplicitMagnetOrFilename { matched },
         ));
+    }
+    if let Some(last_seg) = decoded_path.rsplit('/').find(|s| !s.is_empty()) {
+        let masq = check_masquerading_filename(last_seg);
+        if masq.blocked {
+            return Some(masq);
+        }
     }
 
     if let Some(query) = parsed.query() {
@@ -626,7 +760,7 @@ pub fn check_yt_dlp_age_limit(age_limit: Option<u32>) -> ContentSafetyDecision {
     }
 }
 
-/// Loads an external HMSB v1 safety blocklist overlay after verifying its SHA-256 digest
+/// Loads an external HMSB v1 or v2 safety blocklist overlay after verifying its SHA-256 digest
 /// and structural integrity (magic, version, exact length, strictly sorted hashes).
 pub fn load_external_blocklist_if_valid(
     path: &Path,
@@ -654,12 +788,16 @@ pub fn load_external_blocklist_if_valid(
     }
 
     let parsed = parse_hmsb_slices(&bytes)?;
-    let mut merged = Vec::with_capacity(parsed.adult_count + parsed.gambling_count);
+    let mut merged =
+        Vec::with_capacity(parsed.adult_count + parsed.gambling_count + parsed.malware_count);
     for i in 0..parsed.adult_count {
         merged.push(read_u64_le_at(parsed.adult_bytes, i));
     }
     for i in 0..parsed.gambling_count {
         merged.push(read_u64_le_at(parsed.gambling_bytes, i));
+    }
+    for i in 0..parsed.malware_count {
+        merged.push(read_u64_le_at(parsed.malware_bytes, i));
     }
     merged.sort_unstable();
     merged.dedup();

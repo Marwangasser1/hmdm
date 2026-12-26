@@ -3,8 +3,8 @@
     Builds HMDM's compact, sorted FNV-1a 64-bit binary safety blocklist (safety_hashes.bin).
 
 .DESCRIPTION
-    Converts plaintext domain lists for Adult (+18) and Gambling categories into HMDM's
-    versioned HMSB v1 binary format (16-byte header + sorted little-endian u64 FNV-1a hashes)
+    Converts plaintext domain lists for Adult (+18), Gambling, and Malware/Phishing categories into HMDM's
+    versioned HMSB v2 binary format (20-byte header + sorted little-endian u64 FNV-1a hashes)
     and prints the resulting SHA-256 digest for integrity verification.
 
     Supported input line formats (compatible with HaGeZi & OISD feeds):
@@ -14,14 +14,16 @@
       - Comments & blank lines:       # ..., ! ..., // ...
 
     Example workflow with HaGeZi / OISD feeds:
-      1. Download HaGeZi NSFW & Gambling domain lists (or OISD NSFW lists) to a local folder:
+      1. Download HaGeZi NSFW, Gambling & Threat Intelligence domain lists to a local folder:
            - HaGeZi NSFW:     https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/nsfw.txt
            - HaGeZi Gambling: https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/gambling.txt
+           - HaGeZi TIF:      https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/tif.txt
            - OISD NSFW:       https://nsfw.oisd.nl/domainswild2
       2. Rebuild or merge into crates\core-engine\data\safety_hashes.bin:
            powershell -ExecutionPolicy Bypass -File scripts\build-safety-blocklist.ps1 `
                -AdultListPath path\to\nsfw.txt `
                -GamblingListPath path\to\gambling.txt `
+               -MalwareListPath path\to\tif.txt `
                -MergeExisting
 
 .PARAMETER AdultListPath
@@ -30,20 +32,24 @@
 .PARAMETER GamblingListPath
     One or more plaintext domain list file paths for SafetyCategory::Gambling.
 
+.PARAMETER MalwareListPath
+    One or more plaintext domain list file paths for SafetyCategory::MalwarePhishing.
+
 .PARAMETER OutputPath
-    Destination path for the HMSB v1 binary file. Defaults to crates\core-engine\data\safety_hashes.bin.
+    Destination path for the HMSB v2 binary file. Defaults to crates\core-engine\data\safety_hashes.bin.
 
 .PARAMETER MergeExisting
-    When specified and OutputPath already exists, merges existing HMSB v1 hashes with the new inputs.
+    When specified and OutputPath already exists, merges existing HMSB v1 or v2 hashes with the new inputs.
 
 .PARAMETER EmitJsHashesJsonPath
-    Optional path to write sorted 16-char lowercase hex hashes JSON ({ adult: [...], gambling: [...] })
+    Optional path to write sorted 16-char lowercase hex hashes JSON ({ adult: [...], gambling: [...], malware: [...] })
     for mirroring a compact subset into extensions\browser-mv3\safety_rules.js.
 #>
 [CmdletBinding()]
 param(
     [string[]]$AdultListPath = @(),
     [string[]]$GamblingListPath = @(),
+    [string[]]$MalwareListPath = @(),
     [string]$OutputPath = '',
     [switch]$MergeExisting,
     [string]$EmitJsHashesJsonPath = ''
@@ -57,14 +63,14 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) {
     $OutputPath = Join-Path $repoRoot 'crates\core-engine\data\safety_hashes.bin'
 }
 
-if (-not ('HmdmSafetyHasher' -as [type])) {
+if (-not ('HmdmSafetyHasherV2' -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
-public static class HmdmSafetyHasher
+public static class HmdmSafetyHasherV2
 {
     public const ulong FnvOffsetBasis = 0xcbf29ce484222325UL;
     public const ulong FnvPrime = 0x100000001b3UL;
@@ -135,7 +141,7 @@ public static class HmdmSafetyHasher
         return line;
     }
 
-    public static void ReadHmsbV1(string path, HashSet<ulong> adult, HashSet<ulong> gambling)
+    public static void ReadHmsb(string path, HashSet<ulong> adult, HashSet<ulong> gambling, HashSet<ulong> malware)
     {
         byte[] data = File.ReadAllBytes(path);
         if (data.Length < 16 || data[0] != (byte)'H' || data[1] != (byte)'M' || data[2] != (byte)'S' || data[3] != (byte)'B')
@@ -143,18 +149,24 @@ public static class HmdmSafetyHasher
             throw new InvalidDataException("Existing file does not have HMSB magic header.");
         }
         ushort version = BitConverter.ToUInt16(data, 4);
-        if (version != 1)
+        if (version != 1 && version != 2)
         {
             throw new InvalidDataException("Unsupported HMSB version: " + version);
         }
+        int headerLen = version == 2 ? 20 : 16;
+        if (data.Length < headerLen)
+        {
+            throw new InvalidDataException("Existing HMSB header truncated.");
+        }
         uint adultCount = BitConverter.ToUInt32(data, 8);
         uint gamblingCount = BitConverter.ToUInt32(data, 12);
-        long expectedLen = 16L + ((long)adultCount + (long)gamblingCount) * 8L;
+        uint malwareCount = version == 2 ? BitConverter.ToUInt32(data, 16) : 0;
+        long expectedLen = (long)headerLen + ((long)adultCount + (long)gamblingCount + (long)malwareCount) * 8L;
         if (data.Length != expectedLen)
         {
             throw new InvalidDataException("Existing HMSB file size mismatch.");
         }
-        int offset = 16;
+        int offset = headerLen;
         for (uint i = 0; i < adultCount; i++)
         {
             adult.Add(BitConverter.ToUInt64(data, offset));
@@ -165,9 +177,14 @@ public static class HmdmSafetyHasher
             gambling.Add(BitConverter.ToUInt64(data, offset));
             offset += 8;
         }
+        for (uint i = 0; i < malwareCount; i++)
+        {
+            malware.Add(BitConverter.ToUInt64(data, offset));
+            offset += 8;
+        }
     }
 
-    public static void WriteHmsbV1(string path, ulong[] adultSorted, ulong[] gamblingSorted)
+    public static void WriteHmsbV2(string path, ulong[] adultSorted, ulong[] gamblingSorted, ulong[] malwareSorted)
     {
         string dir = Path.GetDirectoryName(path);
         if (!string.IsNullOrEmpty(dir))
@@ -181,10 +198,11 @@ public static class HmdmSafetyHasher
             bw.Write((byte)'M');
             bw.Write((byte)'S');
             bw.Write((byte)'B');
-            bw.Write((ushort)1);
+            bw.Write((ushort)2);
             bw.Write((ushort)0);
             bw.Write((uint)adultSorted.Length);
             bw.Write((uint)gamblingSorted.Length);
+            bw.Write((uint)malwareSorted.Length);
             for (int i = 0; i < adultSorted.Length; i++)
             {
                 bw.Write(adultSorted[i]);
@@ -192,6 +210,10 @@ public static class HmdmSafetyHasher
             for (int i = 0; i < gamblingSorted.Length; i++)
             {
                 bw.Write(gamblingSorted[i]);
+            }
+            for (int i = 0; i < malwareSorted.Length; i++)
+            {
+                bw.Write(malwareSorted[i]);
             }
         }
     }
@@ -201,9 +223,10 @@ public static class HmdmSafetyHasher
 
 $adultSet = New-Object 'System.Collections.Generic.HashSet[UInt64]'
 $gamblingSet = New-Object 'System.Collections.Generic.HashSet[UInt64]'
+$malwareSet = New-Object 'System.Collections.Generic.HashSet[UInt64]'
 
 if ($MergeExisting -and (Test-Path -LiteralPath $OutputPath)) {
-    [HmdmSafetyHasher]::ReadHmsbV1($OutputPath, $adultSet, $gamblingSet)
+    [HmdmSafetyHasherV2]::ReadHmsb($OutputPath, $adultSet, $gamblingSet, $malwareSet)
 }
 
 function Add-DomainListFile {
@@ -215,9 +238,9 @@ function Add-DomainListFile {
         throw "Input domain list file not found: $Path"
     }
     foreach ($line in [System.IO.File]::ReadLines($Path)) {
-        $norm = [HmdmSafetyHasher]::NormalizeDomainLine($line)
+        $norm = [HmdmSafetyHasherV2]::NormalizeDomainLine($line)
         if ($null -ne $norm) {
-            [void]$TargetSet.Add([HmdmSafetyHasher]::HashHost($norm))
+            [void]$TargetSet.Add([HmdmSafetyHasherV2]::HashHost($norm))
         }
     }
 }
@@ -232,13 +255,20 @@ foreach ($p in $GamblingListPath) {
         Add-DomainListFile -Path $p -TargetSet $gamblingSet
     }
 }
-
-if ($adultSet.Count -eq 0 -and $gamblingSet.Count -eq 0) {
-    throw "No domains or existing hashes provided. Supply -AdultListPath / -GamblingListPath (or -MergeExisting with an existing HMSB file)."
+foreach ($p in $MalwareListPath) {
+    if (-not [string]::IsNullOrWhiteSpace($p)) {
+        Add-DomainListFile -Path $p -TargetSet $malwareSet
+    }
 }
 
-# Remove any overlap so Adult takes precedence cleanly
+if ($adultSet.Count -eq 0 -and $gamblingSet.Count -eq 0 -and $malwareSet.Count -eq 0) {
+    throw "No domains or existing hashes provided. Supply -AdultListPath / -GamblingListPath / -MalwareListPath (or -MergeExisting with an existing HMSB file)."
+}
+
+# Remove overlaps cleanly (Adult > Gambling > MalwarePhishing)
 $gamblingSet.ExceptWith($adultSet)
+$malwareSet.ExceptWith($adultSet)
+$malwareSet.ExceptWith($gamblingSet)
 
 [UInt64[]]$adultArr = New-Object 'UInt64[]' $adultSet.Count
 $adultSet.CopyTo($adultArr)
@@ -248,15 +278,21 @@ $adultSet.CopyTo($adultArr)
 $gamblingSet.CopyTo($gamblingArr)
 [Array]::Sort($gamblingArr)
 
-[HmdmSafetyHasher]::WriteHmsbV1($OutputPath, $adultArr, $gamblingArr)
+[UInt64[]]$malwareArr = New-Object 'UInt64[]' $malwareSet.Count
+$malwareSet.CopyTo($malwareArr)
+[Array]::Sort($malwareArr)
+
+[HmdmSafetyHasherV2]::WriteHmsbV2($OutputPath, $adultArr, $gamblingArr, $malwareArr)
 
 if (-not [string]::IsNullOrWhiteSpace($EmitJsHashesJsonPath)) {
     $adultHex = @($adultArr | ForEach-Object { $_.ToString('x16') })
     $gamblingHex = @($gamblingArr | ForEach-Object { $_.ToString('x16') })
+    $malwareHex = @($malwareArr | ForEach-Object { $_.ToString('x16') })
     $jsonObj = [ordered]@{
-        format   = 'HMSB-v1-fnv1a64'
+        format   = 'HMSB-v2-fnv1a64'
         adult    = $adultHex
         gambling = $gamblingHex
+        malware  = $malwareHex
     }
     $jsonOut = $jsonObj | ConvertTo-Json -Depth 3
     $outDir = Split-Path -Parent $EmitJsHashesJsonPath
@@ -269,8 +305,9 @@ if (-not [string]::IsNullOrWhiteSpace($EmitJsHashesJsonPath)) {
 $sha256 = (Get-FileHash -LiteralPath $OutputPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $sizeBytes = (Get-Item -LiteralPath $OutputPath).Length
 
-Write-Host "[OK] Built safety blocklist: $OutputPath"
+Write-Host "[OK] Built safety blocklist (HMSB v2): $OutputPath"
 Write-Host "     Adult hashes    : $($adultArr.Length)"
 Write-Host "     Gambling hashes : $($gamblingArr.Length)"
+Write-Host "     Malware hashes  : $($malwareArr.Length)"
 Write-Host "     Total size      : $sizeBytes bytes"
 Write-Host "     SHA-256         : $sha256"

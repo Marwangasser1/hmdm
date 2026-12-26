@@ -70,6 +70,19 @@
     'f573bc16d0d39eab', 'f72d3bcafc42ad81', 'f8609b29a59db126', 'ffc70ec2e7aecbe4'
   ]);
 
+  var MALWARE_HOST_HASHES = new Set([
+    '0065eb3763d1f299', '01dc22fe768a34cd', '106feb011a3ce6dd', '127739a0ea823148',
+    '136bdc6a0508045b', '2058d263b68551f5', '2d2d45e8a666f63f', '2e0676787e795e8c',
+    '2f91fe0c0e259b07', '31633d1714ef835e', '35abd3545f8c828b', '37b3997e7c70867f',
+    '37d7ec324d6fa3c1', '3f4d0421ab195e8a', '51352fdf85149b9c', '66186081d69d908b',
+    '690a074c22a467f8', '6fa464fe8d8daf98', '73030f25e41d0898', '79ef96bb5cdabd99',
+    '8f0169e3cef01df2', '9265e6b4b2c04d3b', '95e3a8c3110c98f4', '9aff8c3146f929b3',
+    '9e7ebc5f2a78dfd2', 'a9618e10408a1adf', 'b82e4f198feee032', 'bf226939af600ae1',
+    'c49534a5d5051477', 'cd83535b07a05a3e', 'cedd85668dec0134', 'd559bef801898a1a',
+    'db683577198fb64f', 'dbb0a858f390de73', 'e49a14904f0013b0', 'e4feeab6fed534ff',
+    'faf2311b9ef85f2a', 'fb367c74d586c6df'
+  ]);
+
   var SAFESEARCH_TEXT_PATTERNS = [
     'safesearch',
     'safe search',
@@ -157,6 +170,9 @@
       }
       if (GAMBLING_HOST_HASHES.has(digest)) {
         return { blocked: true, category: 'gambling', matchedHost: candidate };
+      }
+      if (MALWARE_HOST_HASHES.has(digest)) {
+        return { blocked: true, category: 'malware', matchedHost: candidate };
       }
       var dotIdx = candidate.indexOf('.');
       if (dotIdx === -1) break;
