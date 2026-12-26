@@ -64,7 +64,7 @@ pub fn read_clipboard_unicode_text() -> Option<String> {
 
         let hglobal = HGLOBAL(handle.0);
         let byte_len = GlobalSize(hglobal);
-        if byte_len < 2 || byte_len > MAX_CLIPBOARD_UTF16_BYTES {
+        if !(2..=MAX_CLIPBOARD_UTF16_BYTES).contains(&byte_len) {
             return None;
         }
 
