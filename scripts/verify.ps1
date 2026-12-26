@@ -161,6 +161,10 @@ try {
                 node --test 'tests\extension_rules.test.js'
                 if ($LASTEXITCODE -eq 0) { Pass "MV3 extension_rules unit tests" } else { Fail "MV3 extension_rules unit tests failed" }
             }
+            if (Test-Path -LiteralPath 'extensions\browser-mv3\tests\safety_rules.test.mjs') {
+                node --test 'extensions\browser-mv3\tests\safety_rules.test.mjs'
+                if ($LASTEXITCODE -eq 0) { Pass "MV3 safety_rules unit tests" } else { Fail "MV3 safety_rules unit tests failed" }
+            }
         }
     } else {
         Info "extensions\browser-mv3\manifest.json not created yet - skipping MV3 check"

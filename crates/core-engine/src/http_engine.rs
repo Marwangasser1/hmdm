@@ -15,6 +15,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
+use crate::content_safety::{check_masquerading_filename, check_url_safety, ContentSafetyDecision};
 use crate::db::{
     merge_intervals, total_interval_bytes, Database, DbError, DownloadSourceKind, DownloadStatus,
     SegmentInput, SegmentRecord, SegmentState,
@@ -173,6 +174,8 @@ pub struct DirectProbeResult {
 
 #[derive(Debug, Error)]
 pub enum HttpEngineError {
+    #[error("Content safety shield blocked download: {0}")]
+    ContentSafetyBlocked(String),
     #[error("Download blocked or link expired (HTTP {status}): {reason}")]
     BlockedOrExpired { status: u16, reason: String },
     #[error("Permanent HTTP failure (HTTP {status}): {reason}")]
@@ -675,6 +678,26 @@ fn host_from_url(url: &str) -> Option<String> {
         .and_then(|u| u.host_str().map(str::to_string))
 }
 
+fn format_safety_block_error(decision: &ContentSafetyDecision) -> HttpEngineError {
+    let en = decision
+        .user_message_en
+        .as_deref()
+        .unwrap_or("Blocked by HMDM Content Safety Shield.");
+    let ar = decision
+        .user_message_ar
+        .as_deref()
+        .unwrap_or("تم الحظر بواسطة درع الأمان المدمج في HMDM.");
+    HttpEngineError::ContentSafetyBlocked(format!("{en} | {ar}"))
+}
+
+fn check_http_safety_url(url: &str, referrer_url: Option<&str>) -> Result<(), HttpEngineError> {
+    let decision = check_url_safety(url, None, referrer_url);
+    if decision.blocked {
+        return Err(format_safety_block_error(&decision));
+    }
+    Ok(())
+}
+
 async fn send_get_with_retry(
     client: &reqwest::Client,
     url: &str,
@@ -703,6 +726,7 @@ async fn send_get_with_retry(
 
         match resp_res {
             Ok(Ok(resp)) => {
+                check_http_safety_url(resp.url().as_str(), None)?;
                 let status = resp.status();
                 if status.is_success() || status == StatusCode::PARTIAL_CONTENT {
                     return Ok(resp);
@@ -2095,6 +2119,11 @@ pub async fn probe_direct_url_with_options(
     allow_insecure_loopback: bool,
     client_opts: &HttpClientOptions,
 ) -> Result<DirectProbeResult, HttpEngineError> {
+    let referrer = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        .map(|(_, v)| v.as_str());
+    check_http_safety_url(url, referrer)?;
     let cfg = HttpEngineConfig {
         allow_insecure_loopback,
         max_retries: 1,
@@ -2121,6 +2150,7 @@ pub async fn probe_direct_url_with_options(
 
     let status = resp.status();
     let final_url = resp.url().as_str().to_string();
+    check_http_safety_url(&final_url, referrer)?;
     let hdrs = resp.headers();
     let (supports_range, total_bytes) = if status == StatusCode::PARTIAL_CONTENT {
         let total = header_str(hdrs, "content-range").and_then(parse_content_range_total);
@@ -2137,6 +2167,11 @@ pub async fn probe_direct_url_with_options(
         .and_then(parse_content_disposition_filename)
         .or_else(|| filename_from_url(&final_url))
         .unwrap_or_else(|| "download".to_string());
+    let masq = check_masquerading_filename(&raw_name);
+    if masq.blocked {
+        drop(resp);
+        return Err(format_safety_block_error(&masq));
+    }
     // Drop without reading the body: closes the connection immediately.
     drop(resp);
 
@@ -2163,6 +2198,13 @@ pub async fn run_http_download(
     mut cancel_rx: watch::Receiver<bool>,
     progress_tx: Option<mpsc::UnboundedSender<HttpProgressEvent>>,
 ) -> Result<HttpDownloadOutcome, HttpEngineError> {
+    check_http_safety_url(&req.url, req.referrer_url.as_deref())?;
+    if let Some(fname) = req.save_path.file_name().and_then(|s| s.to_str()) {
+        let masq = check_masquerading_filename(fname);
+        if masq.blocked {
+            return Err(format_safety_block_error(&masq));
+        }
+    }
     let _sleep_guard = SleepInhibitorGuard::acquire()?;
     let target_url = validate_url_with_config(&req.url, &cfg)?;
     let part_path = part_path_for(&req.save_path)?;
@@ -3056,6 +3098,14 @@ pub async fn run_http_download(
         if let Ok(mut db_guard) = db.lock() {
             let _ = db_guard.upsert_segments(req.download_id, &snap);
             match &err {
+                HttpEngineError::ContentSafetyBlocked(reason) => {
+                    let _ = db_guard.update_download_status(
+                        req.download_id,
+                        DownloadStatus::Failed,
+                        Some("CONTENT_SAFETY_BLOCKED"),
+                        Some(reason),
+                    );
+                }
                 HttpEngineError::Paused => {
                     let _ = db_guard.update_download_status(
                         req.download_id,

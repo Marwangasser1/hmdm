@@ -17,6 +17,9 @@ use core_engine::batch::{
     detect_numeric_sequence, expand_batch_pattern, parse_url_list,
     smart_probe_padding_with_options, DetectedBatchSequence, SmartProbeResult,
 };
+use core_engine::content_safety::{
+    check_masquerading_filename, check_url_safety, check_yt_dlp_age_limit, ContentSafetyDecision,
+};
 use core_engine::db::{
     current_is_portable, Database, DownloadDialogUpdate, DownloadRecord, DownloadSourceKind,
     DownloadStatus, DownloadWithSegments, NewDownload, QueueRecord, SegmentInput, SegmentRecord,
@@ -83,6 +86,10 @@ use core_engine::tools::{
 };
 use core_engine::torrent::{
     TorrentError, TorrentManager, TorrentProbeInfo, TorrentProgressEvent, TorrentSource,
+};
+use core_engine::visual_nsfw::{
+    ensure_visual_nsfw_assets_installed, inspect_visual_nsfw_status, is_scannable_image_path,
+    is_visual_nsfw_filter_enabled, scan_image_file_if_ready, VisualNsfwStatus, VisualScanOutcome,
 };
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
@@ -1840,12 +1847,57 @@ struct EnqueueParams {
     subtitles: Vec<IpcSubtitle>,
 }
 
+fn format_safety_decision_error(decision: &ContentSafetyDecision) -> String {
+    let en = decision
+        .user_message_en
+        .as_deref()
+        .unwrap_or("Blocked by HMDM Content Safety Shield.");
+    let ar = decision
+        .user_message_ar
+        .as_deref()
+        .unwrap_or("تم الحظر بواسطة درع الأمان المدمج في HMDM.");
+    format!("{en} | {ar}")
+}
+
+fn header_referer(headers: &BTreeMap<String, String>) -> Option<&str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        .map(|(_, v)| v.as_str())
+}
+
+fn enforce_content_safety(
+    url: &str,
+    page_url: Option<&str>,
+    referrer: Option<&str>,
+    filename: Option<&str>,
+) -> Result<(), String> {
+    let url_decision = check_url_safety(url, page_url, referrer);
+    if url_decision.blocked {
+        return Err(format_safety_decision_error(&url_decision));
+    }
+    if let Some(name) = filename.filter(|s| !s.trim().is_empty()) {
+        let file_decision = check_masquerading_filename(name);
+        if file_decision.blocked {
+            return Err(format_safety_decision_error(&file_decision));
+        }
+    }
+    Ok(())
+}
+
 fn enqueue_download_record(
     db: &mut Database,
     base_dir_override: Option<&Path>,
     params: EnqueueParams,
 ) -> Result<DownloadWithSegments, String> {
     let trimmed_url = params.url.trim();
+    let referer = header_referer(&params.headers);
+    enforce_content_safety(
+        trimmed_url,
+        params.page_url.as_deref(),
+        referer,
+        params.filename.as_deref(),
+    )?;
     let (stored_url, kind, parsed_http_url, local_torrent_path) =
         if let Ok(validated) = validate_download_or_magnet_url(trimmed_url) {
             let (_route, detected_kind) = classify_download_route(&validated, params.source_kind);
@@ -1910,6 +1962,12 @@ fn enqueue_download_record(
         };
 
     let safe_name = sanitize_filename(&chosen_raw);
+    enforce_content_safety(
+        &stored_url,
+        params.page_url.as_deref(),
+        referer,
+        Some(&chosen_raw),
+    )?;
     let preliminary_category = if kind == DownloadSourceKind::Torrent {
         None
     } else if preset.is_audio_only() {
@@ -2082,6 +2140,7 @@ async fn probe_download_url(
     download_id: Option<i64>,
 ) -> Result<UrlProbeResult, String> {
     let trimmed = url.trim();
+    enforce_content_safety(trimmed, None, None, None)?;
     let (validated, local_torrent) = if let Ok(v) = validate_download_or_magnet_url(trimmed) {
         (v, false)
     } else if let Some(p) = is_valid_local_torrent_path(trimmed) {
@@ -2188,6 +2247,12 @@ async fn probe_download_url(
         .await
         {
             Ok(p) => {
+                enforce_content_safety(
+                    &p.final_url,
+                    None,
+                    header_referer(&raw_headers),
+                    Some(&p.filename),
+                )?;
                 let category_id = infer_category_id(&p.filename);
                 Ok(UrlProbeResult {
                     route: "rust_http",
@@ -2299,6 +2364,13 @@ async fn probe_download_url(
             .await
             {
                 Ok(info) => {
+                    let age_decision = check_yt_dlp_age_limit(info.age_limit);
+                    if age_decision.blocked {
+                        return Err(format_safety_decision_error(&age_decision));
+                    }
+                    if let Some(wp) = info.webpage_url.as_deref() {
+                        enforce_content_safety(wp, None, None, None)?;
+                    }
                     let ext = info
                         .formats
                         .first()
@@ -2821,6 +2893,7 @@ async fn probe_torrent(
     state: tauri::State<'_, AppState>,
     source: String,
 ) -> Result<TorrentProbeInfo, String> {
+    enforce_content_safety(source.trim(), None, None, None)?;
     let client_opts = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         read_active_http_client_options(&db)
@@ -3040,6 +3113,9 @@ fn enqueue_batch_downloads(
     if valid_urls.is_empty() {
         return Err("No valid HTTP(S) or magnet URLs provided".to_string());
     }
+    for url in &valid_urls {
+        enforce_content_safety(url, None, None, None)?;
+    }
 
     let explicit_dir = {
         let trimmed = save_dir.trim();
@@ -3128,22 +3204,46 @@ async fn crawl_site_links(
     url: String,
     depth: u8,
 ) -> Result<Vec<GrabbedLink>, String> {
+    let root = url.trim();
+    enforce_content_safety(root, None, None, None)?;
     let client_opts = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         read_active_http_client_options_with_timeout(&db, Duration::from_secs(15))
     };
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let req = GrabberRequest {
-        root_url: url.trim().to_string(),
+        root_url: root.to_string(),
         max_depth: depth.min(2),
         max_pages: 40,
         allowed_extensions: Vec::new(),
         same_origin_only: true,
         headers: BTreeMap::new(),
     };
-    run_site_crawler_with_options(req, &client_opts, cancel_rx)
+    let links = run_site_crawler_with_options(req, &client_opts, cancel_rx)
         .await
-        .map_err(|e| redact_proxy_secrets(&e.to_string(), client_opts.proxy.as_ref()))
+        .map_err(|e| redact_proxy_secrets(&e.to_string(), client_opts.proxy.as_ref()))?;
+    Ok(links
+        .into_iter()
+        .filter(|link| {
+            enforce_content_safety(&link.url, Some(root), None, Some(&link.filename)).is_ok()
+        })
+        .collect())
+}
+
+#[tauri::command]
+fn get_visual_nsfw_status() -> Result<VisualNsfwStatus, String> {
+    let base_dir = default_tools_base_dir()
+        .ok_or_else(|| "Unable to resolve managed tools directory".to_string())?;
+    Ok(inspect_visual_nsfw_status(&base_dir))
+}
+
+#[tauri::command]
+async fn install_visual_nsfw_model() -> Result<VisualNsfwStatus, String> {
+    let base_dir = default_tools_base_dir()
+        .ok_or_else(|| "Unable to resolve managed tools directory".to_string())?;
+    ensure_visual_nsfw_assets_installed(&base_dir)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -3162,6 +3262,7 @@ fn refresh_download_link(
     id: i64,
     new_url: String,
 ) -> Result<(), String> {
+    enforce_content_safety(new_url.trim(), None, None, None)?;
     let parsed = validate_download_url(new_url.trim()).map_err(|e| e.to_string())?;
     {
         let db = state.db.lock().map_err(|e| e.to_string())?;
@@ -3785,6 +3886,62 @@ fn notify_completion(app: &AppHandle, db: &Database, rec: &DownloadRecord) {
         },
     );
     let _ = toast::show_completion_toast(toast_title, &rec.filename, open_label, final_path);
+}
+
+async fn check_and_enforce_visual_nsfw(
+    app: &AppHandle,
+    db_arc: &Arc<Mutex<Database>>,
+    rec: &DownloadRecord,
+) -> Option<String> {
+    let final_path = PathBuf::from(&rec.save_path);
+    if !is_scannable_image_path(&final_path) {
+        return None;
+    }
+    let enabled = db_arc
+        .lock()
+        .ok()
+        .is_some_and(|g| is_visual_nsfw_filter_enabled(&g));
+    if !enabled {
+        return None;
+    }
+    let tools_base_dir = default_tools_base_dir()?;
+    let scan_path = final_path.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || scan_image_file_if_ready(&scan_path, &tools_base_dir))
+            .await
+            .ok()?;
+
+    if let VisualScanOutcome::BlockedNsfw {
+        message_ar,
+        message_en,
+        ..
+    } = outcome
+    {
+        let _ = std::fs::remove_file(&final_path);
+        let bilingual_msg = format!("{message_en} | {message_ar}");
+        let lang = if let Ok(guard) = db_arc.lock() {
+            let _ = guard.update_download_status(
+                rec.id,
+                DownloadStatus::Failed,
+                Some("CONTENT_SAFETY_VISUAL_NSFW"),
+                Some(&bilingual_msg),
+            );
+            emit_status_snapshot(app, &guard, rec.id, ProgressSnapshot::default());
+            current_ui_lang(&guard)
+        } else {
+            "en".to_string()
+        };
+        emit_download_upserted(app, db_arc, rec.id);
+        let _ = app.emit("hmdm://downloads-changed", rec.id);
+        let (toast_title, toast_body) = if lang == "ar" {
+            ("درع الأمان البصري — HMDM", message_ar.as_str())
+        } else {
+            ("Visual Safety Shield — HMDM", message_en.as_str())
+        };
+        let _ = toast::show_alert_toast(toast_title, toast_body);
+        return Some(bilingual_msg);
+    }
+    None
 }
 
 fn decrypt_headers_map(db: &Database, download_id: i64) -> BTreeMap<String, String> {
@@ -4954,6 +5111,9 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                             emit_download_upserted(&app_handle, &db_arc, download_id);
                             Ok(())
                         }
+                        Err(HttpEngineError::ContentSafetyBlocked(reason)) => {
+                            Err((DownloadStatus::Failed, "CONTENT_SAFETY_BLOCKED", reason))
+                        }
                         Err(HttpEngineError::Paused) => {
                             Err((DownloadStatus::Paused, "PAUSED", String::new()))
                         }
@@ -5162,7 +5322,28 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
             }
         };
 
-        let completed_post: Option<(DownloadRecord, bool)> = if let Ok(guard) = db_arc.lock() {
+        let visual_nsfw_blocked = if outcome.is_ok() {
+            let maybe_rec = db_arc
+                .lock()
+                .ok()
+                .and_then(|g| g.get_download(download_id).ok().flatten());
+            if let Some(dl_rec) = maybe_rec {
+                check_and_enforce_visual_nsfw(&app_handle, &db_arc, &dl_rec)
+                    .await
+                    .is_some()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let completed_post: Option<(DownloadRecord, bool)> = if visual_nsfw_blocked {
+            if let Ok(mut map) = fast_video_plans_arc.lock() {
+                map.remove(&download_id);
+            }
+            None
+        } else if let Ok(guard) = db_arc.lock() {
             match outcome {
                 Ok(()) => {
                     if let Ok(mut map) = fast_video_plans_arc.lock() {
@@ -5496,6 +5677,21 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
             let url = strip_meta_byte_range_params(&url);
             let audio_url = audio_url.map(|a| strip_meta_byte_range_params(&a));
             let clean_filename = derive_meta_media_filename(&url, page_url.as_deref(), filename);
+            if let Err(err) = enforce_content_safety(
+                &url,
+                page_url.as_deref(),
+                header_referer(&headers),
+                clean_filename.as_deref(),
+            ) {
+                return IpcResponse::Error { message: err };
+            }
+            if let Some(aud) = audio_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                if let Err(err) =
+                    enforce_content_safety(aud, page_url.as_deref(), header_referer(&headers), None)
+                {
+                    return IpcResponse::Error { message: err };
+                }
+            }
             let plan_headers: BTreeMap<String, String> = headers
                 .iter()
                 .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
@@ -5592,6 +5788,14 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
             category_hint,
         } => {
             let state = app_handle.state::<AppState>();
+            if let Err(err) = enforce_content_safety(
+                page_url.as_deref().unwrap_or(""),
+                page_url.as_deref(),
+                None,
+                filename.as_deref(),
+            ) {
+                return IpcResponse::Error { message: err };
+            }
             let db_arc = Arc::clone(&state.db);
             let transfers_arc = Arc::clone(&state.blob_transfers);
             let params = BlobChunkParams {
@@ -5624,6 +5828,13 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
                 },
                 Ok(BlobChunkOutcome::Completed { download }) => {
                     let dl_id = download.id;
+                    if let Some(blocked_msg) =
+                        check_and_enforce_visual_nsfw(&app_handle, &state.db, &download).await
+                    {
+                        return IpcResponse::Error {
+                            message: blocked_msg,
+                        };
+                    }
                     let _ = app_handle.emit("hmdm://downloads-changed", dl_id);
                     if let Ok(db) = state.db.lock() {
                         notify_completion(&app_handle, &db, &download);
@@ -5685,6 +5896,20 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
             cookies,
         } => {
             let trimmed = url.trim().to_string();
+            if let Err(err) = enforce_content_safety(
+                &trimmed,
+                page_url.as_deref(),
+                header_referer(&headers),
+                None,
+            ) {
+                return IpcResponse::ProbeResult {
+                    title: None,
+                    is_drm: false,
+                    formats: Vec::new(),
+                    direct_size: None,
+                    error: Some(err),
+                };
+            }
             let state = app_handle.state::<AppState>();
             let probe_cache = Arc::clone(&state.probe_cache);
             let db_arc = Arc::clone(&state.db);
@@ -5789,28 +6014,51 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
                     .await
                     {
                         Ok(info) => {
-                            let formats = info
-                                .formats
-                                .into_iter()
-                                .map(|f| IpcMediaFormat {
-                                    id: f.id,
-                                    label: f.label,
-                                    container: f.container,
-                                    height: f.height,
-                                    fps: f.fps.map(|v| v.round() as u32),
-                                    vcodec: f.vcodec,
-                                    acodec: f.acodec,
-                                    filesize_bytes: f.filesize_bytes,
-                                    is_audio_only: f.is_audio_only,
-                                    yt_dlp_selector: f.yt_dlp_selector,
-                                })
-                                .collect();
-                            IpcResponse::ProbeResult {
-                                title: Some(info.title),
-                                is_drm: info.is_drm,
-                                formats,
-                                direct_size: None,
-                                error: None,
+                            let age_decision = check_yt_dlp_age_limit(info.age_limit);
+                            if age_decision.blocked {
+                                IpcResponse::ProbeResult {
+                                    title: None,
+                                    is_drm: false,
+                                    formats: Vec::new(),
+                                    direct_size: None,
+                                    error: Some(format_safety_decision_error(&age_decision)),
+                                }
+                            } else if let Some(err) = info
+                                .webpage_url
+                                .as_deref()
+                                .and_then(|wp| enforce_content_safety(wp, None, None, None).err())
+                            {
+                                IpcResponse::ProbeResult {
+                                    title: None,
+                                    is_drm: false,
+                                    formats: Vec::new(),
+                                    direct_size: None,
+                                    error: Some(err),
+                                }
+                            } else {
+                                let formats = info
+                                    .formats
+                                    .into_iter()
+                                    .map(|f| IpcMediaFormat {
+                                        id: f.id,
+                                        label: f.label,
+                                        container: f.container,
+                                        height: f.height,
+                                        fps: f.fps.map(|v| v.round() as u32),
+                                        vcodec: f.vcodec,
+                                        acodec: f.acodec,
+                                        filesize_bytes: f.filesize_bytes,
+                                        is_audio_only: f.is_audio_only,
+                                        yt_dlp_selector: f.yt_dlp_selector,
+                                    })
+                                    .collect();
+                                IpcResponse::ProbeResult {
+                                    title: Some(info.title),
+                                    is_drm: info.is_drm,
+                                    formats,
+                                    direct_size: None,
+                                    error: None,
+                                }
                             }
                         }
                         Err(err) => IpcResponse::ProbeResult {
@@ -5886,7 +6134,23 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
             page_title,
             links,
         } => {
-            let converted = convert_ipc_page_links(links);
+            if let Err(err) =
+                enforce_content_safety(page_url.trim(), Some(page_url.trim()), None, None)
+            {
+                return IpcResponse::Error { message: err };
+            }
+            let converted: Vec<GrabbedLink> = convert_ipc_page_links(links)
+                .into_iter()
+                .filter(|link| {
+                    enforce_content_safety(
+                        &link.url,
+                        Some(page_url.trim()),
+                        None,
+                        Some(&link.filename),
+                    )
+                    .is_ok()
+                })
+                .collect();
             let count = converted.len();
             let safe_page_url = validate_download_url(page_url.trim())
                 .map(|u| u.as_str().to_string())
@@ -6143,6 +6407,8 @@ pub fn run() {
             smart_probe_batch,
             enqueue_batch_downloads,
             crawl_site_links,
+            get_visual_nsfw_status,
+            install_visual_nsfw_model,
             take_pending_page_links,
             refresh_download_link,
             set_download_post_action,

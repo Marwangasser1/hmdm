@@ -117,6 +117,102 @@
   let lastPageHref = location.href;
   let dismissedForKey = null;
   let downloadedForKey = null;
+  let cachedSafetyHref = null;
+  let cachedPageBlocked = false;
+
+  const IS_GOOGLE_HOST = /(^|\.)google\./i.test(location.hostname || '');
+
+  function collectPageMetaTags() {
+    const out = [];
+    try {
+      const metas = document.querySelectorAll('meta');
+      for (const m of metas) {
+        const name = m.getAttribute('name') || '';
+        const property = m.getAttribute('property') || '';
+        const content = m.getAttribute('content') || '';
+        if (name || property || content) {
+          out.push({ name, property, content });
+        }
+      }
+    } catch (_) {}
+    return out;
+  }
+
+  function isCurrentPageSafetyBlocked(forceRefresh) {
+    const safety = globalThis.HmdmSafetyRules;
+    if (!safety || typeof safety.evaluatePageSafety !== 'function') {
+      return false;
+    }
+    if (!forceRefresh && cachedSafetyHref === location.href) {
+      return cachedPageBlocked;
+    }
+    const result = safety.evaluatePageSafety({
+      pageUrl: location.href,
+      metaTags: collectPageMetaTags(),
+    });
+    cachedSafetyHref = location.href;
+    cachedPageBlocked = Boolean(result && result.blocked);
+    return cachedPageBlocked;
+  }
+
+  function buildElementSafetyDescriptor(el, sourceUrl) {
+    let computedFilter = '';
+    try {
+      const style = window.getComputedStyle(el);
+      computedFilter = (style && (style.filter || style.webkitFilter)) || '';
+    } catch (_) {}
+    const dataset = {};
+    try {
+      if (el.dataset) {
+        for (const key of Object.keys(el.dataset)) {
+          dataset[key] = el.dataset[key];
+        }
+      }
+      if (el.attributes) {
+        for (const attr of el.attributes) {
+          if (attr && attr.name && attr.name.startsWith('data-')) {
+            dataset[attr.name] = attr.value;
+          }
+        }
+      }
+    } catch (_) {}
+    let overlayText = '';
+    try {
+      if (el.tagName !== 'IMG' && el.textContent) {
+        overlayText = String(el.textContent).trim().slice(0, 300);
+      }
+    } catch (_) {}
+    return {
+      computedFilter,
+      ariaLabel: el.getAttribute ? el.getAttribute('aria-label') || '' : '',
+      overlayText,
+      title: el.getAttribute ? el.getAttribute('title') || '' : '',
+      className: typeof el.className === 'string' ? el.className : '',
+      dataset,
+      sourceUrl: sourceUrl || '',
+      href: el.getAttribute ? el.getAttribute('href') || '' : '',
+      imgUrl: el.getAttribute ? el.getAttribute('src') || '' : '',
+      dataIurl: el.getAttribute ? el.getAttribute('data-iurl') || '' : '',
+      referrerUrl: location.href,
+    };
+  }
+
+  function isGoogleSafeSearchBlurredImg(img, resolvedSrc) {
+    const safety = globalThis.HmdmSafetyRules;
+    if (!safety || typeof safety.isGoogleSafeSearchBlurredElement !== 'function') {
+      return false;
+    }
+    if (!IS_GOOGLE_HOST || !img) return false;
+    let node = img;
+    for (let depth = 0; node && depth < 6 && node !== document.body && node !== document.documentElement; depth++) {
+      const desc = buildElementSafetyDescriptor(node, depth === 0 ? resolvedSrc : '');
+      if (safety.isGoogleSafeSearchBlurredElement(desc)) {
+        return true;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
 
   function normalizedHost(host) {
     return String(host || '').trim().toLowerCase().replace(/\.+$/, '');
@@ -156,6 +252,8 @@
   function syncSpaNavigation() {
     if (location.href !== lastPageHref) {
       lastPageHref = location.href;
+      cachedSafetyHref = null;
+      cachedPageBlocked = false;
       dismissedForKey = null;
       downloadedForKey = null;
       lastProbeContext = null;
@@ -632,7 +730,7 @@
   }
 
   function showPopoverSafe() {
-    if (!pillWrap || isCurrentSiteHidden()) return;
+    if (!pillWrap || isCurrentSiteHidden() || isCurrentPageSafetyBlocked()) return;
     pillWrap.style.display = 'block';
     if (typeof pillWrap.showPopover === 'function') {
       try {
@@ -697,11 +795,19 @@
 
   function isImageEligible(img) {
     if (!img || !img.isConnected) return false;
+    if (isCurrentPageSafetyBlocked()) return false;
     const rect = img.getBoundingClientRect();
     if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth) {
       return false;
     }
     const src = resolveBestImageUrl(img);
+    const safety = globalThis.HmdmSafetyRules;
+    if (safety && typeof safety.isBlockedSafetyHost === 'function' && src && safety.isBlockedSafetyHost(src).blocked) {
+      return false;
+    }
+    if (isGoogleSafeSearchBlurredImg(img, src)) {
+      return false;
+    }
     const metrics = {
       src,
       width: rect.width,
@@ -720,6 +826,10 @@
   function positionForTarget(el, kind) {
     syncSpaNavigation();
     if (isMinimalSite) return;
+    if (isCurrentPageSafetyBlocked()) {
+      hidePopoverSafe();
+      return;
+    }
     const eligible = kind === 'image' ? isImageEligible(el) : isVideoEligible(el);
     if (isCurrentSiteHidden() || !eligible) {
       hidePopoverSafe();
@@ -1175,6 +1285,7 @@
   }
 
   function collectVisibleImages() {
+    if (isCurrentPageSafetyBlocked()) return [];
     const rules = globalThis.HmdmMediaRules;
     const seen = new Set();
     const out = [];
@@ -2698,7 +2809,7 @@
   function evaluateCapsuleHover(event) {
     syncSpaNavigation();
     if (isMinimalSite) return;
-    if (isCurrentSiteHidden()) {
+    if (isCurrentSiteHidden() || isCurrentPageSafetyBlocked()) {
       hidePopoverSafe();
       return;
     }
@@ -2827,7 +2938,7 @@
       'play',
       () => {
         syncSpaNavigation();
-        if (isCurrentSiteHidden()) return;
+        if (isCurrentSiteHidden() || isCurrentPageSafetyBlocked()) return;
         const key = videoIdentityKey(video);
         if (dismissedForKey === key || downloadedForKey === key) return;
         if (!isVideoEligible(video)) return;
@@ -2848,6 +2959,11 @@
 
   function scanVideos() {
     syncSpaNavigation();
+    if (isCurrentPageSafetyBlocked()) {
+      hidePopoverSafe();
+      if (typeof hideMinimalAnchor === 'function') hideMinimalAnchor();
+      return;
+    }
     const videos = document.querySelectorAll('video');
     for (const v of videos) {
       bindVideo(v);
@@ -2891,7 +3007,7 @@
       'pointerover',
       (e) => {
         syncSpaNavigation();
-        if (isCurrentSiteHidden() || minBusy) return;
+        if (isCurrentSiteHidden() || isCurrentPageSafetyBlocked() || minBusy) return;
         const t = e.target;
         if (minHost && (t === minHost || minHost.contains(t))) return;
         const container = findMinimalContainer(t, e);
@@ -2963,19 +3079,30 @@
   document.addEventListener('auxclick', handleAltClickBypass, { capture: true, passive: true });
 
   function collectRenderedPageLinks() {
+    if (isCurrentPageSafetyBlocked()) return [];
     const raw = [];
+    const safety = globalThis.HmdmSafetyRules;
     const anchors = document.querySelectorAll('a[href]');
     for (const a of anchors) {
+      const href = a.getAttribute('href') || a.href || '';
+      if (safety && typeof safety.isBlockedSafetyHost === 'function' && safety.isBlockedSafetyHost(href).blocked) {
+        continue;
+      }
       raw.push({
-        url: a.getAttribute('href') || a.href || '',
+        url: href,
         text: a.innerText || a.textContent || a.title || '',
         tag: 'a',
       });
     }
     const images = document.querySelectorAll('img[src]');
     for (const img of images) {
+      const imgUrl = img.currentSrc || img.getAttribute('src') || img.src || '';
+      if (isGoogleSafeSearchBlurredImg(img, imgUrl)) continue;
+      if (safety && typeof safety.isBlockedSafetyHost === 'function' && safety.isBlockedSafetyHost(imgUrl).blocked) {
+        continue;
+      }
       raw.push({
-        url: img.currentSrc || img.getAttribute('src') || img.src || '',
+        url: imgUrl,
         text: img.alt || img.title || '',
         tag: 'img',
       });
@@ -3050,6 +3177,10 @@
       }
 
       if (message?.action === 'save_in_tab_image') {
+        if (isCurrentPageSafetyBlocked()) {
+          sendResponse({ ok: false, blocked: true, error: 'Blocked by HMDM Content Safety Shield' });
+          return false;
+        }
         const candidateImg = findSaveCandidateImage(message.url || '');
         if (!candidateImg && window !== window.top) {
           return false;
@@ -3072,6 +3203,10 @@
       }
 
       if (message?.action !== 'save_in_tab_video') return false;
+      if (isCurrentPageSafetyBlocked()) {
+        sendResponse({ ok: false, blocked: true, error: 'Blocked by HMDM Content Safety Shield' });
+        return false;
+      }
       const candidate = findSaveCandidateVideo();
       if (!candidate && window !== window.top) {
         return false;

@@ -43,6 +43,7 @@
         "https://*/*"
       ],
       "js": [
+        "safety_rules.js",
         "media_rules.js",
         "content.js"
       ],

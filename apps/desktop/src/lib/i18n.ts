@@ -214,6 +214,21 @@ export interface UiDictionary {
   optHttp2Title: string;
   optHttp2Desc: string;
   // Security & Torrent Tab
+  optSafetyShieldTitle: string;
+  optSafetyShieldDesc: string;
+  optSafetyShieldBadge: string;
+  optSafetyCatAdult: string;
+  optSafetyCatGambling: string;
+  optSafetyCatMalware: string;
+  optSafetyCatMasquerading: string;
+  optVisualNsfwTitle: string;
+  optVisualNsfwDesc: string;
+  optVisualNsfwInstalled: string;
+  optVisualNsfwNotDownloaded: string;
+  optVisualNsfwChecking: string;
+  optVisualNsfwDownloadBtn: string;
+  optVisualNsfwDownloadingBtn: string;
+  optVisualNsfwOfflineNote: string;
   optSocialProtectTitle: string;
   optSocialProtectDesc: string;
   optSocialProtectBadge: string;
@@ -678,6 +693,23 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     optHttp2Title: 'Enable HTTP/2 Multiplexing (Optional)',
     optHttp2Desc:
       'Off by default so HTTP/1.1 multi-connection segmentation delivers maximum throughput. Turn on only if a server or proxy specifically benefits from HTTP/2.',
+    optSafetyShieldTitle: 'Content Safety Shield (Always-On)',
+    optSafetyShieldDesc:
+      'Built-in mandatory protection that blocks unsafe domains, age-restricted streams, and deceptive double-extension executables offline with zero telemetry. Cannot be disabled.',
+    optSafetyShieldBadge: 'Always Active',
+    optSafetyCatAdult: 'Adult +18',
+    optSafetyCatGambling: 'Gambling',
+    optSafetyCatMalware: 'Malware & Phishing',
+    optSafetyCatMasquerading: 'Masquerading Executables',
+    optVisualNsfwTitle: 'Local Visual AI Filter (ONNX)',
+    optVisualNsfwDesc:
+      'Scans completed raster images 100% locally on your CPU using an offline quantized ONNX vision model and automatically deletes explicit (+18) images.',
+    optVisualNsfwInstalled: 'Installed',
+    optVisualNsfwNotDownloaded: 'Not Downloaded',
+    optVisualNsfwChecking: 'Checking...',
+    optVisualNsfwDownloadBtn: 'Download Local AI Model',
+    optVisualNsfwDownloadingBtn: 'Downloading & Verifying SHA-256...',
+    optVisualNsfwOfflineNote: '100% offline local inference — no images ever leave your PC.',
     optSocialProtectTitle: 'Social Account Lock Protection (ACCOUNT_LOCK_SITES)',
     optSocialProtectDesc:
       'HMDM never forwards browser session cookies to yt-dlp on sensitive social networks so your accounts stay safe from suspicious-activity locks.',
@@ -1141,6 +1173,23 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     optHttp2Title: 'تفعيل HTTP/2 Multiplexing (اختياري)',
     optHttp2Desc:
       'مغلق افتراضيًا للإبقاء على HTTP/1.1 متعدد الاتصالات لأقصى سرعة تحميل. فعّله فقط إذا كان السيرفر أو البروكسي يستفيد من HTTP/2.',
+    optSafetyShieldTitle: 'درع أمان المحتوى (مفعّل دائمًا)',
+    optSafetyShieldDesc:
+      'حماية مدمجة إلزامية تحظر النطاقات غير الآمنة والمحتوى المقيد عمريًا والملفات التنفيذية المخادعة محليًا بدون أي تتبع. لا يمكن تعطيلها.',
+    optSafetyShieldBadge: 'مفعّل إلزاميًا',
+    optSafetyCatAdult: 'محتوى للبالغين +18',
+    optSafetyCatGambling: 'المقامرة والرهانات',
+    optSafetyCatMalware: 'البرمجيات الخبيثة والتصيّد',
+    optSafetyCatMasquerading: 'الملفات التنفيذية المخادعة',
+    optVisualNsfwTitle: 'مرشّح الصور البصري بالذكاء الاصطناعي المحلي (ONNX)',
+    optVisualNsfwDesc:
+      'يفحص الصور المكتملة محليًا بنسبة 100% على جهازك عبر نموذج رؤية ONNX غير متصل بالإنترنت ويحذف الصور الفاضحة (+18) تلقائيًا.',
+    optVisualNsfwInstalled: 'مثبّت وجاهز',
+    optVisualNsfwNotDownloaded: 'غير محمّل',
+    optVisualNsfwChecking: 'جاري الفحص...',
+    optVisualNsfwDownloadBtn: 'تحميل نموذج الذكاء الاصطناعي المحلي',
+    optVisualNsfwDownloadingBtn: 'جاري التحميل والتحقق من SHA-256...',
+    optVisualNsfwOfflineNote: 'تشغيل محلي كامل بدون إنترنت — لا تغادر أي صورة جهازك أبدًا.',
     optSocialProtectTitle: 'حماية حسابات التواصل الاجتماعي (ACCOUNT_LOCK_SITES)',
     optSocialProtectDesc:
       'لا يرسل HMDM كوكيز جلساتك أبدًا إلى yt-dlp على مواقع التواصل الحساسة لحماية حساباتك من الإغلاق أو الاشتباه الأمني.',

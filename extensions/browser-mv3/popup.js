@@ -34,6 +34,9 @@ const STRINGS = {
     imagesHeading: 'Page Photos',
     downloadImageBtn: 'Download Photo',
     drmBlockedMsg: 'This stream is DRM-protected and cannot be downloaded.',
+    safetyBlockedTitle: 'Content Safety Shield Active',
+    safetyBlockedMsg:
+      'Downloads are blocked on this site by HMDM\'s always-on Content Safety Shield (+18, Gambling, Malware & Phishing).',
     interceptLabel: 'Capture browser file downloads',
     unhideSiteBtn: 'Re-enable floating button on this site',
     themeAuto: 'Auto',
@@ -90,6 +93,9 @@ const STRINGS = {
     imagesHeading: 'صور الصفحة',
     downloadImageBtn: 'تحميل الصورة',
     drmBlockedMsg: 'هذا البث محمي بتقنية DRM ولا يمكن تحميله.',
+    safetyBlockedTitle: 'درع الأمان المدمج مفعّل',
+    safetyBlockedMsg:
+      'تم حظر التحميل من هذا الموقع تلقائيًا بواسطة درع الأمان المدمج في HMDM (محتوى +18 أو مقامرة أو برمجيات خبيثة/تصيّد).',
     interceptLabel: 'التقاط تحميلات المتصفح تلقائيًا',
     unhideSiteBtn: 'إظهار الزر العائم في هذا الموقع',
     themeAuto: 'تلقائي',
@@ -556,10 +562,34 @@ function shortMediaLabel(url) {
   }
 }
 
+function isActiveTabSafetyBlocked() {
+  const safety = globalThis.HmdmSafetyRules;
+  if (!safety || typeof safety.isBlockedSafetyHost !== 'function') return false;
+  if (!lastTabMedia.pageUrl) return false;
+  return Boolean(safety.isBlockedSafetyHost(lastTabMedia.pageUrl).blocked);
+}
+
 function renderDetectedMedia() {
   if (!mediaContainer) return;
   const dict = t();
   mediaContainer.innerHTML = '';
+
+  if (isActiveTabSafetyBlocked()) {
+    const banner = document.createElement('div');
+    banner.className = 'drm-banner';
+    const titleEl = document.createElement('div');
+    titleEl.textContent = `🛡 ${dict.safetyBlockedTitle}`;
+    const bodyEl = document.createElement('div');
+    bodyEl.style.fontWeight = '400';
+    bodyEl.style.marginTop = '4px';
+    bodyEl.textContent = dict.safetyBlockedMsg;
+    banner.appendChild(titleEl);
+    banner.appendChild(bodyEl);
+    mediaContainer.appendChild(banner);
+    if (grabLinksBtn) grabLinksBtn.disabled = true;
+    return;
+  }
+  if (grabLinksBtn) grabLinksBtn.disabled = false;
 
   if (lastTabMedia.topDrm && lastTabMedia.media.every((m) => m.isDrm)) {
     const banner = document.createElement('div');

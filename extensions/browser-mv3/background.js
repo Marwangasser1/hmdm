@@ -1,5 +1,27 @@
+if (typeof importScripts === 'function' && !globalThis.HmdmSafetyRules) {
+  importScripts('safety_rules.js');
+}
 if (typeof importScripts === 'function' && !globalThis.HmdmMediaRules) {
   importScripts('media_rules.js');
+}
+
+const SAFETY_BLOCK_ERROR =
+  'Blocked by HMDM Content Safety Shield | تم حظر هذا المحتوى بواسطة درع الأمان المدمج في HMDM';
+
+function checkSafetyUrls(urls) {
+  const safety = globalThis.HmdmSafetyRules;
+  if (!safety || typeof safety.isBlockedSafetyHost !== 'function') {
+    return { blocked: false, category: null, matchedHost: null };
+  }
+  for (let i = 0; i < urls.length; i++) {
+    const candidate = urls[i];
+    if (!candidate || typeof candidate !== 'string') continue;
+    const res = safety.isBlockedSafetyHost(candidate);
+    if (res && res.blocked) {
+      return res;
+    }
+  }
+  return { blocked: false, category: null, matchedHost: null };
 }
 
 const HOST_NAME = 'com.hmdm.host';
@@ -311,6 +333,10 @@ function recordDetectedMedia(tabId, url, classification, headers, initiatorUrl, 
   if (typeof tabId !== 'number' || tabId < 0 || !classification) return;
   const rules = globalThis.HmdmMediaRules;
   const normalizedUrl = classification.url || url;
+  const headerRef = (headers && (headers.Referer || headers.referer || headers.Origin || headers.origin)) || null;
+  if (checkSafetyUrls([normalizedUrl, url, initiatorUrl, headerRef]).blocked) {
+    return;
+  }
 
   // Encrypted messaging SW stream URLs are ephemeral; content.js reads the live element directly.
   if (rules && typeof rules.isEncryptedSwMediaUrl === 'function' && rules.isEncryptedSwMediaUrl(normalizedUrl)) {
@@ -320,6 +346,9 @@ function recordDetectedMedia(tabId, url, classification, headers, initiatorUrl, 
   if (classification.kind === 'subtitle') {
     const langMatch = normalizedUrl.match(/[._-](ar|en|ara|eng)\.(?:vtt|srt|ass)/i);
     void queueTabUpdate(tabId, (state) => {
+      if (checkSafetyUrls([state.pageUrl]).blocked) {
+        return { pageUrl: state.pageUrl, media: [], subtitles: [] };
+      }
       const subs = Array.isArray(state.subtitles) ? state.subtitles.slice() : [];
       if (!subs.some((s) => s.url === normalizedUrl)) {
         subs.push({
@@ -338,6 +367,9 @@ function recordDetectedMedia(tabId, url, classification, headers, initiatorUrl, 
   }
 
   void queueTabUpdate(tabId, (state) => {
+    if (checkSafetyUrls([state.pageUrl]).blocked) {
+      return { pageUrl: state.pageUrl, media: [], subtitles: [] };
+    }
     const candidate = {
       url: normalizedUrl,
       kind: classification.kind,
@@ -377,6 +409,17 @@ function recordDetectedMedia(tabId, url, classification, headers, initiatorUrl, 
 function onBeforeSendHeadersListener(details) {
   if (details.tabId < 0) return;
   const headers = normalizeHeaders(details.requestHeaders);
+  if (
+    checkSafetyUrls([
+      details.url,
+      details.initiator,
+      details.documentUrl,
+      headers.Referer,
+      headers.Origin,
+    ]).blocked
+  ) {
+    return;
+  }
   requestHeadersCache.set(details.requestId, headers);
   if (requestHeadersCache.size > 500) {
     const firstKey = requestHeadersCache.keys().next().value;
@@ -423,6 +466,17 @@ chrome.webRequest.onHeadersReceived.addListener(
     }
     const headers = requestHeadersCache.get(details.requestId) || {};
     requestHeadersCache.delete(details.requestId);
+    if (
+      checkSafetyUrls([
+        details.url,
+        details.initiator,
+        details.documentUrl,
+        headers.Referer,
+        headers.Origin,
+      ]).blocked
+    ) {
+      return;
+    }
 
     const contentType = extractContentType(details.responseHeaders);
     const rules = globalThis.HmdmMediaRules;
@@ -631,6 +685,10 @@ chrome.runtime.onStartup.addListener(() => {
 
 if (chrome.contextMenus && chrome.contextMenus.onClicked) {
   chrome.contextMenus.onClicked.addListener((info, tab) => {
+    const ctxPageUrl = info.pageUrl || (tab && tab.url) || null;
+    if (checkSafetyUrls([info.linkUrl, info.srcUrl, ctxPageUrl, tab && tab.url]).blocked) {
+      return;
+    }
     if (info.menuItemId === GRAB_PAGE_LINKS_MENU_ID) {
       if (tab && typeof tab.id === 'number' && tab.id >= 0) {
         const pageUrl = info.pageUrl || tab.url || '';
@@ -742,6 +800,9 @@ if (chrome.downloads && chrome.downloads.onCreated) {
     if (!downloadItem || downloadItem.byExtensionId === chrome.runtime.id) return;
     const targetUrl = downloadItem.finalUrl || downloadItem.url || '';
     if (!targetUrl) return;
+    if (checkSafetyUrls([targetUrl, downloadItem.url, downloadItem.referrer]).blocked) {
+      return;
+    }
 
     if (
       bypassTracker.shouldBypass(targetUrl) ||
@@ -876,6 +937,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.action === 'open_page_links') {
+    const checkPage = message.page_url || sender?.tab?.url || '';
+    if (checkSafetyUrls([checkPage, sender?.tab?.url]).blocked) {
+      sendResponse({ ok: false, blocked: true, error: SAFETY_BLOCK_ERROR });
+      return false;
+    }
     if (Array.isArray(message.links)) {
       const pageUrl = message.page_url || sender?.tab?.url || '';
       const pageTitle = message.page_title || sender?.tab?.title || '';
@@ -932,6 +998,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     };
     resolveContextTab((ctxTab) => {
       const pageUrl = message.page_url || ctxTab?.url || null;
+      const msgHeaders = message.headers || {};
+      if (
+        checkSafetyUrls([
+          reqUrl,
+          pageUrl,
+          ctxTab?.url,
+          sender?.tab?.url,
+          msgHeaders.Referer,
+          msgHeaders.referer,
+        ]).blocked
+      ) {
+        sendResponse({ ok: false, blocked: true, error: SAFETY_BLOCK_ERROR });
+        return;
+      }
       void (async () => {
         let headers = Object.assign({}, message.headers || {});
         if (ctxTab && typeof ctxTab.id === 'number' && ctxTab.id >= 0) {
@@ -1003,6 +1083,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.action === 'save_blob_chunk') {
+    const blobPageUrl = message.page_url || sender?.tab?.url || null;
+    if (checkSafetyUrls([blobPageUrl, sender?.tab?.url]).blocked) {
+      sendResponse({ ok: false, blocked: true, error: SAFETY_BLOCK_ERROR });
+      return false;
+    }
     const payload = {
       type: 'save_blob_chunk',
       transfer_id: String(message.transfer_id || ''),
@@ -1024,6 +1109,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const senderTab = sender?.tab;
     const pageUrl = message.page_url || senderTab?.url || null;
     const title = message.title || senderTab?.title || null;
+    const msgHeaders = message.headers || {};
+    if (
+      checkSafetyUrls([
+        reqUrl,
+        message.audio_url,
+        pageUrl,
+        senderTab?.url,
+        msgHeaders.Referer,
+        msgHeaders.referer,
+      ]).blocked
+    ) {
+      sendResponse({ ok: false, blocked: true, error: SAFETY_BLOCK_ERROR });
+      return false;
+    }
 
     const runEnqueue = (tabIdForState) => {
       void (async () => {
