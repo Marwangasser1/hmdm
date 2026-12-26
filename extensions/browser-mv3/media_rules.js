@@ -1185,6 +1185,66 @@
     return { ok: false, reason: 'not_an_image' };
   }
 
+  function extractNormalizedHost(urlOrHost) {
+    if (!urlOrHost || typeof urlOrHost !== 'string') return '';
+    var trimmed = urlOrHost.trim();
+    if (!trimmed) return '';
+    var parsed = safeParseUrl(trimmed);
+    if (parsed && parsed.hostname) {
+      return parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    }
+    var lower = trimmed.toLowerCase();
+    var withoutScheme = lower.replace(/^https?:\/\//, '');
+    var authority = withoutScheme.split(/[/?#]/)[0] || '';
+    var hostOnly = authority.replace(/:\d+$/, '').replace(/\.+$/, '');
+    return hostOnly;
+  }
+
+  function matchBrowserSiteRule(rules, urlOrHost) {
+    if (!Array.isArray(rules) || rules.length === 0) return null;
+    var targetHost = extractNormalizedHost(urlOrHost);
+    if (!targetHost) return null;
+
+    var best = null;
+    var bestIsExact = false;
+    var bestLen = -1;
+
+    for (var i = 0; i < rules.length; i++) {
+      var rule = rules[i];
+      if (!rule || typeof rule !== 'object') continue;
+      if (rule.enabled === false) continue;
+      var pattern = String(rule.host_pattern || '').trim().toLowerCase().replace(/\.+$/, '');
+      if (!pattern) continue;
+
+      var isExact = false;
+      var matchLen = 0;
+      if (pattern.startsWith('*.')) {
+        var suffix = pattern.slice(2);
+        if (!suffix) continue;
+        if (targetHost.length <= suffix.length + 1) continue;
+        if (!targetHost.endsWith('.' + suffix)) continue;
+        isExact = false;
+        matchLen = suffix.length;
+      } else {
+        if (targetHost !== pattern) continue;
+        isExact = true;
+        matchLen = pattern.length;
+      }
+
+      if (
+        best === null ||
+        (isExact && !bestIsExact) ||
+        (isExact === bestIsExact && matchLen > bestLen)
+      ) {
+        best = rule;
+        bestIsExact = isExact;
+        bestLen = matchLen;
+      }
+    }
+
+    return best;
+  }
+
   return {
     classifyMediaUrl: classifyMediaUrl,
     parseMetaEfgParam: parseMetaEfgParam,
@@ -1196,6 +1256,7 @@
     scoreEntry: scoreEntry,
     shouldInterceptBrowserDownload: shouldInterceptBrowserDownload,
     isHostHidden: isHostHidden,
+    matchBrowserSiteRule: matchBrowserSiteRule,
     isEncryptedWebAppHost: isEncryptedWebAppHost,
     isEncryptedSwMediaUrl: isEncryptedSwMediaUrl,
     detectMinimalSiteKey: detectMinimalSiteKey,

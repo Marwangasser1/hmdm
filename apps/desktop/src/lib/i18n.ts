@@ -69,6 +69,11 @@ export interface UiDictionary {
   openFolderBtn: string;
   completedBannerPrefix: string;
   dismissBtn: string;
+  clipboardDetectedPrefix: string;
+  clipboardAddBtn: string;
+  clipboardKindFile: string;
+  clipboardKindMedia: string;
+  clipboardKindMagnet: string;
   copyDiagBtn: string;
   copyDiagDone: string;
   // Post Actions
@@ -165,6 +170,54 @@ export interface UiDictionary {
   optDensityLabel: string;
   optAutostartTitle: string;
   optAutostartDesc: string;
+  // Smart Clipboard Monitor
+  optClipboardTitle: string;
+  optClipboardDesc: string;
+  optClipboardEnableLabel: string;
+  optClipboardEnableDesc: string;
+  optClipboardDirectFilesLabel: string;
+  optClipboardMediaUrlsLabel: string;
+  optClipboardMagnetsLabel: string;
+  optClipboardIgnoredDomainsLabel: string;
+  optClipboardIgnoredDomainsPlaceholder: string;
+  optClipboardDedupeTtlLabel: string;
+  optClipboardSaveBtn: string;
+  optClipboardSavingBtn: string;
+  optClipboardSavedNotice: string;
+  optClipboardSafetyNote: string;
+  // Per-Site Custom Rules
+  optSiteRulesTitle: string;
+  optSiteRulesDesc: string;
+  optSiteRulesEmpty: string;
+  optSiteRulesAddHeading: string;
+  optSiteRulesEditHeading: string;
+  optSiteRulesHostLabel: string;
+  optSiteRulesHostPlaceholder: string;
+  optSiteRulesMaxConnLabel: string;
+  optSiteRulesMaxConnPlaceholder: string;
+  optSiteRulesSpeedLimitLabel: string;
+  optSiteRulesSpeedLimitPlaceholder: string;
+  optSiteRulesSaveDirLabel: string;
+  optSiteRulesSaveDirPlaceholder: string;
+  optSiteRulesHeadersLabel: string;
+  optSiteRulesHeadersPlaceholder: string;
+  optSiteRulesHeadersSavedHint: string;
+  optSiteRulesHeadersClearLabel: string;
+  optSiteRulesDisableFloatingLabel: string;
+  optSiteRulesBypassInterceptLabel: string;
+  optSiteRulesNotesLabel: string;
+  optSiteRulesNotesPlaceholder: string;
+  optSiteRulesSaveBtn: string;
+  optSiteRulesUpdateBtn: string;
+  optSiteRulesSavingBtn: string;
+  optSiteRulesCancelEditBtn: string;
+  optSiteRulesEditBtn: string;
+  optSiteRulesDeleteBtn: string;
+  optSiteRulesSavedNotice: string;
+  optSiteRulesDeletedNotice: string;
+  optSiteRulesBadgeFloatingOff: string;
+  optSiteRulesBadgeBypass: string;
+  optSiteRulesBadgeHeaders: string;
   optConnectionsLabel: string;
   optConnectionsDesc: string;
   optMaxConcurrentLabel: string;
@@ -576,6 +629,11 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     openFolderBtn: 'Folder',
     completedBannerPrefix: 'Download finished:',
     dismissBtn: 'Dismiss',
+    clipboardDetectedPrefix: 'Download link detected in clipboard:',
+    clipboardAddBtn: 'Add Download',
+    clipboardKindFile: 'File',
+    clipboardKindMedia: 'Media',
+    clipboardKindMagnet: 'Magnet',
     copyDiagBtn: 'Copy Diagnostic Report',
     copyDiagDone: 'Report Copied',
     postActionLabel: 'Action On Completion',
@@ -668,6 +726,56 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     optDensityLabel: 'Density',
     optAutostartTitle: 'Launch HMDM automatically with Windows',
     optAutostartDesc: 'Starts silently in the system tray so browser captures work anytime.',
+    optClipboardTitle: 'Smart Clipboard Monitor (Opt-In)',
+    optClipboardDesc:
+      'Watches your clipboard for downloadable file links, video pages, or magnet URIs and offers a 1-click banner inside HMDM. Off by default.',
+    optClipboardEnableLabel: 'Monitor clipboard for downloadable URLs',
+    optClipboardEnableDesc:
+      'Never triggers on normal text or URLs copied from inside HMDM. Zero clipboard reads while turned off.',
+    optClipboardDirectFilesLabel: 'Direct downloadable files (.zip, .mp4, .iso, .pdf, ...)',
+    optClipboardMediaUrlsLabel: 'Media & streaming URLs (YouTube, Vimeo, HLS/DASH, ...)',
+    optClipboardMagnetsLabel: 'BitTorrent Magnet links (magnet:?xt=urn:btih:...)',
+    optClipboardIgnoredDomainsLabel: 'Ignored Domains (comma-separated)',
+    optClipboardIgnoredDomainsPlaceholder: 'internal.corp, docs.example.com',
+    optClipboardDedupeTtlLabel: 'Duplicate suppression window (seconds)',
+    optClipboardSaveBtn: 'Save Clipboard Settings',
+    optClipboardSavingBtn: 'Saving...',
+    optClipboardSavedNotice: 'Clipboard monitor settings saved.',
+    optClipboardSafetyNote:
+      'Always protected by the built-in Content Safety Shield (+18, Gambling, Malware/Phishing, Masquerading Executables).',
+    optSiteRulesTitle: 'Per-Site Custom Rules',
+    optSiteRulesDesc:
+      'Override connections, speed limits, save folder, DPAPI-encrypted request headers, or browser extension behavior per domain (exact host or *.domain wildcard).',
+    optSiteRulesEmpty: 'No per-site custom rules configured yet.',
+    optSiteRulesAddHeading: 'Add Site Rule',
+    optSiteRulesEditHeading: 'Edit Site Rule',
+    optSiteRulesHostLabel: 'Host Pattern',
+    optSiteRulesHostPlaceholder: 'example.com or *.cdn.example.com',
+    optSiteRulesMaxConnLabel: 'Max Connections (1–32)',
+    optSiteRulesMaxConnPlaceholder: 'Default',
+    optSiteRulesSpeedLimitLabel: 'Speed Limit (KB/s)',
+    optSiteRulesSpeedLimitPlaceholder: 'Default',
+    optSiteRulesSaveDirLabel: 'Custom Save Folder (optional)',
+    optSiteRulesSaveDirPlaceholder: 'Use default download folder',
+    optSiteRulesHeadersLabel: 'Custom Request Headers JSON (optional, DPAPI encrypted)',
+    optSiteRulesHeadersPlaceholder: '{"X-Api-Key": "token", "User-Agent": "CustomUA/1.0"}',
+    optSiteRulesHeadersSavedHint: 'Saved encrypted headers (leave blank to keep):',
+    optSiteRulesHeadersClearLabel: 'Clear saved custom headers',
+    optSiteRulesDisableFloatingLabel: 'Disable floating download button on this site',
+    optSiteRulesBypassInterceptLabel: 'Bypass browser download interception & clipboard prompt',
+    optSiteRulesNotesLabel: 'Notes (optional)',
+    optSiteRulesNotesPlaceholder: 'Optional label or reason for this rule',
+    optSiteRulesSaveBtn: 'Add Site Rule',
+    optSiteRulesUpdateBtn: 'Update Site Rule',
+    optSiteRulesSavingBtn: 'Saving...',
+    optSiteRulesCancelEditBtn: 'Cancel Edit',
+    optSiteRulesEditBtn: 'Edit',
+    optSiteRulesDeleteBtn: 'Delete',
+    optSiteRulesSavedNotice: 'Site rule saved.',
+    optSiteRulesDeletedNotice: 'Site rule deleted.',
+    optSiteRulesBadgeFloatingOff: 'No Floating Btn',
+    optSiteRulesBadgeBypass: 'Bypass Intercept',
+    optSiteRulesBadgeHeaders: 'Encrypted Headers',
     optConnectionsLabel: 'Max Connections Per Download',
     optConnectionsDesc:
       'Higher values accelerate direct downloads and video streams using dynamic in-half splitting (1–32).',
@@ -1085,6 +1193,11 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     openFolderBtn: 'المجلد',
     completedBannerPrefix: 'اكتمل التحميل:',
     dismissBtn: 'إخفاء',
+    clipboardDetectedPrefix: 'تم اكتشاف رابط قابل للتحميل في الحافظة:',
+    clipboardAddBtn: 'إضافة تحميل',
+    clipboardKindFile: 'ملف',
+    clipboardKindMedia: 'فيديو/وسائط',
+    clipboardKindMagnet: 'ماجنت',
     copyDiagBtn: 'نسخ تقرير تشخيصي',
     copyDiagDone: 'تم نسخ التقرير',
     postActionLabel: 'الإجراء عند الاكتمال',
@@ -1177,6 +1290,56 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     optDensityLabel: 'الكثافة',
     optAutostartTitle: 'تشغيل HMDM تلقائيًا مع بدء الويندوز',
     optAutostartDesc: 'يعمل في الخلفية بشريط النظام ليكون جاهزًا لأي تحميل من المتصفح.',
+    optClipboardTitle: 'مراقب الحافظة الذكي (اختياري)',
+    optClipboardDesc:
+      'يراقب الحافظة لاكتشاف روابط الملفات المباشرة أو صفحات الفيديو أو روابط Magnet ويعرض شريطًا غير مزعج داخل HMDM. متوقف افتراضيًا.',
+    optClipboardEnableLabel: 'مراقبة الحافظة لاكتشاف الروابط القابلة للتحميل',
+    optClipboardEnableDesc:
+      'لا يعمل على النصوص العادية أو الروابط المنسوخة من داخل HMDM. لا يقرأ الحافظة إطلاقًا وهو متوقف.',
+    optClipboardDirectFilesLabel: 'ملفات التحميل المباشر (.zip, .mp4, .iso, .pdf, ...)',
+    optClipboardMediaUrlsLabel: 'روابط الفيديو والبث (YouTube, Vimeo, HLS/DASH, ...)',
+    optClipboardMagnetsLabel: 'روابط BitTorrent Magnet (magnet:?xt=urn:btih:...)',
+    optClipboardIgnoredDomainsLabel: 'النطاقات المستثناة (مفصولة بفاصلة)',
+    optClipboardIgnoredDomainsPlaceholder: 'internal.corp, docs.example.com',
+    optClipboardDedupeTtlLabel: 'مدة منع التكرار (بالثواني)',
+    optClipboardSaveBtn: 'حفظ إعدادات الحافظة',
+    optClipboardSavingBtn: 'جاري الحفظ...',
+    optClipboardSavedNotice: 'تم حفظ إعدادات مراقب الحافظة.',
+    optClipboardSafetyNote:
+      'محمي دائمًا بدرع أمان المحتوى المدمج (+18، المقامرة، البرمجيات الخبيثة/التصيّد، والملفات التنفيذية المخادعة).',
+    optSiteRulesTitle: 'قواعد مخصصة لكل موقع',
+    optSiteRulesDesc:
+      'تخصيص عدد الاتصالات، حد السرعة، مجلد الحفظ، ترويسات الطلبات المشفّرة بـ DPAPI، أو سلوك إضافة المتصفح لكل نطاق (نطاق محدد أو *.domain).',
+    optSiteRulesEmpty: 'لا توجد قواعد مخصصة لأي موقع حتى الآن.',
+    optSiteRulesAddHeading: 'إضافة قاعدة لموقع',
+    optSiteRulesEditHeading: 'تعديل قاعدة الموقع',
+    optSiteRulesHostLabel: 'نمط النطاق (Host Pattern)',
+    optSiteRulesHostPlaceholder: 'example.com أو *.cdn.example.com',
+    optSiteRulesMaxConnLabel: 'أقصى عدد اتصالات (1–32)',
+    optSiteRulesMaxConnPlaceholder: 'الافتراضي',
+    optSiteRulesSpeedLimitLabel: 'حد السرعة (KB/s)',
+    optSiteRulesSpeedLimitPlaceholder: 'الافتراضي',
+    optSiteRulesSaveDirLabel: 'مجلد حفظ مخصص (اختياري)',
+    optSiteRulesSaveDirPlaceholder: 'استخدام مجلد التحميل الافتراضي',
+    optSiteRulesHeadersLabel: 'ترويسات مخصصة بصيغة JSON (اختياري، مشفّرة بـ DPAPI)',
+    optSiteRulesHeadersPlaceholder: '{"X-Api-Key": "token", "User-Agent": "CustomUA/1.0"}',
+    optSiteRulesHeadersSavedHint: 'ترويسات مشفّرة محفوظة (اتركه فارغًا للإبقاء عليها):',
+    optSiteRulesHeadersClearLabel: 'مسح الترويسات المحفوظة',
+    optSiteRulesDisableFloatingLabel: 'إخفاء زر التحميل العائم في هذا الموقع',
+    optSiteRulesBypassInterceptLabel: 'تجاوز التقاط تحميلات المتصفح وتنبيه الحافظة',
+    optSiteRulesNotesLabel: 'ملاحظات (اختياري)',
+    optSiteRulesNotesPlaceholder: 'وصف مختصر أو سبب هذه القاعدة',
+    optSiteRulesSaveBtn: 'إضافة القاعدة',
+    optSiteRulesUpdateBtn: 'تحديث القاعدة',
+    optSiteRulesSavingBtn: 'جاري الحفظ...',
+    optSiteRulesCancelEditBtn: 'إلغاء التعديل',
+    optSiteRulesEditBtn: 'تعديل',
+    optSiteRulesDeleteBtn: 'حذف',
+    optSiteRulesSavedNotice: 'تم حفظ قاعدة الموقع.',
+    optSiteRulesDeletedNotice: 'تم حذف قاعدة الموقع.',
+    optSiteRulesBadgeFloatingOff: 'إخفاء الزر العائم',
+    optSiteRulesBadgeBypass: 'تجاوز الالتقاط',
+    optSiteRulesBadgeHeaders: 'ترويسات مشفّرة',
     optConnectionsLabel: 'أقصى عدد اتصالات لكل تحميل',
     optConnectionsDesc:
       'القيم الأعلى تسرّع التحميل المباشر والفيديوهات بالتقسيم الديناميكي (من 1 إلى 32).',

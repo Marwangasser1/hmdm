@@ -1015,7 +1015,7 @@ fn v02_to_v03_migration_preserves_downloads_segments_and_settings() {
     let ver: i64 = conn
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(ver, 6);
+    assert_eq!(ver, 7);
     assert!(
         db.list_categories()
             .expect("categories")
@@ -1155,4 +1155,90 @@ fn open_or_recover_backs_up_corrupt_db_and_recreates_fresh_persistent_db() {
 
     let reopened = Database::open(&db_path).expect("reopen recovered persistent db");
     assert!(reopened.get_download(id).unwrap().is_some());
+}
+
+#[test]
+fn v6_to_v7_migration_preserves_rows_seeds_clipboard_settings_and_enables_site_rules() {
+    use core_engine::site_rules::NewSiteRule;
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("v6-to-v7.sqlite");
+    {
+        let mut conn = rusqlite::Connection::open(&db_path).expect("open raw v6");
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .expect("fk on");
+        migrations()
+            .to_version(&mut conn, 6)
+            .expect("migrate to v6");
+        conn.execute(
+            "INSERT INTO downloads (url, source_kind, filename, save_path, category_id, queue_id, status, total_bytes, downloaded_bytes, supports_range, created_at)
+             VALUES ('https://cdn.example.com/existing.iso', 'direct', 'existing.iso', 'D:\\Downloads\\existing.iso', 'compressed', 'main', 'paused', 4096, 1024, 1, 100)",
+            [],
+        )
+        .expect("insert v6 download");
+        let dl_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO segments (download_id, segment_index, start_byte, end_byte, downloaded_bytes, state)
+             VALUES (?1, 0, 0, 4095, 1024, 'active')",
+            [dl_id],
+        )
+        .expect("insert v6 segment");
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES ('theme', '\"graphite\"', 50)",
+            [],
+        )
+        .expect("set user theme");
+    }
+
+    let db = Database::open(&db_path).expect("upgrade v6 -> v7");
+
+    let conn = rusqlite::Connection::open(&db_path).expect("verify user_version");
+    let ver: i64 = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .expect("user_version");
+    assert_eq!(ver, 7);
+
+    // Existing downloads, segments, and user settings remain intact.
+    let list = db.list_downloads().expect("list downloads");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].download.filename, "existing.iso");
+    assert_eq!(list[0].download.downloaded_bytes, 1024);
+    assert_eq!(list[0].segments.len(), 1);
+    assert_eq!(
+        db.get_setting_json("theme").expect("theme"),
+        Some(json!("graphite"))
+    );
+
+    // V7 seeded clipboard settings exist with expected defaults.
+    assert_eq!(
+        db.get_setting_json("clipboard_monitor_enabled")
+            .expect("clipboard_monitor_enabled"),
+        Some(json!(false))
+    );
+    assert_eq!(
+        db.get_setting_json("clipboard_ignored_domains")
+            .expect("clipboard_ignored_domains"),
+        Some(json!([]))
+    );
+    assert_eq!(
+        db.get_setting_json("clipboard_capture_magnets")
+            .expect("clipboard_capture_magnets"),
+        Some(json!(true))
+    );
+    assert_eq!(
+        db.get_setting_json("clipboard_capture_media")
+            .expect("clipboard_capture_media"),
+        Some(json!(true))
+    );
+
+    // site_rules table works immediately after upgrade.
+    let rule_id = db
+        .upsert_site_rule(&NewSiteRule {
+            host_pattern: "*.example.com".to_string(),
+            max_connections: Some(4),
+            ..Default::default()
+        })
+        .expect("insert site rule after v7 upgrade");
+    assert!(rule_id > 0);
+    assert_eq!(db.list_site_rules().expect("list site rules").len(), 1);
 }

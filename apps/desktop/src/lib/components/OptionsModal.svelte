@@ -15,6 +15,7 @@
     type AppUpdateCheckResult,
     type AppUpdateProgressPayload,
     type BrowserDiagnostic,
+    type ClipboardMonitorConfig,
     type DriveSpaceInfo,
     type IpcEventPayload,
     type ProxyMode,
@@ -23,9 +24,11 @@
     type ProxyTestResult,
     type SaveProxySettingsInput,
     type SiteConnectionRecord,
+    type SiteRuleDto,
     type ToolStatus,
     type ToolsBootstrapState,
     type ToolsManifest,
+    type UpsertSiteRuleInput,
     type VisualNsfwStatus,
   } from '../types';
 
@@ -233,6 +236,35 @@
   let savingProxy = $state<boolean>(false);
   let testingProxy = $state<boolean>(false);
   let proxyFeedback = $state<{ ok: boolean; text: string } | null>(null);
+
+  // Smart Clipboard Monitor state (strictly opt-in, default OFF)
+  let clipboardEnabled = $state<boolean>(false);
+  let clipboardCaptureDirectFiles = $state<boolean>(true);
+  let clipboardCaptureMediaUrls = $state<boolean>(true);
+  let clipboardCaptureMagnets = $state<boolean>(true);
+  let clipboardIgnoredDomainsText = $state<string>('');
+  let clipboardDedupeTtlSecs = $state<number>(60);
+  let savingClipboard = $state<boolean>(false);
+  let clipboardFeedback = $state<{ ok: boolean; text: string } | null>(null);
+
+  // Per-Site Custom Rules state
+  let siteRules = $state<SiteRuleDto[]>([]);
+  let loadingSiteRules = $state<boolean>(false);
+  let savingSiteRule = $state<boolean>(false);
+  let siteRuleFeedback = $state<{ ok: boolean; text: string } | null>(null);
+  let editingSiteRuleId = $state<number | null>(null);
+  let editingHasSavedHeaders = $state<boolean>(false);
+  let editingSavedHeaderKeys = $state<string[]>([]);
+  let ruleHostPattern = $state<string>('');
+  let ruleEnabled = $state<boolean>(true);
+  let ruleMaxConnections = $state<string>('');
+  let ruleSpeedLimitKbps = $state<string>('');
+  let ruleSaveDir = $state<string>('');
+  let ruleCustomHeadersJson = $state<string>('');
+  let ruleClearCustomHeaders = $state<boolean>(false);
+  let ruleDisableFloatingButton = $state<boolean>(false);
+  let ruleBypassInterception = $state<boolean>(false);
+  let ruleNotes = $state<string>('');
 
   let effectiveDensity = $derived(density ?? localDensity);
   let effectiveDebridTimeout = $derived(debridTimeoutSecs ?? localDebridTimeout);
@@ -472,6 +504,194 @@
     }
   }
 
+  async function loadClipboardConfig() {
+    try {
+      const cfg = await invoke<ClipboardMonitorConfig>('get_clipboard_monitor_config');
+      clipboardEnabled = Boolean(cfg.enabled);
+      clipboardCaptureDirectFiles = Boolean(cfg.capture_direct_files);
+      clipboardCaptureMediaUrls = Boolean(cfg.capture_media_urls);
+      clipboardCaptureMagnets = Boolean(cfg.capture_magnets);
+      clipboardIgnoredDomainsText = Array.isArray(cfg.ignored_domains)
+        ? cfg.ignored_domains.join(', ')
+        : '';
+      clipboardDedupeTtlSecs =
+        typeof cfg.dedupe_ttl_secs === 'number' && Number.isFinite(cfg.dedupe_ttl_secs)
+          ? cfg.dedupe_ttl_secs
+          : 60;
+    } catch {
+      // Ignore if invoked outside Tauri runtime.
+    }
+  }
+
+  async function handleSaveClipboardConfig() {
+    savingClipboard = true;
+    clipboardFeedback = null;
+    try {
+      const ignored = clipboardIgnoredDomainsText
+        .split(/[\n,]/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      const ttl = Math.max(
+        0,
+        Math.min(86400, Math.round(Number.isFinite(clipboardDedupeTtlSecs) ? clipboardDedupeTtlSecs : 60))
+      );
+      const saved = await invoke<ClipboardMonitorConfig>('save_clipboard_monitor_config', {
+        config: {
+          enabled: clipboardEnabled,
+          capture_direct_files: clipboardCaptureDirectFiles,
+          capture_media_urls: clipboardCaptureMediaUrls,
+          capture_magnets: clipboardCaptureMagnets,
+          ignored_domains: ignored,
+          dedupe_ttl_secs: ttl,
+        },
+      });
+      clipboardEnabled = saved.enabled;
+      clipboardCaptureDirectFiles = saved.capture_direct_files;
+      clipboardCaptureMediaUrls = saved.capture_media_urls;
+      clipboardCaptureMagnets = saved.capture_magnets;
+      clipboardIgnoredDomainsText = saved.ignored_domains.join(', ');
+      clipboardDedupeTtlSecs = saved.dedupe_ttl_secs;
+      clipboardFeedback = { ok: true, text: t.optClipboardSavedNotice };
+    } catch (err) {
+      clipboardFeedback = { ok: false, text: String(err) };
+    } finally {
+      savingClipboard = false;
+    }
+  }
+
+  function resetSiteRuleForm() {
+    editingSiteRuleId = null;
+    editingHasSavedHeaders = false;
+    editingSavedHeaderKeys = [];
+    ruleHostPattern = '';
+    ruleEnabled = true;
+    ruleMaxConnections = '';
+    ruleSpeedLimitKbps = '';
+    ruleSaveDir = '';
+    ruleCustomHeadersJson = '';
+    ruleClearCustomHeaders = false;
+    ruleDisableFloatingButton = false;
+    ruleBypassInterception = false;
+    ruleNotes = '';
+  }
+
+  function startEditSiteRule(rule: SiteRuleDto) {
+    editingSiteRuleId = rule.id;
+    editingHasSavedHeaders = rule.has_custom_headers;
+    editingSavedHeaderKeys = [...rule.custom_header_keys];
+    ruleHostPattern = rule.host_pattern;
+    ruleEnabled = rule.enabled;
+    ruleMaxConnections = rule.max_connections !== null ? String(rule.max_connections) : '';
+    ruleSpeedLimitKbps =
+      rule.speed_limit_bps !== null && rule.speed_limit_bps > 0
+        ? String(Math.round(rule.speed_limit_bps / 1024))
+        : '';
+    ruleSaveDir = rule.save_dir ?? '';
+    ruleCustomHeadersJson = '';
+    ruleClearCustomHeaders = false;
+    ruleDisableFloatingButton = rule.disable_floating_button;
+    ruleBypassInterception = rule.bypass_interception;
+    ruleNotes = rule.notes ?? '';
+    siteRuleFeedback = null;
+  }
+
+  async function loadSiteRules() {
+    loadingSiteRules = true;
+    try {
+      siteRules = await invoke<SiteRuleDto[]>('list_site_rules');
+    } catch {
+      siteRules = [];
+    } finally {
+      loadingSiteRules = false;
+    }
+  }
+
+  async function handleBrowseSiteRuleSaveDir() {
+    try {
+      const picked = await invoke<string | null>('pick_download_folder', {
+        initialDir: ruleSaveDir || downloadDir,
+      });
+      if (picked) {
+        ruleSaveDir = picked;
+      }
+    } catch (err) {
+      siteRuleFeedback = { ok: false, text: String(err) };
+    }
+  }
+
+  async function handleSaveSiteRule() {
+    savingSiteRule = true;
+    siteRuleFeedback = null;
+    try {
+      const parsedConn = ruleMaxConnections.trim() ? parseInt(ruleMaxConnections.trim(), 10) : null;
+      const parsedKbps = ruleSpeedLimitKbps.trim() ? parseInt(ruleSpeedLimitKbps.trim(), 10) : null;
+      const speedBps =
+        parsedKbps !== null && Number.isFinite(parsedKbps) && parsedKbps > 0
+          ? parsedKbps * 1024
+          : null;
+      const rawHeaders = ruleCustomHeadersJson.trim();
+      const input: UpsertSiteRuleInput = {
+        id: editingSiteRuleId,
+        host_pattern: ruleHostPattern.trim(),
+        enabled: ruleEnabled,
+        max_connections: parsedConn !== null && Number.isFinite(parsedConn) ? parsedConn : null,
+        speed_limit_bps: speedBps,
+        save_dir: ruleSaveDir.trim() ? ruleSaveDir.trim() : null,
+        custom_headers_json:
+          !ruleClearCustomHeaders && rawHeaders.length > 0 ? rawHeaders : null,
+        clear_custom_headers: ruleClearCustomHeaders,
+        disable_floating_button: ruleDisableFloatingButton,
+        bypass_interception: ruleBypassInterception,
+        notes: ruleNotes.trim() ? ruleNotes.trim() : null,
+      };
+      await invoke<SiteRuleDto>('upsert_site_rule', { input });
+      await loadSiteRules();
+      resetSiteRuleForm();
+      siteRuleFeedback = { ok: true, text: t.optSiteRulesSavedNotice };
+    } catch (err) {
+      siteRuleFeedback = { ok: false, text: String(err) };
+    } finally {
+      savingSiteRule = false;
+    }
+  }
+
+  async function handleToggleSiteRuleEnabled(rule: SiteRuleDto, nextEnabled: boolean) {
+    siteRuleFeedback = null;
+    try {
+      const input: UpsertSiteRuleInput = {
+        id: rule.id,
+        host_pattern: rule.host_pattern,
+        enabled: nextEnabled,
+        max_connections: rule.max_connections,
+        speed_limit_bps: rule.speed_limit_bps,
+        save_dir: rule.save_dir,
+        custom_headers_json: null,
+        clear_custom_headers: false,
+        disable_floating_button: rule.disable_floating_button,
+        bypass_interception: rule.bypass_interception,
+        notes: rule.notes,
+      };
+      const updated = await invoke<SiteRuleDto>('upsert_site_rule', { input });
+      siteRules = siteRules.map((r) => (r.id === updated.id ? updated : r));
+    } catch (err) {
+      siteRuleFeedback = { ok: false, text: String(err) };
+    }
+  }
+
+  async function handleDeleteSiteRule(id: number) {
+    siteRuleFeedback = null;
+    try {
+      await invoke<boolean>('delete_site_rule', { id });
+      siteRules = siteRules.filter((r) => r.id !== id);
+      if (editingSiteRuleId === id) {
+        resetSiteRuleForm();
+      }
+      siteRuleFeedback = { ok: true, text: t.optSiteRulesDeletedNotice };
+    } catch (err) {
+      siteRuleFeedback = { ok: false, text: String(err) };
+    }
+  }
+
   async function loadBrowserDiagnostics() {
     loadingBrowsers = true;
     try {
@@ -606,6 +826,8 @@
     void loadBrowserDiagnostics();
     void loadProxySettings();
     void loadVisualNsfwStatus();
+    void loadClipboardConfig();
+    void loadSiteRules();
     // Sync optional v0.3 settings from DB if parent didn't pass explicit values
     if (
       debridTimeoutSecs === undefined ||
@@ -883,6 +1105,107 @@
                 </optgroup>
               {/each}
             </select>
+          </div>
+        </div>
+
+        <!-- Smart Clipboard Monitor (Opt-In, Default OFF) -->
+        <div class="space-y-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3">
+          <div>
+            <div class="font-bold">{t.optClipboardTitle}</div>
+            <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optClipboardDesc}</p>
+          </div>
+
+          <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] p-2.5">
+            <input
+              type="checkbox"
+              class="mt-0.5 accent-[var(--hmdm-accent)]"
+              bind:checked={clipboardEnabled}
+              onchange={() => (clipboardFeedback = null)}
+            />
+            <div>
+              <div class="font-bold">{t.optClipboardEnableLabel}</div>
+              <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optClipboardEnableDesc}</div>
+            </div>
+          </label>
+
+          <div class="grid gap-1.5 sm:grid-cols-3">
+            <label class="flex cursor-pointer items-start gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] p-2 text-[11px]">
+              <input
+                type="checkbox"
+                class="mt-0.5 accent-[var(--hmdm-accent)]"
+                bind:checked={clipboardCaptureDirectFiles}
+              />
+              <span>{t.optClipboardDirectFilesLabel}</span>
+            </label>
+            <label class="flex cursor-pointer items-start gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] p-2 text-[11px]">
+              <input
+                type="checkbox"
+                class="mt-0.5 accent-[var(--hmdm-accent)]"
+                bind:checked={clipboardCaptureMediaUrls}
+              />
+              <span>{t.optClipboardMediaUrlsLabel}</span>
+            </label>
+            <label class="flex cursor-pointer items-start gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] p-2 text-[11px]">
+              <input
+                type="checkbox"
+                class="mt-0.5 accent-[var(--hmdm-accent)]"
+                bind:checked={clipboardCaptureMagnets}
+              />
+              <span>{t.optClipboardMagnetsLabel}</span>
+            </label>
+          </div>
+
+          <div class="grid gap-2.5 sm:grid-cols-12">
+            <div class="sm:col-span-8">
+              <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optClipboardIgnored">
+                {t.optClipboardIgnoredDomainsLabel}
+              </label>
+              <input
+                id="optClipboardIgnored"
+                type="text"
+                dir="ltr"
+                placeholder={t.optClipboardIgnoredDomainsPlaceholder}
+                bind:value={clipboardIgnoredDomainsText}
+                class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+              />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optClipboardTtl">
+                {t.optClipboardDedupeTtlLabel}
+              </label>
+              <input
+                id="optClipboardTtl"
+                type="number"
+                min="0"
+                max="86400"
+                step="5"
+                dir="ltr"
+                bind:value={clipboardDedupeTtlSecs}
+                class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <p class="text-[10.5px] text-[var(--hmdm-seg-done)]">🛡 {t.optClipboardSafetyNote}</p>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={savingClipboard}
+              class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-3 py-1.5 text-[11px] font-semibold text-[var(--hmdm-accent-text)] transition hover:bg-[var(--hmdm-accent-hover)] disabled:opacity-50"
+              onclick={() => void handleSaveClipboardConfig()}
+            >
+              {savingClipboard ? t.optClipboardSavingBtn : t.optClipboardSaveBtn}
+            </button>
+            {#if clipboardFeedback}
+              <span
+                class="rounded-[var(--hmdm-radius-sm)] border px-2.5 py-1 text-[11px] font-semibold {clipboardFeedback.ok
+                  ? 'border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] text-[var(--hmdm-seg-done)]'
+                  : 'border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] text-[var(--hmdm-danger)]'}"
+              >
+                {clipboardFeedback.ok ? '✓' : '✕'} {clipboardFeedback.text}
+              </span>
+            {/if}
           </div>
         </div>
 
@@ -1544,6 +1867,285 @@
               ? 'التصميم يُختار تلقائيًا حسب الموقع: سهم صغير ثابت داخل المنشورات والستوريز على إنستجرام وواتساب، والشريط الكامل مع قائمة الجودات على مواقع الفيديو.'
               : 'Style adapts automatically: a small fixed arrow icon inside posts and stories on Instagram and WhatsApp, and the full download bar with qualities on video sites.'}
           </p>
+        </div>
+
+        <!-- Card 4: Per-Site Custom Rules -->
+        <div class="space-y-3 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3.5">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div class="font-bold">{t.optSiteRulesTitle}</div>
+              <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optSiteRulesDesc}</p>
+            </div>
+            <button
+              type="button"
+              disabled={loadingSiteRules}
+              class="shrink-0 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-50"
+              onclick={() => void loadSiteRules()}
+            >
+              {t.refreshBtn}
+            </button>
+          </div>
+
+          {#if siteRules.length === 0}
+            <p class="rounded-[var(--hmdm-radius-sm)] border border-dashed border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-2.5 text-center text-[11px] text-[var(--hmdm-text-muted)]">
+              {t.optSiteRulesEmpty}
+            </p>
+          {:else}
+            <ul class="space-y-1.5">
+              {#each siteRules as rule (rule.id)}
+                <li class="flex flex-wrap items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border-subtle)] bg-[var(--hmdm-surface)] px-3 py-2">
+                  <div class="min-w-0 flex-1 space-y-1">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <input
+                        type="checkbox"
+                        class="accent-[var(--hmdm-accent)]"
+                        checked={rule.enabled}
+                        onchange={(e) =>
+                          void handleToggleSiteRuleEnabled(
+                            rule,
+                            (e.currentTarget as HTMLInputElement).checked
+                          )}
+                      />
+                      <span class="font-mono font-bold {rule.enabled ? '' : 'line-through opacity-55'}">
+                        <bdi dir="ltr">{rule.host_pattern}</bdi>
+                      </span>
+                      {#if rule.max_connections !== null}
+                        <span class="rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-1.5 py-0.5 text-[10px] font-semibold">
+                          <bdi dir="ltr">{rule.max_connections}x</bdi>
+                        </span>
+                      {/if}
+                      {#if rule.speed_limit_bps !== null && rule.speed_limit_bps > 0}
+                        <span class="rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-1.5 py-0.5 text-[10px] font-semibold">
+                          <bdi dir="ltr">{Math.round(rule.speed_limit_bps / 1024)} KB/s</bdi>
+                        </span>
+                      {/if}
+                      {#if rule.has_custom_headers}
+                        <span
+                          class="rounded-[4px] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--hmdm-seg-done)]"
+                          title={rule.custom_header_keys.join(', ')}
+                        >
+                          🔒 {t.optSiteRulesBadgeHeaders} (<bdi dir="ltr">{rule.custom_header_keys.length}</bdi>)
+                        </span>
+                      {/if}
+                      {#if rule.disable_floating_button}
+                        <span class="rounded-[4px] border border-[var(--hmdm-warning-border)] bg-[var(--hmdm-warning-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--hmdm-warning)]">
+                          {t.optSiteRulesBadgeFloatingOff}
+                        </span>
+                      {/if}
+                      {#if rule.bypass_interception}
+                        <span class="rounded-[4px] border border-[var(--hmdm-warning-border)] bg-[var(--hmdm-warning-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--hmdm-warning)]">
+                          {t.optSiteRulesBadgeBypass}
+                        </span>
+                      {/if}
+                    </div>
+                    {#if rule.save_dir || rule.notes}
+                      <div class="flex flex-wrap gap-2 text-[10.5px] text-[var(--hmdm-text-muted)]">
+                        {#if rule.save_dir}
+                          <span class="truncate"><bdi dir="ltr">{rule.save_dir}</bdi></span>
+                        {/if}
+                        {#if rule.notes}
+                          <span>· {rule.notes}</span>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[10.5px] font-semibold hover:bg-[var(--hmdm-surface-hover)]"
+                      onclick={() => startEditSiteRule(rule)}
+                    >
+                      {t.optSiteRulesEditBtn}
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--hmdm-danger)] hover:bg-[var(--hmdm-danger-soft)]"
+                      onclick={() => void handleDeleteSiteRule(rule.id)}
+                    >
+                      {t.optSiteRulesDeleteBtn}
+                    </button>
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+
+          <!-- Add / Edit Site Rule Form -->
+          <div class="space-y-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-bold">
+                {editingSiteRuleId !== null ? t.optSiteRulesEditHeading : t.optSiteRulesAddHeading}
+              </span>
+              {#if editingSiteRuleId !== null}
+                <button
+                  type="button"
+                  class="text-[11px] font-semibold text-[var(--hmdm-text-muted)] hover:underline"
+                  onclick={resetSiteRuleForm}
+                >
+                  {t.optSiteRulesCancelEditBtn}
+                </button>
+              {/if}
+            </div>
+
+            <div class="grid gap-2.5 sm:grid-cols-12">
+              <div class="sm:col-span-6">
+                <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optRuleHost">
+                  {t.optSiteRulesHostLabel}
+                </label>
+                <input
+                  id="optRuleHost"
+                  type="text"
+                  dir="ltr"
+                  placeholder={t.optSiteRulesHostPlaceholder}
+                  bind:value={ruleHostPattern}
+                  class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+                />
+              </div>
+              <div class="sm:col-span-3">
+                <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optRuleMaxConn">
+                  {t.optSiteRulesMaxConnLabel}
+                </label>
+                <input
+                  id="optRuleMaxConn"
+                  type="number"
+                  min="1"
+                  max="32"
+                  dir="ltr"
+                  placeholder={t.optSiteRulesMaxConnPlaceholder}
+                  bind:value={ruleMaxConnections}
+                  class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+                />
+              </div>
+              <div class="sm:col-span-3">
+                <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optRuleSpeed">
+                  {t.optSiteRulesSpeedLimitLabel}
+                </label>
+                <input
+                  id="optRuleSpeed"
+                  type="number"
+                  min="0"
+                  step="64"
+                  dir="ltr"
+                  placeholder={t.optSiteRulesSpeedLimitPlaceholder}
+                  bind:value={ruleSpeedLimitKbps}
+                  class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optRuleSaveDir">
+                {t.optSiteRulesSaveDirLabel}
+              </label>
+              <div class="flex gap-2">
+                <input
+                  id="optRuleSaveDir"
+                  type="text"
+                  dir="ltr"
+                  placeholder={t.optSiteRulesSaveDirPlaceholder}
+                  bind:value={ruleSaveDir}
+                  class="min-w-0 flex-1 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  class="shrink-0 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5 text-[11px] font-semibold hover:bg-[var(--hmdm-surface-hover)]"
+                  onclick={() => void handleBrowseSiteRuleSaveDir()}
+                >
+                  {t.dlgBrowseBtn}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optRuleHeaders">
+                {t.optSiteRulesHeadersLabel}
+              </label>
+              {#if editingHasSavedHeaders}
+                <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] px-2.5 py-1 text-[10.5px] text-[var(--hmdm-seg-done)]">
+                  <span>
+                    🔒 {t.optSiteRulesHeadersSavedHint}
+                    <bdi dir="ltr" class="font-mono font-bold"> {editingSavedHeaderKeys.join(', ')}</bdi>
+                  </span>
+                  <label class="inline-flex cursor-pointer items-center gap-1.5 font-semibold text-[var(--hmdm-danger)]">
+                    <input
+                      type="checkbox"
+                      class="accent-[var(--hmdm-danger)]"
+                      bind:checked={ruleClearCustomHeaders}
+                      onchange={() => {
+                        if (ruleClearCustomHeaders) ruleCustomHeadersJson = '';
+                      }}
+                    />
+                    <span>{t.optSiteRulesHeadersClearLabel}</span>
+                  </label>
+                </div>
+              {/if}
+              <textarea
+                id="optRuleHeaders"
+                rows="2"
+                dir="ltr"
+                disabled={ruleClearCustomHeaders}
+                placeholder={t.optSiteRulesHeadersPlaceholder}
+                bind:value={ruleCustomHeadersJson}
+                class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none disabled:opacity-55"
+              ></textarea>
+            </div>
+
+            <div class="grid gap-2 sm:grid-cols-2">
+              <label class="flex cursor-pointer items-center gap-2 text-[11px]">
+                <input
+                  type="checkbox"
+                  class="accent-[var(--hmdm-accent)]"
+                  bind:checked={ruleDisableFloatingButton}
+                />
+                <span>{t.optSiteRulesDisableFloatingLabel}</span>
+              </label>
+              <label class="flex cursor-pointer items-center gap-2 text-[11px]">
+                <input
+                  type="checkbox"
+                  class="accent-[var(--hmdm-accent)]"
+                  bind:checked={ruleBypassInterception}
+                />
+                <span>{t.optSiteRulesBypassInterceptLabel}</span>
+              </label>
+            </div>
+
+            <div>
+              <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optRuleNotes">
+                {t.optSiteRulesNotesLabel}
+              </label>
+              <input
+                id="optRuleNotes"
+                type="text"
+                placeholder={t.optSiteRulesNotesPlaceholder}
+                bind:value={ruleNotes}
+                class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+              />
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 pt-0.5">
+              <button
+                type="button"
+                disabled={savingSiteRule || !ruleHostPattern.trim()}
+                class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-3 py-1.5 text-[11px] font-semibold text-[var(--hmdm-accent-text)] transition hover:bg-[var(--hmdm-accent-hover)] disabled:opacity-50"
+                onclick={() => void handleSaveSiteRule()}
+              >
+                {savingSiteRule
+                  ? t.optSiteRulesSavingBtn
+                  : editingSiteRuleId !== null
+                    ? t.optSiteRulesUpdateBtn
+                    : t.optSiteRulesSaveBtn}
+              </button>
+              {#if siteRuleFeedback}
+                <span
+                  class="rounded-[var(--hmdm-radius-sm)] border px-2.5 py-1 text-[11px] font-semibold {siteRuleFeedback.ok
+                    ? 'border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] text-[var(--hmdm-seg-done)]'
+                    : 'border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] text-[var(--hmdm-danger)]'}"
+                >
+                  {siteRuleFeedback.ok ? '✓' : '✕'} {siteRuleFeedback.text}
+                </span>
+              {/if}
+            </div>
+          </div>
         </div>
 
         <!-- Collapsed Technical Details -->

@@ -9,6 +9,7 @@ use thiserror::Error;
 
 use crate::secrets::{protect_secret, unprotect_secret};
 use crate::security::SecurityError;
+use crate::site_rules::{NewSiteRule, SiteRule, SiteRuleError};
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS categories (
@@ -176,6 +177,29 @@ ALTER TABLE downloads ADD COLUMN done_ranges_json TEXT;
 CREATE INDEX IF NOT EXISTS idx_downloads_created_id ON downloads(created_at DESC, id DESC);
 "#;
 
+const SCHEMA_V7_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS site_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host_pattern TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    max_connections INTEGER,
+    speed_limit_bps INTEGER,
+    save_dir TEXT,
+    custom_headers_json BLOB,
+    disable_floating_button INTEGER NOT NULL DEFAULT 0,
+    bypass_interception INTEGER NOT NULL DEFAULT 0,
+    notes TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES
+    ('clipboard_monitor_enabled', 'false', 0),
+    ('clipboard_ignored_domains', '[]', 0),
+    ('clipboard_capture_magnets', 'true', 0),
+    ('clipboard_capture_media', 'true', 0);
+"#;
+
 /// File name that switches HMDM into Portable mode when placed beside `hmdm.exe`.
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
 
@@ -247,6 +271,8 @@ pub enum DbError {
     Migration(#[from] rusqlite_migration::Error),
     #[error("Security error: {0}")]
     Security(#[from] SecurityError),
+    #[error("Site rule error: {0}")]
+    SiteRule(#[from] SiteRuleError),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("I/O error: {0}")]
@@ -639,6 +665,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(SCHEMA_V4_SQL),
         M::up(SCHEMA_V5_SQL),
         M::up(SCHEMA_V6_SQL),
+        M::up(SCHEMA_V7_SQL),
     ])
 }
 
@@ -1463,6 +1490,7 @@ impl Database {
             "streams" => "SELECT COUNT(*) FROM streams",
             "tool_versions" => "SELECT COUNT(*) FROM tool_versions",
             "settings" => "SELECT COUNT(*) FROM settings",
+            "site_rules" => "SELECT COUNT(*) FROM site_rules",
             other => {
                 return Err(DbError::Sqlite(rusqlite::Error::InvalidParameterName(
                     other.to_string(),
@@ -1837,5 +1865,131 @@ impl Database {
             map.insert(k, serde_json::from_str(&v_raw)?);
         }
         Ok(map)
+    }
+
+    // -----------------------------------------------------------------------
+    // V7: per-site custom rules (`site_rules`) with DPAPI-encrypted headers
+    // -----------------------------------------------------------------------
+
+    pub fn upsert_site_rule(&self, rule: &NewSiteRule) -> Result<i64, DbError> {
+        let validated = crate::site_rules::validate_site_rule(rule)?;
+        let encrypted_headers = match &validated.custom_headers_json {
+            Some(raw) if !raw.is_empty() => Some(protect_secret(raw.as_bytes())?),
+            _ => None,
+        };
+        let max_connections = validated.max_connections.map(i64::from);
+        let speed_limit_bps = validated
+            .speed_limit_bps
+            .map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        let now = now_unix_secs();
+
+        let id: i64 = self.conn.query_row(
+            "INSERT INTO site_rules (
+                host_pattern, enabled, max_connections, speed_limit_bps, save_dir,
+                custom_headers_json, disable_floating_button, bypass_interception,
+                notes, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+            ON CONFLICT(host_pattern) DO UPDATE SET
+                enabled = excluded.enabled,
+                max_connections = excluded.max_connections,
+                speed_limit_bps = excluded.speed_limit_bps,
+                save_dir = excluded.save_dir,
+                custom_headers_json = excluded.custom_headers_json,
+                disable_floating_button = excluded.disable_floating_button,
+                bypass_interception = excluded.bypass_interception,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at
+            RETURNING id",
+            params![
+                validated.host_pattern,
+                i64::from(validated.enabled),
+                max_connections,
+                speed_limit_bps,
+                validated.save_dir,
+                encrypted_headers,
+                i64::from(validated.disable_floating_button),
+                i64::from(validated.bypass_interception),
+                validated.notes,
+                now,
+            ],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_site_rules(&self) -> Result<Vec<SiteRule>, DbError> {
+        struct RawSiteRuleRow {
+            id: i64,
+            host_pattern: String,
+            enabled: bool,
+            max_connections: Option<i64>,
+            speed_limit_bps: Option<i64>,
+            save_dir: Option<String>,
+            headers_blob: Option<Vec<u8>>,
+            disable_floating_button: bool,
+            bypass_interception: bool,
+            notes: Option<String>,
+        }
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, host_pattern, enabled, max_connections, speed_limit_bps, save_dir,
+                    custom_headers_json, disable_floating_button, bypass_interception, notes
+             FROM site_rules
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RawSiteRuleRow {
+                id: row.get(0)?,
+                host_pattern: row.get(1)?,
+                enabled: row.get::<_, i64>(2)? != 0,
+                max_connections: row.get(3)?,
+                speed_limit_bps: row.get(4)?,
+                save_dir: row.get(5)?,
+                headers_blob: row.get(6)?,
+                disable_floating_button: row.get::<_, i64>(7)? != 0,
+                bypass_interception: row.get::<_, i64>(8)? != 0,
+                notes: row.get(9)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for row_res in rows {
+            let raw = row_res?;
+            let custom_headers_json = match raw.headers_blob {
+                Some(ciphertext) if !ciphertext.is_empty() => {
+                    let plain = unprotect_secret(&ciphertext)?;
+                    let text = String::from_utf8(plain)
+                        .map_err(|e| SecurityError::Dpapi(format!("UTF-8 decode failed: {e}")))?;
+                    Some(text)
+                }
+                _ => None,
+            };
+
+            out.push(SiteRule {
+                id: raw.id,
+                host_pattern: raw.host_pattern,
+                enabled: raw.enabled,
+                max_connections: raw.max_connections.and_then(|v| u32::try_from(v).ok()),
+                speed_limit_bps: raw.speed_limit_bps.and_then(|v| u64::try_from(v).ok()),
+                save_dir: raw.save_dir,
+                custom_headers_json,
+                disable_floating_button: raw.disable_floating_button,
+                bypass_interception: raw.bypass_interception,
+                notes: raw.notes,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_site_rule(&self, id: i64) -> Result<bool, DbError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM site_rules WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    pub fn match_site_rule_for_url(&self, url_or_host: &str) -> Result<Option<SiteRule>, DbError> {
+        let rules = self.list_site_rules()?;
+        Ok(crate::site_rules::match_site_rule(&rules, url_or_host).cloned())
     }
 }

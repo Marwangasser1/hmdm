@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { invoke } from '@tauri-apps/api/core';
   import type { UiDictionary } from '../i18n';
   import {
     formatBytes,
@@ -265,6 +266,7 @@
 
   async function handleCopyUrl(url: string) {
     try {
+      void invoke('mark_internal_clipboard_copy', { url }).catch(() => {});
       await navigator.clipboard.writeText(url);
       urlCopied = true;
       setTimeout(() => {

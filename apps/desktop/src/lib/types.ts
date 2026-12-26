@@ -254,6 +254,53 @@ export interface ProxyTestResult {
   message: string;
 }
 
+export type ClipboardCandidateKind =
+  | { DirectFile: { ext: string } }
+  | 'MediaStream'
+  | 'Magnet';
+
+export interface ClipboardMonitorConfig {
+  enabled: boolean;
+  capture_direct_files: boolean;
+  capture_media_urls: boolean;
+  capture_magnets: boolean;
+  ignored_domains: string[];
+  dedupe_ttl_secs: number;
+}
+
+export interface ClipboardDetectedPayload {
+  url: string;
+  kind: ClipboardCandidateKind;
+}
+
+export interface SiteRuleDto {
+  id: number;
+  host_pattern: string;
+  enabled: boolean;
+  max_connections: number | null;
+  speed_limit_bps: number | null;
+  save_dir: string | null;
+  has_custom_headers: boolean;
+  custom_header_keys: string[];
+  disable_floating_button: boolean;
+  bypass_interception: boolean;
+  notes: string | null;
+}
+
+export interface UpsertSiteRuleInput {
+  id: number | null;
+  host_pattern: string;
+  enabled: boolean;
+  max_connections: number | null;
+  speed_limit_bps: number | null;
+  save_dir: string | null;
+  custom_headers_json: string | null;
+  clear_custom_headers: boolean;
+  disable_floating_button: boolean;
+  bypass_interception: boolean;
+  notes: string | null;
+}
+
 export interface BrowserDiagnostic {
   id: string;
   name: string;

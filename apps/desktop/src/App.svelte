@@ -33,6 +33,8 @@
     type AppUpdateCheckResult,
     type AppUpdateProgressPayload,
     type CategoryFilter,
+    type ClipboardCandidateKind,
+    type ClipboardDetectedPayload,
     type DownloadCompletedPayload,
     type DownloadItem,
     type DownloadProgressPayload,
@@ -142,6 +144,7 @@
   let downloads = $state<DownloadItem[]>([]);
   let errorMsg = $state<string | null>(null);
   let completedBanner = $state<DownloadCompletedPayload | null>(null);
+  let clipboardBanner = $state<ClipboardDetectedPayload | null>(null);
   let shutdownCountdown = $state<ShutdownCountdownPayload | null>(null);
   let toolsBootstrap = $state<ToolsBootstrapState>({
     phase: 'idle',
@@ -638,6 +641,24 @@
     }
   }
 
+  function clipboardKindLabel(kind: ClipboardCandidateKind): string {
+    if (kind === 'MediaStream') return t.clipboardKindMedia;
+    if (kind === 'Magnet') return t.clipboardKindMagnet;
+    if (typeof kind === 'object' && 'DirectFile' in kind && kind.DirectFile.ext) {
+      return `${t.clipboardKindFile} (.${kind.DirectFile.ext})`;
+    }
+    return t.clipboardKindFile;
+  }
+
+  async function copyUrlToClipboard(url: string) {
+    try {
+      void invoke('mark_internal_clipboard_copy', { url }).catch(() => {});
+      await navigator.clipboard.writeText(url);
+    } catch {
+      // Ignore clipboard write failures in restricted contexts.
+    }
+  }
+
   function openAddUrlDialog(initialUrl = '') {
     dialogRequest = {
       mode: 'add',
@@ -1106,6 +1127,11 @@
         completedBanner = event.payload;
         void refreshDownloadsList();
       }),
+      listen<ClipboardDetectedPayload>('hmdm://clipboard-url-detected', (event) => {
+        if (event.payload && event.payload.url) {
+          clipboardBanner = event.payload;
+        }
+      }),
       listen<ToolsBootstrapState>('hmdm://tools-bootstrap', (event) => {
         toolsBootstrap = event.payload;
       }),
@@ -1478,6 +1504,43 @@
       {#if appUpdateError}
         <div class="text-[11px] font-medium text-[var(--hmdm-danger)]">{appUpdateError}</div>
       {/if}
+    </div>
+  {/if}
+
+  {#if clipboardBanner}
+    <div
+      class="mx-3 mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[var(--hmdm-radius)] border border-[var(--hmdm-accent)]/40 bg-[var(--hmdm-accent-soft)] px-3 py-1.5 text-xs"
+    >
+      <div class="flex min-w-0 flex-1 items-center gap-2">
+        <span class="shrink-0 rounded-[4px] border border-[var(--hmdm-accent)]/40 bg-[var(--hmdm-surface)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--hmdm-accent)]">
+          {clipboardKindLabel(clipboardBanner.kind)}
+        </span>
+        <span class="shrink-0 font-semibold text-[var(--hmdm-text)]">{t.clipboardDetectedPrefix}</span>
+        <span class="min-w-0 truncate text-[11px] text-[var(--hmdm-text-muted)]" title={clipboardBanner.url}>
+          <bdi dir="ltr">{clipboardBanner.url}</bdi>
+        </span>
+      </div>
+      <div class="flex shrink-0 items-center gap-1.5">
+        <button
+          type="button"
+          class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)]"
+          onclick={() => {
+            if (!clipboardBanner) return;
+            const url = clipboardBanner.url;
+            clipboardBanner = null;
+            openAddUrlDialog(url);
+          }}
+        >
+          {t.clipboardAddBtn}
+        </button>
+        <button
+          type="button"
+          class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-0.5 text-[11px] text-[var(--hmdm-text)] hover:bg-[var(--hmdm-surface-hover)]"
+          onclick={() => (clipboardBanner = null)}
+        >
+          {t.dismissBtn}
+        </button>
+      </div>
     </div>
   {/if}
 
@@ -2038,7 +2101,7 @@
       <button
         type="button"
         class="block w-full px-3 py-1.5 text-start hover:bg-[var(--hmdm-surface-hover)]"
-        onclick={() => void navigator.clipboard.writeText(ctxItem.url)}
+        onclick={() => void copyUrlToClipboard(ctxItem.url)}
       >
         {t.ctxCopyUrl}
       </button>
