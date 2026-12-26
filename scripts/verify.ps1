@@ -27,15 +27,11 @@ try {
     # 1. Governance files & line budgets
     $requiredFiles = @(
         'README.md',
-        'AGENTS.md',
-        'CLAUDE.md',
         '.gitignore',
-        '.agents\MEMORY.md',
         'docs\TASKS.md',
         'docs\01-idm-complete-features.md',
         'docs\02-tech-stack-and-tools-research.md',
-        'docs\03-master-plan-and-architecture.md',
-        'docs\04-opus-review.md'
+        'docs\03-master-plan-and-architecture.md'
     )
     foreach ($rf in $requiredFiles) {
         if (Test-Path -LiteralPath $rf) { Pass "Exists: $rf" } else { Fail "Missing required file: $rf" }
@@ -48,14 +44,26 @@ try {
         Fail "Expected at least 5 ADR files in docs\adr"
     }
 
-    $agentsLines = (Get-Content -LiteralPath 'AGENTS.md' -Encoding UTF8).Count
-    if ($agentsLines -le 150) { Pass "AGENTS.md line budget OK ($agentsLines / 150)" } else { Fail "AGENTS.md too long ($agentsLines > 150)" }
+    if (Test-Path -LiteralPath 'AGENTS.md') {
+        $agentsLines = (Get-Content -LiteralPath 'AGENTS.md' -Encoding UTF8).Count
+        if ($agentsLines -le 150) { Pass "AGENTS.md line budget OK ($agentsLines / 150)" } else { Fail "AGENTS.md too long ($agentsLines > 150)" }
+    } else {
+        Info "AGENTS.md not present (local-only, gitignored) - skipping"
+    }
 
-    $memoryLines = (Get-Content -LiteralPath '.agents\MEMORY.md' -Encoding UTF8).Count
-    if ($memoryLines -le 100) { Pass ".agents\MEMORY.md line budget OK ($memoryLines / 100)" } else { Fail ".agents\MEMORY.md too long ($memoryLines > 100)" }
+    if (Test-Path -LiteralPath '.agents\MEMORY.md') {
+        $memoryLines = (Get-Content -LiteralPath '.agents\MEMORY.md' -Encoding UTF8).Count
+        if ($memoryLines -le 100) { Pass ".agents\MEMORY.md line budget OK ($memoryLines / 100)" } else { Fail ".agents\MEMORY.md too long ($memoryLines > 100)" }
+    } else {
+        Info ".agents\MEMORY.md not present (local-only, gitignored) - skipping"
+    }
 
-    $claudeText = (Get-Content -LiteralPath 'CLAUDE.md' -Raw -Encoding UTF8).Trim()
-    if ($claudeText -eq '@AGENTS.md') { Pass "CLAUDE.md points to @AGENTS.md" } else { Fail "CLAUDE.md must contain only '@AGENTS.md'" }
+    if (Test-Path -LiteralPath 'CLAUDE.md') {
+        $claudeText = (Get-Content -LiteralPath 'CLAUDE.md' -Raw -Encoding UTF8).Trim()
+        if ($claudeText -eq '@AGENTS.md') { Pass "CLAUDE.md points to @AGENTS.md" } else { Fail "CLAUDE.md must contain only '@AGENTS.md'" }
+    } else {
+        Info "CLAUDE.md not present (local-only, gitignored) - skipping"
+    }
 
     # 2. Brand consistency check (ignore historical 04-opus-review.md and scripts\verify.ps1 itself)
     $driftHits = @()

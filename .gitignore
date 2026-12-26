@@ -36,3 +36,22 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Local store IDs & personal publishing notes
+.local/
+*.local.md
+*.local.json
+
+# AI / coding assistant configuration, memory & review artifacts
+.agent/
+.agents/
+.claude/
+.cursor/
+.cursorrules
+.gemini/
+.windsurf/
+.github/copilot-instructions.md
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+docs/04-opus-review.md
