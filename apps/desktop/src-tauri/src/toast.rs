@@ -79,6 +79,26 @@ pub fn show_completion_toast(
     Ok(())
 }
 
+pub fn show_alert_toast(title: &str, body: &str) -> Result<(), String> {
+    let safe_title = escape_xml(title);
+    let safe_body = escape_xml(body);
+    let xml_str = format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>{safe_title}</text><text>{safe_body}</text></binding></visual></toast>"#
+    );
+    let doc = XmlDocument::new().map_err(|e| format!("XmlDocument::new failed: {e}"))?;
+    doc.LoadXml(&HSTRING::from(xml_str))
+        .map_err(|e| format!("XmlDocument::LoadXml failed: {e}"))?;
+    let toast = ToastNotification::CreateToastNotification(&doc)
+        .map_err(|e| format!("CreateToastNotification failed: {e}"))?;
+    let notifier =
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))
+            .map_err(|e| format!("CreateToastNotifierWithId failed: {e}"))?;
+    notifier
+        .Show(&toast)
+        .map_err(|e| format!("ToastNotifier::Show failed: {e}"))?;
+    Ok(())
+}
+
 fn to_wide_null(path: &Path) -> Vec<u16> {
     path.as_os_str()
         .encode_wide()

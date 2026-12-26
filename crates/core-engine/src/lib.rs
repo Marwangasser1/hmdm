@@ -1,5 +1,6 @@
 pub mod app_updater;
 pub mod batch;
+pub mod content_safety;
 pub mod db;
 pub mod defender;
 pub mod formats;
@@ -20,3 +21,4 @@ pub mod security;
 pub mod sidecars;
 pub mod tools;
 pub mod torrent;
+pub mod visual_nsfw;

@@ -21,6 +21,7 @@
     type ToolStatus,
     type ToolsBootstrapState,
     type ToolsManifest,
+    type VisualNsfwStatus,
   } from '../types';
 
   export type OptionsTab = 'general' | 'connection' | 'security' | 'browser' | 'tools' | 'about';
@@ -70,6 +71,8 @@
     onToggleFallback404ToBrowser?: (checked: boolean) => void;
     avScanEnabled?: boolean;
     onToggleAvScan?: (checked: boolean) => void;
+    visualNsfwFilterEnabled?: boolean;
+    onToggleVisualNsfwFilter?: (checked: boolean) => void;
     torrentStopSeedingDefault?: boolean;
     onToggleTorrentStopSeedingDefault?: (checked: boolean) => void;
     lastUsedConnections?: number | null;
@@ -131,6 +134,8 @@
     onToggleFallback404ToBrowser,
     avScanEnabled,
     onToggleAvScan,
+    visualNsfwFilterEnabled,
+    onToggleVisualNsfwFilter,
     torrentStopSeedingDefault,
     onToggleTorrentStopSeedingDefault,
     lastUsedConnections = null,
@@ -184,7 +189,13 @@
   let localPreferH264 = $state<boolean>(true);
   let localFallback404 = $state<boolean>(true);
   let localAvScan = $state<boolean>(true);
+  let localVisualNsfwEnabled = $state<boolean>(true);
   let localStopSeeding = $state<boolean>(true);
+
+  let visualNsfwStatus = $state<VisualNsfwStatus | null>(null);
+  let loadingVisualNsfwStatus = $state(false);
+  let installingVisualNsfw = $state(false);
+  let visualNsfwError = $state<string | null>(null);
 
   let siteConnections = $state<SiteConnectionRecord[]>([]);
   let loadingSites = $state(false);
@@ -205,6 +216,7 @@
   let effectivePreferH264 = $derived(preferH264Aac ?? localPreferH264);
   let effectiveFallback404 = $derived(fallback404ToBrowser ?? localFallback404);
   let effectiveAvScan = $derived(avScanEnabled ?? localAvScan);
+  let effectiveVisualNsfwEnabled = $derived(visualNsfwFilterEnabled ?? localVisualNsfwEnabled);
   let effectiveStopSeeding = $derived(torrentStopSeedingDefault ?? localStopSeeding);
 
   let currentDrive = $derived.by(() => {
@@ -272,6 +284,38 @@
       onToggleAvScan(checked);
     } else {
       void persistFallbackSetting('av_scan_enabled', checked);
+    }
+  }
+
+  function handleVisualNsfwToggle(checked: boolean) {
+    localVisualNsfwEnabled = checked;
+    if (onToggleVisualNsfwFilter) {
+      onToggleVisualNsfwFilter(checked);
+    } else {
+      void persistFallbackSetting('visual_nsfw_filter_enabled', checked);
+    }
+  }
+
+  async function loadVisualNsfwStatus() {
+    loadingVisualNsfwStatus = true;
+    try {
+      visualNsfwStatus = await invoke<VisualNsfwStatus>('get_visual_nsfw_status');
+    } catch {
+      visualNsfwStatus = null;
+    } finally {
+      loadingVisualNsfwStatus = false;
+    }
+  }
+
+  async function handleInstallVisualNsfwModel() {
+    installingVisualNsfw = true;
+    visualNsfwError = null;
+    try {
+      visualNsfwStatus = await invoke<VisualNsfwStatus>('install_visual_nsfw_model');
+    } catch (err) {
+      visualNsfwError = String(err);
+    } finally {
+      installingVisualNsfw = false;
     }
   }
 
@@ -437,12 +481,14 @@
     activeTab = initialTab;
     void loadSiteConnections();
     void loadBrowserDiagnostics();
+    void loadVisualNsfwStatus();
     // Sync optional v0.3 settings from DB if parent didn't pass explicit values
     if (
       debridTimeoutSecs === undefined ||
       preferH264Aac === undefined ||
       fallback404ToBrowser === undefined ||
       avScanEnabled === undefined ||
+      visualNsfwFilterEnabled === undefined ||
       torrentStopSeedingDefault === undefined
     ) {
       void invoke<Record<string, unknown>>('get_settings')
@@ -451,6 +497,9 @@
           if (typeof s.compat_h264_aac === 'boolean') localPreferH264 = s.compat_h264_aac;
           if (typeof s.browser_fallback_on_404_410 === 'boolean') localFallback404 = s.browser_fallback_on_404_410;
           if (typeof s.av_scan_enabled === 'boolean') localAvScan = s.av_scan_enabled;
+          if (typeof s.visual_nsfw_filter_enabled === 'boolean') {
+            localVisualNsfwEnabled = s.visual_nsfw_filter_enabled;
+          }
           if (typeof s.torrent_stop_seeding_default === 'boolean') {
             localStopSeeding = s.torrent_stop_seeding_default;
           }
@@ -942,6 +991,89 @@
 
       <!-- TAB 3: SECURITY & TORRENT -->
       {:else if activeTab === 'security'}
+        <!-- Mandatory Always-On Content Safety Shield (Read-Only, NO Disable Toggle) -->
+        <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="font-bold text-[var(--hmdm-seg-done)]">🛡 {t.optSafetyShieldTitle}</div>
+            <span class="rounded-[4px] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-surface)] px-2 py-0.5 text-[10px] font-bold text-[var(--hmdm-seg-done)]">
+              🔒 {t.optSafetyShieldBadge}
+            </span>
+          </div>
+          <p class="mt-1 text-[11px] leading-relaxed text-[var(--hmdm-text-muted)]">
+            {t.optSafetyShieldDesc}
+          </p>
+          <div class="mt-2.5 flex flex-wrap gap-1.5">
+            <span class="rounded-[4px] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-surface)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--hmdm-text)]">
+              ✓ {t.optSafetyCatAdult}
+            </span>
+            <span class="rounded-[4px] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-surface)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--hmdm-text)]">
+              ✓ {t.optSafetyCatGambling}
+            </span>
+            <span class="rounded-[4px] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-surface)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--hmdm-text)]">
+              ✓ {t.optSafetyCatMalware}
+            </span>
+            <span class="rounded-[4px] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-surface)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--hmdm-text)]">
+              ✓ {t.optSafetyCatMasquerading}
+            </span>
+          </div>
+        </div>
+
+        <!-- Local Visual AI Filter (ONNX, Default ON, Toggleable) -->
+        <div class="space-y-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3.5">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <label class="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5">
+              <input
+                type="checkbox"
+                class="mt-0.5 accent-[var(--hmdm-accent)]"
+                checked={effectiveVisualNsfwEnabled}
+                onchange={(e) => handleVisualNsfwToggle((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <div>
+                <div class="font-bold">{t.optVisualNsfwTitle}</div>
+                <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optVisualNsfwDesc}</div>
+              </div>
+            </label>
+            <span
+              class="shrink-0 rounded-[4px] border px-2 py-0.5 text-[10px] font-bold {visualNsfwStatus?.ready
+                ? 'border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] text-[var(--hmdm-seg-done)]'
+                : 'border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] text-[var(--hmdm-text-muted)]'}"
+            >
+              {#if loadingVisualNsfwStatus}
+                {t.optVisualNsfwChecking}
+              {:else if visualNsfwStatus?.ready}
+                ✓ {t.optVisualNsfwInstalled}
+              {:else}
+                {t.optVisualNsfwNotDownloaded}
+              {/if}
+            </span>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--hmdm-border-subtle)] pt-2">
+            <span class="text-[10.5px] text-[var(--hmdm-text-muted)]">
+              {t.optVisualNsfwOfflineNote}
+              {#if !visualNsfwStatus?.ready}
+                (<bdi dir="ltr">~{visualNsfwStatus?.total_size_mb_hint ?? 180} MB</bdi>)
+              {/if}
+            </span>
+            {#if !visualNsfwStatus?.ready}
+              <button
+                type="button"
+                disabled={installingVisualNsfw}
+                class="shrink-0 rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-3 py-1.5 text-[11px] font-semibold text-[var(--hmdm-accent-text)] hover:bg-[var(--hmdm-accent-hover)] disabled:opacity-55"
+                onclick={() => void handleInstallVisualNsfwModel()}
+              >
+                {installingVisualNsfw ? t.optVisualNsfwDownloadingBtn : t.optVisualNsfwDownloadBtn}
+              </button>
+            {/if}
+          </div>
+
+          {#if visualNsfwError}
+            <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] px-2.5 py-1.5 text-[11px] text-[var(--hmdm-danger)]">
+              {visualNsfwError}
+            </div>
+          {/if}
+        </div>
+
         <!-- Social Account Protection Card -->
         <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] p-3">
           <div class="flex flex-wrap items-center justify-between gap-2">

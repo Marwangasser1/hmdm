@@ -59,6 +59,8 @@ pub struct ProbedVideoInfo {
     pub thumbnail_url: Option<String>,
     pub uploader: Option<String>,
     pub webpage_url: Option<String>,
+    #[serde(default)]
+    pub age_limit: Option<u32>,
     pub is_drm: bool,
     pub formats: Vec<ProbedVideoFormat>,
 }
@@ -307,6 +309,8 @@ struct RawProbeRoot {
     thumbnail: Option<String>,
     uploader: Option<String>,
     webpage_url: Option<String>,
+    #[serde(default)]
+    age_limit: Option<serde_json::Value>,
     has_drm: Option<bool>,
     #[serde(default)]
     formats: Vec<RawProbeFormat>,
@@ -433,6 +437,11 @@ pub fn parse_yt_dlp_probe_json(raw: &str) -> Result<ProbedVideoInfo, SidecarErro
         clean_formats.push(fmt);
     }
 
+    let age_limit = root
+        .age_limit
+        .as_ref()
+        .and_then(|x| x.as_u64())
+        .map(|n| n as u32);
     let is_drm = saw_drm && clean_formats.is_empty();
     let title = root
         .title
@@ -446,6 +455,7 @@ pub fn parse_yt_dlp_probe_json(raw: &str) -> Result<ProbedVideoInfo, SidecarErro
             thumbnail_url: root.thumbnail,
             uploader: root.uploader,
             webpage_url: root.webpage_url,
+            age_limit,
             is_drm: true,
             formats: Vec::new(),
         });
@@ -732,6 +742,7 @@ pub fn parse_yt_dlp_probe_json(raw: &str) -> Result<ProbedVideoInfo, SidecarErro
         thumbnail_url: root.thumbnail,
         uploader: root.uploader,
         webpage_url: root.webpage_url,
+        age_limit,
         is_drm: false,
         formats: out_formats,
     })
@@ -847,6 +858,7 @@ pub async fn probe_yt_dlp_formats(
                 thumbnail_url: None,
                 uploader: None,
                 webpage_url: None,
+                age_limit: None,
                 is_drm: true,
                 formats: Vec::new(),
             });
