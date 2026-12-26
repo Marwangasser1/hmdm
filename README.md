@@ -12,6 +12,20 @@
 
 ---
 
+## التحميل والتثبيت (Windows) / Download & Install
+
+> **تنبيه مهم:** زر **`Code → Download ZIP`** في GitHub يحمّل **الكود المصدري للمطورين فقط** وليس البرنامج الجاهز للتشغيل. لتجربة البرنامج مباشرة، حمّل من روابط **Releases** الرسمية بالأسفل:
+
+| النسخة | رابط التحميل المباشر (`v0.3.0`) | الوصف |
+| :--- | :--- | :--- |
+| **المثبّت الرسمي (الموصى به / Recommended Installer)** | [HMDM_0.3.0_x64-setup.exe](https://github.com/Marwangasser1/hmdm/releases/download/v0.3.0/HMDM_0.3.0_x64-setup.exe) | يثبّت بدون صلاحيات مدير (Admin)، ينشئ اختصارات سطح المكتب وقائمة ابدأ تلقائيًا، ويربط تكامل المتصفحات. |
+| **النسخة المحمولة (Portable ZIP)** | [HMDM-v0.3.0-windows-x64-portable.zip](https://github.com/Marwangasser1/hmdm/releases/download/v0.3.0/HMDM-v0.3.0-windows-x64-portable.zip) | فك الضغط وشغّل `hmdm.exe` مباشرة بدون تثبيت (يحفظ البيانات بجانب البرنامج). |
+| **كل الإصدارات / All Releases** | [GitHub Releases (`latest`)](https://github.com/Marwangasser1/hmdm/releases/latest) | صفحة الإصدار الرسمي وملف البصمات `SHA256SUMS.txt`. |
+
+**ملاحظة Windows SmartScreen:** لأن البرنامج مفتوح المصدر ومجاني بالكامل ولم يُفعَّل بعد توقيع الكود المجاني، قد تظهر رسالة **"Windows protected your PC"**: اضغط **`More info` / `مزيد من المعلومات`** ← ثم **`Run anyway` / `التشغيل على أي حال`**.
+
+---
+
 ## صور من البرنامج / Screenshots
 
 ### التطبيق الرئيسي والإعدادات
@@ -111,15 +125,12 @@
 | [PRIVACY.md](./PRIVACY.md) | سياسة الخصوصية (EN + AR) متوافقة مع متاجر الإضافات |
 | [docs/STORE-SUBMISSION-FREE.md](./docs/STORE-SUBMISSION-FREE.md) | دليل النشر المجاني `$0` (Edge / Firefox / Opera / Chrome unpacked / SignPath) |
 | [docs/v0.3-roadmap.md](./docs/v0.3-roadmap.md) | خارطة طريق `v0.3.0` ومراجعة مشاكل المنافسين |
-| [AGENTS.md](./AGENTS.md) | دستور المشروع الوحيد (القواعد الإلزامية، المعرفات، المحظورات، وسير العمل) |
-| [.agents/MEMORY.md](./.agents/MEMORY.md) | ذاكرة المشروع الحية (`[fact]` / `[decision]` / `[workaround]`) |
 | [docs/adr/](./docs/adr) | سجلات القرارات المعمارية (`ADR-001` إلى `ADR-005`) |
 | [docs/TASKS.md](./docs/TASKS.md) | قائمة المهام التنفيذية التفصيلية |
 | [scripts/verify.ps1](./scripts/verify.ps1) | سكريبت التحقق الموحد قبل أي تسليم |
 | [01-idm-complete-features.md](./docs/01-idm-complete-features.md) | جرد شامل لكل مميزات IDM وأسلوب التنفيذ |
 | [02-tech-stack-and-tools-research.md](./docs/02-tech-stack-and-tools-research.md) | بحث اختيار التقنيات (`Rust + Tauri v2 + Svelte 5`) |
 | [03-master-plan-and-architecture.md](./docs/03-master-plan-and-architecture.md) | المخطط المعماري الكامل وهيكل الـ Monorepo |
-| [04-opus-review.md](./docs/04-opus-review.md) | المراجعة المعمارية الكاملة |
 | [architecture-diagram.html](./docs/architecture-diagram.html) | صفحة العرض لمخطط المعمارية النهائي |
 
 ---
