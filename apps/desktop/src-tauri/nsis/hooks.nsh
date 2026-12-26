@@ -46,6 +46,7 @@ FunctionEnd
   FileWrite $R8 '  "path": "$R9",$\r$\n'
   FileWrite $R8 '  "type": "stdio",$\r$\n'
   FileWrite $R8 '  "allowed_origins": [$\r$\n'
+  FileWrite $R8 '    "chrome-extension://pcbbdckhbnfgaafjppoladnldnlbfebd/",$\r$\n'
   FileWrite $R8 '    "chrome-extension://npooggihicekechajagjpdaednkngmdb/"$\r$\n'
   FileWrite $R8 '  ]$\r$\n'
   FileWrite $R8 '}$\r$\n'
@@ -75,8 +76,8 @@ FunctionEnd
   ; Per-user background Autostart (--minimized starts silently in Tray)
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "HMDM" '"$INSTDIR\hmdm.exe" --minimized'
 
-  ; Edge External Extension auto-install key (activate once Edge Add-ons ID is issued in Task 0.5; Chrome Web Store skipped):
-  ; WriteRegStr HKCU "Software\Microsoft\Edge\Extensions\<EDGE_EXT_ID>" "update_url" "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+  ; Edge External Extension auto-install key (official Edge Add-ons CRX ID)
+  WriteRegStr HKCU "Software\Microsoft\Edge\Extensions\pcbbdckhbnfgaafjppoladnldnlbfebd" "update_url" "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
@@ -86,6 +87,7 @@ FunctionEnd
   DeleteRegKey HKCU "Software\Vivaldi\NativeMessagingHosts\com.hmdm.host"
   DeleteRegKey HKCU "Software\Opera Software\Opera Stable\NativeMessagingHosts\com.hmdm.host"
   DeleteRegKey HKCU "Software\Mozilla\NativeMessagingHosts\com.hmdm.host"
+  DeleteRegKey HKCU "Software\Microsoft\Edge\Extensions\pcbbdckhbnfgaafjppoladnldnlbfebd"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "HMDM"
   Delete "$LOCALAPPDATA\HMDM\com.hmdm.host.json"
   Delete "$LOCALAPPDATA\HMDM\com.hmdm.host.firefox.json"

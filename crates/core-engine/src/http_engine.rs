@@ -875,6 +875,18 @@ impl RateLimiter {
             Duration::from_secs_f64(-g.0 / self.bps)
         }
     }
+
+    /// Returns unused tokens when a reserved chunk is truncated or taken over before use.
+    fn refund(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        let elapsed = now.duration_since(g.1).as_secs_f64();
+        g.0 = (g.0 + elapsed * self.bps + n as f64).min(self.burst);
+        g.1 = now;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1716,10 +1728,11 @@ async fn stream_response_into_segment(
                 }
                 last_data_at = Instant::now();
                 let pre_allowed = {
-                    let guard = lock_coord(&ctx.coord);
+                    let mut guard = lock_coord(&ctx.coord);
                     if !guard.is_owner(task) {
                         return Ok(StreamEnd::TakenOver);
                     }
+                    guard.last_byte_at[task.vec_idx] = last_data_at;
                     let pending_end = write_offset + buf.len() as u64;
                     let live_end = guard.segments[task.vec_idx].end_byte;
                     let limit = match (live_end, cap_end) {
@@ -1738,6 +1751,7 @@ async fn stream_response_into_segment(
                     if pre_allowed > 0 {
                         let wait = limiter.reserve(pre_allowed);
                         if !wait.is_zero() && sleep_with_cancel(wait, cancel_rx).await {
+                            limiter.refund(pre_allowed);
                             flush_buffer(ctx, task, &mut buf, &mut write_offset, &mut last_flush)
                                 .await?;
                             return Err(HttpEngineError::Paused);
@@ -1749,6 +1763,9 @@ async fn stream_response_into_segment(
                 let (allowed, limit) = {
                     let mut guard = lock_coord(&ctx.coord);
                     if !guard.is_owner(task) {
+                        if let Some(limiter) = &ctx.limiter {
+                            limiter.refund(pre_allowed);
+                        }
                         return Ok(StreamEnd::TakenOver);
                     }
                     let live_end = guard.segments[task.vec_idx].end_byte;
@@ -1763,6 +1780,11 @@ async fn stream_response_into_segment(
                             .min(chunk.len()),
                         None => chunk.len(),
                     };
+                    if pre_allowed > allowed {
+                        if let Some(limiter) = &ctx.limiter {
+                            limiter.refund(pre_allowed - allowed);
+                        }
+                    }
                     guard.reserved_until[task.vec_idx] = pending_end + allowed as u64;
                     guard.last_byte_at[task.vec_idx] = Instant::now();
                     (allowed, limit)
@@ -3423,5 +3445,31 @@ mod tests {
             "completed slot must be reused so segments stay bounded"
         );
         assert!(!coord.done_ranges.is_empty());
+    }
+
+    #[test]
+    fn rate_limiter_refund_restores_unused_tokens_clamped_to_burst() {
+        let limiter = RateLimiter::new(512 * 1024);
+        let wait1 = limiter.reserve(64 * 1024);
+        assert!(
+            wait1 >= Duration::from_millis(100),
+            "reserving 64 KiB at 512 KiB/s from empty bucket should wait ~125ms, got {wait1:?}"
+        );
+
+        // Refund the unused 64 KiB (e.g., TakenOver / shrunk split while sleeping).
+        limiter.refund(64 * 1024);
+        let wait2 = limiter.reserve(32 * 1024);
+        assert!(
+            wait2 < Duration::from_millis(100),
+            "after refund, 32 KiB should only wait ~62.5ms (not ~187.5ms), got {wait2:?}"
+        );
+
+        // Over-refunding must clamp to burst (bps / 4 = 128 KiB), never allowing unbounded burst.
+        limiter.refund(10 * 1024 * 1024);
+        let wait3 = limiter.reserve(256 * 1024);
+        assert!(
+            wait3 >= Duration::from_millis(200),
+            "clamped 128 KiB burst minus 256 KiB should still wait ~250ms, got {wait3:?}"
+        );
     }
 }

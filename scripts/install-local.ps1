@@ -122,7 +122,10 @@ try {
         }
         return $sb.ToString()
     }
-    $allExtensionIds = @($ExtensionId)
+    $allExtensionIds = @('pcbbdckhbnfgaafjppoladnldnlbfebd')
+    if ($ExtensionId -and ($allExtensionIds -notcontains $ExtensionId)) {
+        $allExtensionIds += $ExtensionId
+    }
     foreach ($candidateExtDir in @((Join-Path $installDir 'extension'), $extSource)) {
         if ($candidateExtDir -and (Test-Path -LiteralPath $candidateExtDir)) {
             $unpackedId = Get-ChromiumUnpackedExtensionId -FolderPath $candidateExtDir
