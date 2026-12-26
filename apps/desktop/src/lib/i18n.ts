@@ -187,6 +187,32 @@ export interface UiDictionary {
   optSiteColMaxConn: string;
   optSiteColOkCount: string;
   optSiteClearBtn: string;
+  // Proxy & HTTP/2 Network Card
+  optProxyTitle: string;
+  optProxyDesc: string;
+  optProxyModeLabel: string;
+  optProxyModeSystem: string;
+  optProxyModeDirect: string;
+  optProxyModeManual: string;
+  optProxySchemeLabel: string;
+  optProxyHostLabel: string;
+  optProxyPortLabel: string;
+  optProxyUsernameLabel: string;
+  optProxyPasswordLabel: string;
+  optProxyPasswordSavedPlaceholder: string;
+  optProxyPasswordPlaceholder: string;
+  optProxyClearPasswordLabel: string;
+  optProxyNoProxyLabel: string;
+  optProxyNoProxyDesc: string;
+  optProxyTorrentSocksNote: string;
+  optProxySaveBtn: string;
+  optProxySavingBtn: string;
+  optProxySavedNotice: string;
+  optProxyTestBtn: string;
+  optProxyTestingBtn: string;
+  optProxyLatencySuffix: string;
+  optHttp2Title: string;
+  optHttp2Desc: string;
   // Security & Torrent Tab
   optSocialProtectTitle: string;
   optSocialProtectDesc: string;
@@ -624,6 +650,34 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     optSiteColMaxConn: 'Max Connections',
     optSiteColOkCount: 'Clean Finishes',
     optSiteClearBtn: 'Clear',
+    optProxyTitle: 'Proxy & Network',
+    optProxyDesc:
+      'Route downloads, video probes, and sidecars through System, Direct, or Manual proxy with DPAPI-encrypted credentials.',
+    optProxyModeLabel: 'Proxy Mode',
+    optProxyModeSystem: 'System Proxy',
+    optProxyModeDirect: 'Direct (No Proxy)',
+    optProxyModeManual: 'Manual Proxy',
+    optProxySchemeLabel: 'Scheme',
+    optProxyHostLabel: 'Host',
+    optProxyPortLabel: 'Port',
+    optProxyUsernameLabel: 'Username (optional)',
+    optProxyPasswordLabel: 'Password (optional)',
+    optProxyPasswordSavedPlaceholder: '•••••••• (saved)',
+    optProxyPasswordPlaceholder: 'Enter proxy password',
+    optProxyClearPasswordLabel: 'Clear saved password',
+    optProxyNoProxyLabel: 'Bypass / No Proxy',
+    optProxyNoProxyDesc: 'Comma-separated hosts that bypass the proxy (e.g. localhost, 127.0.0.1, *.local).',
+    optProxyTorrentSocksNote:
+      'Note: BitTorrent (librqbit) only supports SOCKS5 proxies. HTTP/HTTPS manual proxies apply to HTTP downloads and video sidecars; BitTorrent will use direct/system connections.',
+    optProxySaveBtn: 'Save Proxy',
+    optProxySavingBtn: 'Saving...',
+    optProxySavedNotice: 'Proxy settings saved.',
+    optProxyTestBtn: 'Test Connection',
+    optProxyTestingBtn: 'Testing...',
+    optProxyLatencySuffix: 'ms',
+    optHttp2Title: 'Enable HTTP/2 Multiplexing (Optional)',
+    optHttp2Desc:
+      'Off by default so HTTP/1.1 multi-connection segmentation delivers maximum throughput. Turn on only if a server or proxy specifically benefits from HTTP/2.',
     optSocialProtectTitle: 'Social Account Lock Protection (ACCOUNT_LOCK_SITES)',
     optSocialProtectDesc:
       'HMDM never forwards browser session cookies to yt-dlp on sensitive social networks so your accounts stay safe from suspicious-activity locks.',
@@ -1059,6 +1113,34 @@ export const DICTIONARY: Record<Lang, UiDictionary> = {
     optSiteColMaxConn: 'الحد الأقصى للاتصالات',
     optSiteColOkCount: 'نجاحات متتالية',
     optSiteClearBtn: 'مسح',
+    optProxyTitle: 'البروكسي والشبكة',
+    optProxyDesc:
+      'توجيه التحميلات وفحص الفيديو والأدوات عبر بروكسي النظام أو اتصال مباشر أو بروكسي يدوي مع تشفير كلمة المرور عبر Windows DPAPI.',
+    optProxyModeLabel: 'وضع البروكسي',
+    optProxyModeSystem: 'بروكسي النظام',
+    optProxyModeDirect: 'مباشر (بدون بروكسي)',
+    optProxyModeManual: 'بروكسي يدوي',
+    optProxySchemeLabel: 'البروتوكول',
+    optProxyHostLabel: 'المضيف (Host)',
+    optProxyPortLabel: 'المنفذ (Port)',
+    optProxyUsernameLabel: 'اسم المستخدم (اختياري)',
+    optProxyPasswordLabel: 'كلمة المرور (اختياري)',
+    optProxyPasswordSavedPlaceholder: '•••••••• (محفوظة)',
+    optProxyPasswordPlaceholder: 'أدخل كلمة مرور البروكسي',
+    optProxyClearPasswordLabel: 'مسح كلمة المرور المحفوظة',
+    optProxyNoProxyLabel: 'استثناءات البروكسي (No Proxy)',
+    optProxyNoProxyDesc: 'نطاقات مفصولة بفاصلة تتجاوز البروكسي (مثل: localhost, 127.0.0.1, *.local).',
+    optProxyTorrentSocksNote:
+      'ملاحظة: محرك BitTorrent (librqbit) يدعم بروكسي SOCKS5 فقط. بروكسي HTTP/HTTPS اليدوي يعمل مع التحميل المباشر وأدوات الفيديو، بينما يستخدم التورنت الاتصال المباشر/النظام.',
+    optProxySaveBtn: 'حفظ البروكسي',
+    optProxySavingBtn: 'جارٍ الحفظ...',
+    optProxySavedNotice: 'تم حفظ إعدادات البروكسي.',
+    optProxyTestBtn: 'اختبار الاتصال',
+    optProxyTestingBtn: 'جارٍ الاختبار...',
+    optProxyLatencySuffix: 'مللي ثانية',
+    optHttp2Title: 'تفعيل HTTP/2 Multiplexing (اختياري)',
+    optHttp2Desc:
+      'مغلق افتراضيًا للإبقاء على HTTP/1.1 متعدد الاتصالات لأقصى سرعة تحميل. فعّله فقط إذا كان السيرفر أو البروكسي يستفيد من HTTP/2.',
     optSocialProtectTitle: 'حماية حسابات التواصل الاجتماعي (ACCOUNT_LOCK_SITES)',
     optSocialProtectDesc:
       'لا يرسل HMDM كوكيز جلساتك أبدًا إلى yt-dlp على مواقع التواصل الحساسة لحماية حساباتك من الإغلاق أو الاشتباه الأمني.',

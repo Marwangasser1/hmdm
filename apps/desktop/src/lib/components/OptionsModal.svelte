@@ -17,6 +17,11 @@
     type BrowserDiagnostic,
     type DriveSpaceInfo,
     type IpcEventPayload,
+    type ProxyMode,
+    type ProxyScheme,
+    type ProxySettingsDto,
+    type ProxyTestResult,
+    type SaveProxySettingsInput,
     type SiteConnectionRecord,
     type ToolStatus,
     type ToolsBootstrapState,
@@ -174,6 +179,8 @@
   const EDGE_STORE_EXT_ID = 'pcbbdckhbnfgaafjppoladnldnlbfebd';
 
   const THEME_MODES: ThemePreference[] = ['auto', 'daylight', 'graphite'];
+  const PROXY_MODES: ProxyMode[] = ['system', 'direct', 'manual'];
+  const PROXY_SCHEMES: ProxyScheme[] = ['http', 'https', 'socks5'];
   const CONNECTION_PRESETS = [4, 8, 16, 32];
   const CONCURRENT_PRESETS = [1, 2, 3, 4, 5];
   const LOW_SPACE_BYTES = 30 * 1024 * 1024 * 1024;
@@ -199,6 +206,22 @@
   let diagCopied = $state(false);
   let copiedKey = $state<'usdt' | 'instapay' | null>(null);
   let errorMsg = $state<string | null>(null);
+
+  // Proxy & HTTP/2 state
+  let proxyMode = $state<ProxyMode>('system');
+  let proxyScheme = $state<ProxyScheme>('http');
+  let proxyHost = $state<string>('');
+  let proxyPort = $state<string>('8080');
+  let proxyUsername = $state<string>('');
+  let proxyPassword = $state<string>('');
+  let proxyHasPassword = $state<boolean>(false);
+  let proxyClearPassword = $state<boolean>(false);
+  let proxyNoProxyText = $state<string>('localhost, 127.0.0.1, *.local');
+  let proxySafeDisplayUrl = $state<string | null>(null);
+  let enableHttp2 = $state<boolean>(false);
+  let savingProxy = $state<boolean>(false);
+  let testingProxy = $state<boolean>(false);
+  let proxyFeedback = $state<{ ok: boolean; text: string } | null>(null);
 
   let effectiveDensity = $derived(density ?? localDensity);
   let effectiveDebridTimeout = $derived(debridTimeoutSecs ?? localDebridTimeout);
@@ -293,6 +316,106 @@
     } finally {
       loadingSites = false;
     }
+  }
+
+  function buildProxyPayload(): SaveProxySettingsInput {
+    const parsedPort = parseInt(proxyPort.trim(), 10);
+    const port = Number.isFinite(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 0;
+    const noProxyList = proxyNoProxyText
+      .split(/[\n,]/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    const trimmedUser = proxyUsername.trim();
+    const rawPass = proxyPassword;
+    return {
+      mode: proxyMode,
+      scheme: proxyScheme,
+      host: proxyHost.trim(),
+      port,
+      username: trimmedUser.length > 0 ? trimmedUser : null,
+      password: rawPass.length > 0 ? rawPass : null,
+      clear_password: proxyClearPassword,
+      no_proxy: noProxyList,
+      enable_http2: enableHttp2,
+    };
+  }
+
+  async function loadProxySettings() {
+    try {
+      const dto = await invoke<ProxySettingsDto>('get_proxy_settings');
+      proxyMode = dto.mode;
+      proxyScheme = dto.scheme;
+      proxyHost = dto.host;
+      proxyPort = dto.port > 0 ? String(dto.port) : '8080';
+      proxyUsername = dto.username ?? '';
+      proxyPassword = '';
+      proxyHasPassword = dto.has_password;
+      proxyClearPassword = false;
+      proxyNoProxyText =
+        dto.no_proxy.length > 0 ? dto.no_proxy.join(', ') : 'localhost, 127.0.0.1, *.local';
+      proxySafeDisplayUrl = dto.safe_display_url;
+      enableHttp2 = dto.enable_http2;
+    } catch {
+      // Ignore if invoked outside Tauri runtime.
+    }
+  }
+
+  async function handleSaveProxySettings() {
+    savingProxy = true;
+    proxyFeedback = null;
+    errorMsg = null;
+    try {
+      const saved = await invoke<ProxySettingsDto>('save_proxy_settings', {
+        input: buildProxyPayload(),
+      });
+      proxyMode = saved.mode;
+      proxyScheme = saved.scheme;
+      proxyHost = saved.host;
+      proxyPort = saved.port > 0 ? String(saved.port) : proxyPort;
+      proxyUsername = saved.username ?? '';
+      proxyPassword = '';
+      proxyHasPassword = saved.has_password;
+      proxyClearPassword = false;
+      proxyNoProxyText = saved.no_proxy.join(', ');
+      proxySafeDisplayUrl = saved.safe_display_url;
+      enableHttp2 = saved.enable_http2;
+      proxyFeedback = {
+        ok: true,
+        text: saved.safe_display_url
+          ? `${t.optProxySavedNotice} (${saved.safe_display_url})`
+          : t.optProxySavedNotice,
+      };
+    } catch (err) {
+      proxyFeedback = { ok: false, text: String(err) };
+    } finally {
+      savingProxy = false;
+    }
+  }
+
+  async function handleTestProxyConnection() {
+    testingProxy = true;
+    proxyFeedback = null;
+    errorMsg = null;
+    try {
+      const res = await invoke<ProxyTestResult>('test_proxy_connection', {
+        input: buildProxyPayload(),
+      });
+      proxyFeedback = {
+        ok: res.ok,
+        text: res.ok
+          ? `${res.message} (${res.latency_ms} ${t.optProxyLatencySuffix})`
+          : res.message,
+      };
+    } catch (err) {
+      proxyFeedback = { ok: false, text: String(err) };
+    } finally {
+      testingProxy = false;
+    }
+  }
+
+  function handleToggleEnableHttp2(checked: boolean) {
+    enableHttp2 = checked;
+    void persistFallbackSetting('enable_http2', checked);
   }
 
   async function handleClearSiteConnection(host: string) {
@@ -437,6 +560,7 @@
     activeTab = initialTab;
     void loadSiteConnections();
     void loadBrowserDiagnostics();
+    void loadProxySettings();
     // Sync optional v0.3 settings from DB if parent didn't pass explicit values
     if (
       debridTimeoutSecs === undefined ||
@@ -790,6 +914,202 @@
               {/if}
             </div>
           </div>
+        </div>
+
+        <!-- Proxy & Network Card -->
+        <div class="space-y-3 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface-subtle)] p-3.5">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div class="font-bold text-[var(--hmdm-text)]">{t.optProxyTitle}</div>
+              <p class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optProxyDesc}</p>
+            </div>
+            {#if proxyMode === 'manual' && proxySafeDisplayUrl}
+              <span class="rounded-[4px] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--hmdm-text-muted)]">
+                <bdi dir="ltr">{proxySafeDisplayUrl}</bdi>
+              </span>
+            {/if}
+          </div>
+
+          <div>
+            <div class="mb-1.5 text-[11px] font-semibold text-[var(--hmdm-text-muted)]">{t.optProxyModeLabel}</div>
+            <div class="inline-flex w-full overflow-hidden rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] sm:w-auto">
+              {#each PROXY_MODES as mode}
+                <button
+                  type="button"
+                  class="flex-1 px-3 py-1.5 text-[11px] font-semibold transition sm:flex-none {proxyMode === mode
+                    ? 'bg-[var(--hmdm-accent)] text-[var(--hmdm-accent-text)]'
+                    : 'text-[var(--hmdm-text-muted)] hover:bg-[var(--hmdm-surface-hover)]'}"
+                  onclick={() => {
+                    proxyMode = mode;
+                    proxyFeedback = null;
+                  }}
+                >
+                  {mode === 'system'
+                    ? t.optProxyModeSystem
+                    : mode === 'direct'
+                      ? t.optProxyModeDirect
+                      : t.optProxyModeManual}
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          {#if proxyMode === 'manual'}
+            <div class="grid gap-2.5 sm:grid-cols-12">
+              <div class="sm:col-span-3">
+                <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optProxyScheme">
+                  {t.optProxySchemeLabel}
+                </label>
+                <select
+                  id="optProxyScheme"
+                  bind:value={proxyScheme}
+                  class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+                >
+                  {#each PROXY_SCHEMES as sc}
+                    <option value={sc}>{sc.toUpperCase()}</option>
+                  {/each}
+                </select>
+              </div>
+              <div class="sm:col-span-6">
+                <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optProxyHost">
+                  {t.optProxyHostLabel}
+                </label>
+                <input
+                  id="optProxyHost"
+                  type="text"
+                  dir="ltr"
+                  placeholder="127.0.0.1"
+                  bind:value={proxyHost}
+                  class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+                />
+              </div>
+              <div class="sm:col-span-3">
+                <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optProxyPort">
+                  {t.optProxyPortLabel}
+                </label>
+                <input
+                  id="optProxyPort"
+                  type="number"
+                  min="1"
+                  max="65535"
+                  dir="ltr"
+                  placeholder="8080"
+                  bind:value={proxyPort}
+                  class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div class="grid gap-2.5 sm:grid-cols-2">
+              <div>
+                <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optProxyUser">
+                  {t.optProxyUsernameLabel}
+                </label>
+                <input
+                  id="optProxyUser"
+                  type="text"
+                  dir="ltr"
+                  autocomplete="off"
+                  bind:value={proxyUsername}
+                  class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optProxyPass">
+                  {t.optProxyPasswordLabel}
+                </label>
+                <input
+                  id="optProxyPass"
+                  type="password"
+                  dir="ltr"
+                  autocomplete="new-password"
+                  disabled={proxyClearPassword}
+                  placeholder={proxyHasPassword && !proxyClearPassword
+                    ? t.optProxyPasswordSavedPlaceholder
+                    : t.optProxyPasswordPlaceholder}
+                  bind:value={proxyPassword}
+                  class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none disabled:opacity-55"
+                />
+                {#if proxyHasPassword}
+                  <label class="mt-1.5 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--hmdm-text-muted)]">
+                    <input
+                      type="checkbox"
+                      class="accent-[var(--hmdm-danger)]"
+                      bind:checked={proxyClearPassword}
+                      onchange={() => {
+                        if (proxyClearPassword) proxyPassword = '';
+                      }}
+                    />
+                    <span>{t.optProxyClearPasswordLabel}</span>
+                  </label>
+                {/if}
+              </div>
+            </div>
+
+            <div>
+              <label class="mb-1 block text-[11px] font-semibold text-[var(--hmdm-text-muted)]" for="optProxyNoProxy">
+                {t.optProxyNoProxyLabel}
+              </label>
+              <input
+                id="optProxyNoProxy"
+                type="text"
+                dir="ltr"
+                placeholder="localhost, 127.0.0.1, *.local"
+                bind:value={proxyNoProxyText}
+                class="w-full rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-2.5 py-1.5 text-xs text-[var(--hmdm-text)] focus:border-[var(--hmdm-accent)] focus:outline-none"
+              />
+              <p class="mt-0.5 text-[10.5px] text-[var(--hmdm-text-muted)]">{t.optProxyNoProxyDesc}</p>
+            </div>
+
+            {#if proxyScheme === 'http' || proxyScheme === 'https'}
+              <div class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-warning-border)] bg-[var(--hmdm-warning-soft)] px-2.5 py-2 text-[11px] text-[var(--hmdm-warning)]">
+                ℹ {t.optProxyTorrentSocksNote}
+              </div>
+            {/if}
+          {/if}
+
+          <div class="flex flex-wrap items-center gap-2 pt-0.5">
+            <button
+              type="button"
+              disabled={savingProxy || testingProxy}
+              class="rounded-[var(--hmdm-radius-sm)] bg-[var(--hmdm-accent)] px-3 py-1.5 text-[11px] font-semibold text-[var(--hmdm-accent-text)] transition hover:bg-[var(--hmdm-accent-hover)] disabled:opacity-50"
+              onclick={() => void handleSaveProxySettings()}
+            >
+              {savingProxy ? t.optProxySavingBtn : t.optProxySaveBtn}
+            </button>
+            <button
+              type="button"
+              disabled={testingProxy || savingProxy}
+              class="rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] px-3 py-1.5 text-[11px] font-semibold text-[var(--hmdm-text)] transition hover:bg-[var(--hmdm-surface-hover)] disabled:opacity-50"
+              onclick={() => void handleTestProxyConnection()}
+            >
+              {testingProxy ? t.optProxyTestingBtn : t.optProxyTestBtn}
+            </button>
+
+            {#if proxyFeedback}
+              <span
+                class="rounded-[var(--hmdm-radius-sm)] border px-2.5 py-1 text-[11px] font-semibold {proxyFeedback.ok
+                  ? 'border-[var(--hmdm-seg-done-border)] bg-[var(--hmdm-seg-done-soft)] text-[var(--hmdm-seg-done)]'
+                  : 'border-[var(--hmdm-danger-border)] bg-[var(--hmdm-danger-soft)] text-[var(--hmdm-danger)]'}"
+              >
+                {proxyFeedback.ok ? '✓' : '✕'} {proxyFeedback.text}
+              </span>
+            {/if}
+          </div>
+
+          <!-- Optional HTTP/2 Multiplexing Toggle -->
+          <label class="flex cursor-pointer items-start gap-2.5 rounded-[var(--hmdm-radius-sm)] border border-[var(--hmdm-border)] bg-[var(--hmdm-surface)] p-2.5">
+            <input
+              type="checkbox"
+              class="mt-0.5 accent-[var(--hmdm-accent)]"
+              checked={enableHttp2}
+              onchange={(e) => handleToggleEnableHttp2((e.currentTarget as HTMLInputElement).checked)}
+            />
+            <div>
+              <div class="font-bold">{t.optHttp2Title}</div>
+              <div class="mt-0.5 text-[11px] text-[var(--hmdm-text-muted)]">{t.optHttp2Desc}</div>
+            </div>
+          </label>
         </div>
 
         <!-- Collapsed Advanced Section (most users never need this) -->

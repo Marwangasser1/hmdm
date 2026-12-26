@@ -601,3 +601,54 @@ pub fn librqbit_proxy_url(cfg: &ProxyConfig) -> Result<Option<String>, ProxyErro
         _ => Ok(None),
     }
 }
+
+/// Redacts embedded proxy URL userinfo credentials (`scheme://user:pass@host`),
+/// sensitive HTTP headers (`Authorization`, `Proxy-Authorization`, `Cookie`, etc.),
+/// and any raw or percent-encoded password from `cfg` so errors/logs never leak secrets.
+pub fn redact_proxy_secrets(input: &str, cfg: Option<&ProxyConfig>) -> String {
+    let mut text = crate::secrets::redact_log_line(input);
+
+    // Mask credentials inside any URL authority (`scheme://user:pass@host`).
+    let mut masked = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel_sep) = text[cursor..].find("://") {
+        let authority_start = cursor + rel_sep + 3;
+        masked.push_str(&text[cursor..authority_start]);
+
+        let rest = &text[authority_start..];
+        let authority_end_rel = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end_rel];
+
+        if let Some(at_idx) = authority.rfind('@') {
+            let userinfo = &authority[..at_idx];
+            let host_part = &authority[at_idx + 1..];
+            if let Some((user, _pass)) = userinfo.split_once(':') {
+                masked.push_str(user);
+                masked.push_str(":[REDACTED]@");
+            } else {
+                masked.push_str("[REDACTED]@");
+            }
+            masked.push_str(host_part);
+        } else {
+            masked.push_str(authority);
+        }
+        cursor = authority_start + authority_end_rel;
+    }
+    masked.push_str(&text[cursor..]);
+    text = masked;
+
+    if let Some(pw) = cfg
+        .and_then(|c| c.password.as_deref())
+        .filter(|p| !p.is_empty())
+    {
+        let encoded = utf8_percent_encode(pw, USERINFO_ENCODE_SET).to_string();
+        if !encoded.is_empty() {
+            text = text.replace(&encoded, "[REDACTED]");
+        }
+        text = text.replace(pw, "[REDACTED]");
+    }
+
+    text
+}

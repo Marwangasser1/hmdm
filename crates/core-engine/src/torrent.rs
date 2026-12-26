@@ -6,13 +6,14 @@ use std::time::Duration;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::dht::Id20;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, DhtSessionConfig,
-    ManagedTorrent, Session, SessionOptions, ValidatedTorrentMetaV1Info,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ByteBufOwned, ConnectionOptions,
+    DhtSessionConfig, ManagedTorrent, Session, SessionOptions, ValidatedTorrentMetaV1Info,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{mpsc, watch, OnceCell};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 
+use crate::proxy::redact_proxy_secrets;
 use crate::sanitize::sanitize_filename;
 use crate::security::{validate_magnet_uri, SecurityError};
 
@@ -208,40 +209,113 @@ async fn prepare_add_torrent(source: TorrentSource) -> Result<AddTorrent<'static
     }
 }
 
+/// Builds `librqbit` `SessionOptions` with optional SOCKS5 proxy routing.
+pub fn build_session_options(proxy_url: Option<String>) -> SessionOptions {
+    let connect = proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|url| ConnectionOptions {
+            proxy_url: Some(url),
+            ..Default::default()
+        });
+    SessionOptions {
+        dht: Some(DhtSessionConfig {
+            port: Some(0),
+            ..Default::default()
+        }),
+        persistence: None,
+        fastresume: true,
+        connect,
+        ..Default::default()
+    }
+}
+
+struct SessionSlot {
+    session: Option<Arc<Session>>,
+    applied_proxy_url: Option<String>,
+}
+
 pub struct TorrentManager {
     default_output_dir: PathBuf,
-    session: OnceCell<Arc<Session>>,
+    desired_proxy_url: Mutex<Option<String>>,
+    session: AsyncMutex<SessionSlot>,
     active: Mutex<HashMap<i64, Arc<ManagedTorrent>>>,
 }
 
 impl TorrentManager {
     pub fn new(default_output_dir: PathBuf) -> Self {
+        Self::new_with_proxy(default_output_dir, None)
+    }
+
+    pub fn new_with_proxy(default_output_dir: PathBuf, proxy_url: Option<String>) -> Self {
+        let clean = proxy_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             default_output_dir,
-            session: OnceCell::new(),
+            desired_proxy_url: Mutex::new(clean),
+            session: AsyncMutex::new(SessionSlot {
+                session: None,
+                applied_proxy_url: None,
+            }),
             active: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Updates the desired SOCKS5 proxy URL for BitTorrent sessions.
+    ///
+    /// If no active torrents are running, the next session operation lazily re-initializes
+    /// the underlying `librqbit` session with the updated proxy configuration.
+    pub fn set_proxy_url(&self, proxy_url: Option<String>) {
+        let clean = proxy_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut guard = self
+            .desired_proxy_url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = clean;
+    }
+
+    pub fn proxy_url(&self) -> Option<String> {
+        self.desired_proxy_url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     async fn get_or_init_session(&self) -> Result<Arc<Session>, TorrentError> {
-        self.session
-            .get_or_try_init(|| async {
-                tokio::fs::create_dir_all(&self.default_output_dir).await?;
-                let opts = SessionOptions {
-                    dht: Some(DhtSessionConfig {
-                        port: Some(0),
-                        ..Default::default()
-                    }),
-                    persistence: None,
-                    fastresume: true,
-                    ..Default::default()
-                };
-                Session::new_with_opts(self.default_output_dir.clone(), opts)
-                    .await
-                    .map_err(|e| TorrentError::SessionInit(format!("{e:#}")))
-            })
+        let mut slot = self.session.lock().await;
+        let desired = self.proxy_url();
+
+        if let Some(existing) = slot.session.as_ref() {
+            if slot.applied_proxy_url == desired {
+                return Ok(Arc::clone(existing));
+            }
+            let has_active = {
+                let guard = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                !guard.is_empty()
+            };
+            if has_active {
+                // Keep existing session alive while torrents are active to avoid breaking handles.
+                return Ok(Arc::clone(existing));
+            }
+            slot.session = None;
+        }
+
+        tokio::fs::create_dir_all(&self.default_output_dir).await?;
+        let opts = build_session_options(desired.clone());
+        let session = Session::new_with_opts(self.default_output_dir.clone(), opts)
             .await
-            .cloned()
+            .map_err(|e| {
+                TorrentError::SessionInit(redact_proxy_secrets(&format!("{e:#}"), None))
+            })?;
+        slot.applied_proxy_url = desired;
+        slot.session = Some(Arc::clone(&session));
+        Ok(session)
     }
 
     pub async fn probe_torrent(
@@ -259,7 +333,7 @@ impl TorrentManager {
                 }),
             )
             .await
-            .map_err(|e| TorrentError::Engine(format!("{e:#}")))?;
+            .map_err(|e| TorrentError::Engine(redact_proxy_secrets(&format!("{e:#}"), None)))?;
 
         match resp {
             AddTorrentResponse::ListOnly(list) => {
@@ -270,7 +344,9 @@ impl TorrentManager {
                 let hash = handle.info_hash();
                 handle
                     .with_metadata(|m| probe_info_from_validated(hash, &m.info))
-                    .map_err(|e| TorrentError::Engine(format!("{e:#}")))
+                    .map_err(|e| {
+                        TorrentError::Engine(redact_proxy_secrets(&format!("{e:#}"), None))
+                    })
             }
         }
     }
@@ -318,7 +394,7 @@ impl TorrentManager {
         let resp = session
             .add_torrent(add_torrent, Some(opts))
             .await
-            .map_err(|e| TorrentError::Engine(format!("{e:#}")))?;
+            .map_err(|e| TorrentError::Engine(redact_proxy_secrets(&format!("{e:#}"), None)))?;
 
         let handle = match resp {
             AddTorrentResponse::Added(_, h) => h,
@@ -441,17 +517,20 @@ impl TorrentManager {
                 .cloned()
                 .ok_or(TorrentError::NotFound(download_id))?
         };
-        let session = self
-            .session
-            .get()
-            .ok_or(TorrentError::NotFound(download_id))?;
+        let session = {
+            let slot = self.session.lock().await;
+            slot.session
+                .as_ref()
+                .cloned()
+                .ok_or(TorrentError::NotFound(download_id))?
+        };
         if handle.is_paused() {
             return Ok(());
         }
         session
             .pause(&handle)
             .await
-            .map_err(|e| TorrentError::Engine(format!("{e:#}")))
+            .map_err(|e| TorrentError::Engine(redact_proxy_secrets(&format!("{e:#}"), None)))
     }
 
     pub async fn delete_download(
@@ -468,13 +547,16 @@ impl TorrentManager {
                 .remove(&download_id)
                 .ok_or(TorrentError::NotFound(download_id))?
         };
-        let session = self
-            .session
-            .get()
-            .ok_or(TorrentError::NotFound(download_id))?;
+        let session = {
+            let slot = self.session.lock().await;
+            slot.session
+                .as_ref()
+                .cloned()
+                .ok_or(TorrentError::NotFound(download_id))?
+        };
         session
             .delete(TorrentIdOrHash::Id(handle.id()), delete_files)
             .await
-            .map_err(|e| TorrentError::Engine(format!("{e:#}")))
+            .map_err(|e| TorrentError::Engine(redact_proxy_secrets(&format!("{e:#}"), None)))
     }
 }

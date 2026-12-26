@@ -212,6 +212,39 @@ export interface SiteConnectionRecord {
   updated_at: number;
 }
 
+export type ProxyMode = 'system' | 'direct' | 'manual';
+export type ProxyScheme = 'http' | 'https' | 'socks5';
+
+export interface ProxySettingsDto {
+  mode: ProxyMode;
+  scheme: ProxyScheme;
+  host: string;
+  port: number;
+  username: string | null;
+  has_password: boolean;
+  no_proxy: string[];
+  enable_http2: boolean;
+  safe_display_url: string | null;
+}
+
+export interface SaveProxySettingsInput {
+  mode: ProxyMode;
+  scheme: ProxyScheme;
+  host: string;
+  port: number;
+  username: string | null;
+  password: string | null;
+  clear_password: boolean;
+  no_proxy: string[];
+  enable_http2: boolean;
+}
+
+export interface ProxyTestResult {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+}
+
 export interface BrowserDiagnostic {
   id: string;
   name: string;

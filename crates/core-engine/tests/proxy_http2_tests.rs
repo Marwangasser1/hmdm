@@ -4,16 +4,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use core_engine::batch::smart_probe_padding_with_options;
 use core_engine::db::{Database, NewDownload};
 use core_engine::formats::FormatPreset;
+use core_engine::grabber::{crawl_site_links_with_options, GrabberRequest};
 use core_engine::http_engine::{
     probe_direct_url_with_options, run_http_download, HttpDownloadRequest, HttpEngineConfig,
 };
 use core_engine::proxy::{
     decrypt_from_storage, encrypt_for_storage, librqbit_proxy_url, n_m3u8dl_proxy_args,
-    should_bypass_host, to_reqwest_proxy, to_safe_display_url, validate_proxy_config,
-    yt_dlp_proxy_args, ProxyConfig, ProxyMode, ProxyScheme, StoredProxyConfig,
+    redact_proxy_secrets, should_bypass_host, to_reqwest_proxy, to_safe_display_url,
+    validate_proxy_config, yt_dlp_proxy_args, ProxyConfig, ProxyMode, ProxyScheme,
+    StoredProxyConfig,
 };
+use core_engine::sidecars::fast_video::{run_fast_video_download_with_options, FastVideoRequest};
 use core_engine::sidecars::m3u8dl::{build_m3u8dl_args_with_proxy, M3u8JobSpec};
 use core_engine::sidecars::yt_dlp::{
     build_yt_dlp_args_with_proxy, build_yt_dlp_probe_args_with_proxy, YtDlpJobSpec,
@@ -22,6 +26,7 @@ use core_engine::tools::{
     build_platform_http_client, build_platform_http_client_with_options, sha256_hex,
     HttpClientOptions,
 };
+use core_engine::torrent::{build_session_options, TorrentManager};
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
@@ -679,4 +684,240 @@ async fn http2_client_builder_options_and_http1_default_fallback() {
     assert_eq!(r2.bytes().await.unwrap().as_ref(), payload);
 
     server_task.abort();
+}
+
+#[test]
+fn redact_proxy_secrets_masks_userinfo_headers_and_passwords() {
+    let cfg = sample_manual_proxy(ProxyScheme::Socks5, 1080);
+    let raw = "connect failed via socks5h://proxyuser:SuperSecret%21Pass%232026@127.0.0.1:1080 \
+               (raw SuperSecret!Pass#2026) Proxy-Authorization: Basic dXNlcjpwYXNz";
+    let safe = redact_proxy_secrets(raw, Some(&cfg));
+    assert!(
+        !safe.contains("SuperSecret!Pass#2026"),
+        "leaked raw: {safe}"
+    );
+    assert!(
+        !safe.contains("SuperSecret%21Pass%232026"),
+        "leaked encoded: {safe}"
+    );
+    assert!(!safe.contains("dXNlcjpwYXNz"), "leaked auth header: {safe}");
+    assert!(safe.contains("[REDACTED]"));
+}
+
+#[test]
+fn torrent_manager_wires_and_updates_socks5_proxy_options() {
+    let opts_none = build_session_options(None);
+    assert!(opts_none.connect.is_none());
+
+    let socks_url = "socks5h://proxyuser:secret@127.0.0.1:1080".to_string();
+    let opts_socks = build_session_options(Some(socks_url.clone()));
+    let conn = opts_socks
+        .connect
+        .expect("connect options must be present for socks5 proxy");
+    assert_eq!(conn.proxy_url.as_deref(), Some(socks_url.as_str()));
+    assert!(conn.enable_tcp);
+
+    let dir = tempdir().unwrap();
+    let tm = TorrentManager::new_with_proxy(dir.path().to_path_buf(), Some(socks_url.clone()));
+    assert_eq!(tm.proxy_url().as_deref(), Some(socks_url.as_str()));
+
+    tm.set_proxy_url(None);
+    assert_eq!(tm.proxy_url(), None);
+
+    tm.set_proxy_url(Some("socks5h://127.0.0.1:1081".to_string()));
+    assert_eq!(tm.proxy_url().as_deref(), Some("socks5h://127.0.0.1:1081"));
+}
+
+#[tokio::test]
+async fn grabber_batch_and_fast_video_route_through_http_proxy_with_options() {
+    // base64("alice:s3cr3t!") == "YWxpY2U6czNjcjN0IQ=="
+    let expected_auth = "Basic YWxpY2U6czNjcjN0IQ==";
+    let video_payload = Arc::new(deterministic_bytes(128 * 1024, 0x77));
+    let expected_video_sha = sha256_hex(&video_payload);
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+
+    let video_srv = video_payload.clone();
+    let hits_srv = proxy_hits.clone();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let video_data = video_srv.clone();
+            let hits = hits_srv.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(socket);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut proxy_auth: Option<String> = None;
+                let mut range_hdr: Option<String> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.eq_ignore_ascii_case("proxy-authorization") {
+                            proxy_auth = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("range") {
+                            range_hdr = Some(v.trim().to_string());
+                        }
+                    }
+                }
+
+                let mut socket = reader.into_inner();
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let uri = parts.next().unwrap_or("");
+
+                if proxy_auth.as_deref() != Some(expected_auth) {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"HMDM\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    return;
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+
+                if uri == "http://grab.example.test/index.html" && method == "GET" {
+                    let html = br#"<html><body><a href="/files/lecture-01.pdf">Lecture 1</a><a href="/files/clip.mp4">Clip</a></body></html>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        html.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(html).await;
+                } else if uri == "http://batch.example.test/lec-001.mp4" && method == "HEAD" {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else if uri.starts_with("http://batch.example.test/") && method == "HEAD" {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                } else if uri == "http://media.example.test/video.mp4" && method == "GET" {
+                    let total = video_data.len();
+                    let (start, end) = if let Some(r) =
+                        range_hdr.as_deref().and_then(|s| s.strip_prefix("bytes="))
+                    {
+                        let (s_str, e_str) = r.split_once('-').unwrap_or(("0", ""));
+                        let start: usize = s_str.parse().unwrap_or(0);
+                        let end: usize = if e_str.is_empty() {
+                            total - 1
+                        } else {
+                            e_str.parse::<usize>().unwrap_or(total - 1).min(total - 1)
+                        };
+                        (start, end)
+                    } else {
+                        (0, total - 1)
+                    };
+                    let slice = &video_data[start..=end];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nETag: \"fv-etag\"\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                } else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let proxy_cfg = ProxyConfig {
+        mode: ProxyMode::Manual,
+        scheme: ProxyScheme::Http,
+        host: "127.0.0.1".to_string(),
+        port: proxy_port,
+        username: Some("alice".to_string()),
+        password: Some("s3cr3t!".to_string()),
+        no_proxy: vec!["localhost".to_string(), "127.0.0.1".to_string()],
+    };
+    let opts = HttpClientOptions {
+        connect_timeout: Duration::from_secs(5),
+        proxy: Some(proxy_cfg),
+        enable_http2: false,
+    };
+
+    // 1. Grabber via proxy
+    let (_tx, cancel_rx) = watch::channel(false);
+    let grabbed = crawl_site_links_with_options(
+        GrabberRequest {
+            root_url: "http://grab.example.test/index.html".to_string(),
+            max_depth: 0,
+            max_pages: 5,
+            allowed_extensions: Vec::new(),
+            same_origin_only: true,
+            headers: BTreeMap::new(),
+        },
+        &opts,
+        cancel_rx,
+    )
+    .await
+    .expect("grabber through proxy must succeed");
+    assert_eq!(grabbed.len(), 2);
+    assert!(grabbed
+        .iter()
+        .any(|l| l.url == "http://grab.example.test/files/lecture-01.pdf"));
+
+    // 2. Batch smart probe via proxy
+    let probed = smart_probe_padding_with_options(
+        "http://batch.example.test/lec-*.mp4",
+        &BTreeMap::new(),
+        &opts,
+    )
+    .await
+    .expect("smart_probe_padding_with_options through proxy must succeed");
+    assert_eq!(probed.pad_width, 3);
+    assert_eq!(
+        probed.matched_pattern,
+        "http://batch.example.test/lec-[001-010].mp4"
+    );
+
+    // 3. Fast video download via proxy
+    let dir = tempdir().unwrap();
+    let save_path = dir.path().join("proxied_video.mp4");
+    let (_fv_tx, fv_cancel_rx) = watch::channel(false);
+    let outcome = run_fast_video_download_with_options(
+        FastVideoRequest {
+            download_id: 99,
+            page_url: None,
+            save_path: save_path.clone(),
+            video_url: "http://media.example.test/video.mp4".to_string(),
+            audio_url: None,
+            headers: BTreeMap::new(),
+            ffmpeg_path: dir.path().join("unused_ffmpeg.exe"),
+            max_connections: 2,
+            speed_limit_bps: None,
+            allow_insecure_loopback: true,
+        },
+        &opts,
+        fv_cancel_rx,
+        None,
+    )
+    .await
+    .expect("fast video download through proxy must succeed");
+
+    server_task.abort();
+
+    let bytes = std::fs::read(&outcome.final_path).unwrap();
+    assert_eq!(bytes.len(), video_payload.len());
+    assert_eq!(sha256_hex(&bytes), expected_video_sha);
+    assert!(proxy_hits.load(Ordering::SeqCst) >= 5);
 }

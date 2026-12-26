@@ -15,6 +15,7 @@ use crate::http_engine::{
 use crate::job_object::{spawn_isolated_tokio, JobError};
 use crate::motw::apply_mark_of_the_web;
 use crate::security::SecurityError;
+use crate::tools::HttpClientOptions;
 
 const FAST_VIDEO_CHUNK_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -230,6 +231,16 @@ async fn download_substream(
 
 pub async fn run_fast_video_download(
     req: FastVideoRequest,
+    cancel_rx: watch::Receiver<bool>,
+    progress_tx: Option<mpsc::UnboundedSender<HttpProgressEvent>>,
+) -> Result<FastVideoOutcome, FastVideoError> {
+    run_fast_video_download_with_options(req, &HttpClientOptions::default(), cancel_rx, progress_tx)
+        .await
+}
+
+pub async fn run_fast_video_download_with_options(
+    req: FastVideoRequest,
+    client_opts: &HttpClientOptions,
     mut cancel_rx: watch::Receiver<bool>,
     progress_tx: Option<mpsc::UnboundedSender<HttpProgressEvent>>,
 ) -> Result<FastVideoOutcome, FastVideoError> {
@@ -264,6 +275,8 @@ pub async fn run_fast_video_download(
         allow_insecure_loopback: req.allow_insecure_loopback,
         max_request_chunk_bytes: Some(FAST_VIDEO_CHUNK_BYTES),
         speed_limit_bps: vid_limit,
+        proxy: client_opts.proxy.clone(),
+        enable_http2: client_opts.enable_http2,
         ..Default::default()
     };
 
@@ -276,6 +289,8 @@ pub async fn run_fast_video_download(
             allow_insecure_loopback: req.allow_insecure_loopback,
             max_request_chunk_bytes: Some(FAST_VIDEO_CHUNK_BYTES),
             speed_limit_bps: aud_limit,
+            proxy: client_opts.proxy.clone(),
+            enable_http2: client_opts.enable_http2,
             ..Default::default()
         };
         let vid_fut = download_substream(
