@@ -308,6 +308,34 @@ export interface MediaToolProgressPayload {
   error?: string | null;
 }
 
+export interface ZipPreviewEntry {
+  index: number;
+  raw_name: string;
+  safe_relative_path: string;
+  compressed_size: number;
+  uncompressed_size: number;
+  compression_method: number;
+  crc32: number;
+  local_header_offset: number;
+  is_dir: boolean;
+  is_encrypted: boolean;
+}
+
+export interface ZipPreviewResult {
+  url: string;
+  total_archive_bytes: number;
+  entry_count: number;
+  bytes_fetched_for_preview: number;
+  entries: ZipPreviewEntry[];
+}
+
+export interface ZipSelectiveExtractReport {
+  extracted_count: number;
+  failed_count: number;
+  saved_paths: string[];
+  errors: string[];
+}
+
 export type CategoryFilter =
   | 'all'
   | 'video'

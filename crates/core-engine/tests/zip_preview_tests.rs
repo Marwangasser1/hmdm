@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use core_engine::http_engine::part_path_for;
 use core_engine::motw::read_mark_of_the_web;
+use core_engine::proxy::{ProxyConfig, ProxyMode, ProxyScheme};
+use core_engine::tools::HttpClientOptions;
 use core_engine::zip_preview::{
-    download_remote_zip_entry, preview_remote_zip, sanitize_zip_entry_path, ZipPreviewEntry,
-    ZipPreviewError,
+    download_remote_zip_entry, download_remote_zip_entry_with_options, preview_remote_zip,
+    preview_remote_zip_with_options, sanitize_zip_entry_path, ZipPreviewEntry, ZipPreviewError,
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -855,5 +857,343 @@ async fn url_validation_and_unsupported_compression_guards() {
     assert!(
         matches!(oversized_err, ZipPreviewError::ArchiveTooLarge(_)),
         "expected ArchiveTooLarge, got {oversized_err:?}"
+    );
+}
+
+#[tokio::test]
+async fn blocked_unsafe_host_referer_and_redirect_return_content_safety_blocked() {
+    // 1) Unsafe host blocked immediately before any network traffic
+    let err_host = preview_remote_zip_with_options(
+        "https://pornhub.com/downloads/sample.zip",
+        &BTreeMap::new(),
+        false,
+        &HttpClientOptions::default(),
+    )
+    .await
+    .expect_err("unsafe host must be blocked by Content Safety Shield");
+    assert!(
+        matches!(err_host, ZipPreviewError::ContentSafetyBlocked(_)),
+        "expected ContentSafetyBlocked for unsafe host, got {err_host:?}"
+    );
+
+    // 2) Unsafe Referer header blocked on otherwise safe archive URL
+    let zip_bytes =
+        build_raw_single_entry_zip("readme.txt", b"safe-content", 0x0800, 0, None, &[], false);
+    let state = ZipMockServerState::new(zip_bytes.clone(), true);
+    let addr = spawn_zip_mock_server(state.clone()).await;
+    let url = format!("http://{addr}/safe.zip");
+
+    let mut bad_headers = BTreeMap::new();
+    bad_headers.insert(
+        "Referer".to_string(),
+        "https://pornhub.com/landing".to_string(),
+    );
+    let err_ref =
+        preview_remote_zip_with_options(&url, &bad_headers, true, &HttpClientOptions::default())
+            .await
+            .expect_err("unsafe Referer must be blocked");
+    assert!(
+        matches!(err_ref, ZipPreviewError::ContentSafetyBlocked(_)),
+        "expected ContentSafetyBlocked for unsafe Referer, got {err_ref:?}"
+    );
+    assert_eq!(
+        state.request_count.load(Ordering::SeqCst),
+        0,
+        "blocked Referer must not send HTTP requests"
+    );
+
+    // 3) Redirect from safe URL to unsafe final_url path must be blocked
+    let redirect_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redirect server");
+    let redirect_addr = redirect_listener.local_addr().expect("redirect addr");
+    let redirect_zip = zip_bytes;
+    let redirect_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = redirect_listener.accept().await else {
+                break;
+            };
+            let data = redirect_zip.clone();
+            tokio::spawn(async move {
+                let mut req_buf = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 512];
+                let header_end = loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let head = String::from_utf8_lossy(&req_buf[..header_end]);
+                let first_line = head.lines().next().unwrap_or("");
+                if first_line.contains("/safe-start.zip") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{redirect_addr}/porn/evil.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(&data[0..1]).await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let err_redir = preview_remote_zip_with_options(
+        &format!("http://{redirect_addr}/safe-start.zip"),
+        &BTreeMap::new(),
+        true,
+        &HttpClientOptions::default(),
+    )
+    .await
+    .expect_err("redirect to unsafe final_url must be blocked");
+    redirect_task.abort();
+    assert!(
+        matches!(err_redir, ZipPreviewError::ContentSafetyBlocked(_)),
+        "expected ContentSafetyBlocked for unsafe redirect final_url, got {err_redir:?}"
+    );
+}
+
+#[tokio::test]
+async fn masquerading_zip_entry_filename_is_rejected_on_extraction() {
+    let payload = b"not-a-real-video-binary";
+    let zip_bytes =
+        build_raw_single_entry_zip("clips/video.mp4.exe", payload, 0x0800, 0, None, &[], false);
+    let state = ZipMockServerState::new(zip_bytes, true);
+    let addr = spawn_zip_mock_server(state.clone()).await;
+    let url = format!("http://{addr}/bundle.zip");
+
+    let preview = preview_remote_zip_with_options(
+        &url,
+        &BTreeMap::new(),
+        true,
+        &HttpClientOptions::default(),
+    )
+    .await
+    .expect("preview should list entries cleanly");
+    assert_eq!(preview.entries.len(), 1);
+    assert_eq!(preview.entries[0].safe_relative_path, "clips/video.mp4.exe");
+
+    state.reset_counters();
+    let tmp = tempdir().expect("tempdir");
+    let out_path = tmp.path().join("video.mp4.exe");
+    let err = download_remote_zip_entry_with_options(
+        &url,
+        &BTreeMap::new(),
+        &preview.entries[0],
+        &out_path,
+        None,
+        true,
+        &HttpClientOptions::default(),
+    )
+    .await
+    .expect_err("masquerading executable entry must be blocked on extraction");
+    assert!(
+        matches!(err, ZipPreviewError::ContentSafetyBlocked(_)),
+        "expected ContentSafetyBlocked for video.mp4.exe, got {err:?}"
+    );
+    assert!(
+        !out_path.exists(),
+        "blocked entry must not be written to disk"
+    );
+    assert_eq!(
+        state.request_count.load(Ordering::SeqCst),
+        0,
+        "masquerading check must reject before fetching payload"
+    );
+
+    // Also reject when dest_path itself has a masquerading double-extension filename
+    let safe_zip =
+        build_raw_single_entry_zip("docs/readme.txt", b"hello", 0x0800, 0, None, &[], false);
+    let safe_addr = spawn_zip_mock_server(ZipMockServerState::new(safe_zip, true)).await;
+    let safe_url = format!("http://{safe_addr}/safe.zip");
+    let safe_preview = preview_remote_zip(&safe_url, &BTreeMap::new(), true)
+        .await
+        .expect("safe preview");
+    let bad_dest = tmp.path().join("invoice.pdf.exe");
+    let err_dest = download_remote_zip_entry_with_options(
+        &safe_url,
+        &BTreeMap::new(),
+        &safe_preview.entries[0],
+        &bad_dest,
+        None,
+        true,
+        &HttpClientOptions::default(),
+    )
+    .await
+    .expect_err("masquerading destination filename must be blocked");
+    assert!(
+        matches!(err_dest, ZipPreviewError::ContentSafetyBlocked(_)),
+        "expected ContentSafetyBlocked for masquerading dest_path, got {err_dest:?}"
+    );
+    assert!(!bad_dest.exists());
+}
+
+#[tokio::test]
+async fn preview_and_extract_route_through_local_http_proxy_and_redact_secrets() {
+    let payload = b"proxied-zip-entry-payload-bytes-ok";
+    let zip_bytes =
+        build_raw_single_entry_zip("proxied/hello.txt", payload, 0x0800, 0, None, &[], false);
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock proxy");
+    let proxy_port = proxy_listener.local_addr().expect("proxy addr").port();
+    let proxy_hits = Arc::new(AtomicU64::new(0));
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+    let data_arc = Arc::new(zip_bytes);
+
+    // base64("alice:ZipProxyPass#7") == "YWxpY2U6WmlwUHJveHlQYXNzIzc="
+    let expected_proxy_auth = "Basic YWxpY2U6WmlwUHJveHlQYXNzIzc=";
+
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            let data = Arc::clone(&data_arc);
+            let hits = Arc::clone(&proxy_hits_srv);
+            tokio::spawn(async move {
+                let mut req_buf = Vec::with_capacity(2048);
+                let mut chunk = [0u8; 1024];
+                let header_end = loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) => return,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let head = String::from_utf8_lossy(&req_buf[..header_end]);
+                let req_line = head.lines().next().unwrap_or("");
+                let mut proxy_auth: Option<String> = None;
+                let mut range_hdr: Option<String> = None;
+                for line in head.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("proxy-authorization") {
+                            proxy_auth = Some(v.trim().to_string());
+                        } else if k.trim().eq_ignore_ascii_case("range") {
+                            range_hdr = Some(v.trim().to_string());
+                        }
+                    }
+                }
+
+                if proxy_auth.as_deref() != Some(expected_proxy_auth)
+                    || !req_line.contains("http://zip-proxy-test.example/archive.zip")
+                {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                    return;
+                }
+
+                hits.fetch_add(1, Ordering::SeqCst);
+                let total = data.len();
+                if let Some((start, end)) = range_hdr
+                    .as_deref()
+                    .and_then(|r| parse_range_header(r, total))
+                {
+                    let slice = &data[start..=end];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\n\
+                         Accept-Ranges: bytes\r\n\
+                         Content-Range: bytes {start}-{end}/{total}\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.write_all(slice).await;
+                } else {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let client_opts = HttpClientOptions {
+        proxy: Some(ProxyConfig {
+            mode: ProxyMode::Manual,
+            scheme: ProxyScheme::Http,
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+            username: Some("alice".to_string()),
+            password: Some("ZipProxyPass#7".to_string()),
+            no_proxy: Vec::new(),
+        }),
+        ..Default::default()
+    };
+
+    let target_url = "http://zip-proxy-test.example/archive.zip";
+    let preview =
+        preview_remote_zip_with_options(target_url, &BTreeMap::new(), false, &client_opts)
+            .await
+            .expect("preview via local HTTP proxy must succeed");
+    assert_eq!(preview.entry_count, 1);
+    assert_eq!(preview.entries[0].safe_relative_path, "proxied/hello.txt");
+    assert!(
+        proxy_hits.load(Ordering::SeqCst) >= 2,
+        "expected proxy to receive preview Range requests"
+    );
+
+    let tmp = tempdir().expect("tempdir");
+    let out_path = tmp.path().join("hello.txt");
+    let written = download_remote_zip_entry_with_options(
+        &preview.url,
+        &BTreeMap::new(),
+        &preview.entries[0],
+        &out_path,
+        None,
+        false,
+        &client_opts,
+    )
+    .await
+    .expect("selective extract via local HTTP proxy must succeed");
+    assert_eq!(written, payload.len() as u64);
+    assert_eq!(std::fs::read(&out_path).expect("read"), payload);
+    proxy_task.abort();
+
+    // Unreachable SOCKS5 proxy error must redact credentials
+    let dead_opts = HttpClientOptions {
+        proxy: Some(ProxyConfig {
+            mode: ProxyMode::Manual,
+            scheme: ProxyScheme::Socks5,
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: Some("bob".to_string()),
+            password: Some("NeverLeakZipSecret99".to_string()),
+            no_proxy: Vec::new(),
+        }),
+        ..Default::default()
+    };
+    let err = preview_remote_zip_with_options(target_url, &BTreeMap::new(), false, &dead_opts)
+        .await
+        .expect_err("unreachable proxy must fail");
+    let msg = err.to_string();
+    assert!(
+        !msg.contains("NeverLeakZipSecret99"),
+        "error message leaked proxy secret: {msg}"
     );
 }

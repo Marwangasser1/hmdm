@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zip::ZipArchive;
 
+use crate::content_safety::{check_masquerading_filename, check_url_safety, ContentSafetyDecision};
 use crate::http_engine::{parse_content_range, part_path_for};
 use crate::motw::apply_mark_of_the_web;
+use crate::proxy::{redact_proxy_secrets, ProxyConfig};
 use crate::sanitize::{sanitize_filename, strip_bidi_and_controls, MAX_FULL_PATH_UTF16};
 use crate::security::validate_download_url;
-use crate::tools::build_platform_http_client;
+use crate::tools::{build_platform_http_client_with_options, HttpClientOptions};
 
 pub const MAX_CENTRAL_DIR_BYTES: u64 = 16 * 1024 * 1024;
 const INITIAL_TAIL_WINDOW_BYTES: u64 = 4_096;
@@ -88,10 +90,78 @@ pub enum ZipPreviewError {
     UnsafeEntryPath(String),
     #[error("ZIP archive or Central Directory exceeds safety limit: {0}")]
     ArchiveTooLarge(String),
+    #[error("Blocked by Content Safety Shield: {0}")]
+    ContentSafetyBlocked(String),
     #[error("HTTP error: {0}")]
     Http(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+fn format_content_safety_error(decision: &ContentSafetyDecision) -> String {
+    let en = decision
+        .user_message_en
+        .as_deref()
+        .unwrap_or("Blocked by HMDM Content Safety Shield.");
+    let ar = decision
+        .user_message_ar
+        .as_deref()
+        .unwrap_or("تم الحظر بواسطة درع الأمان المدمج في HMDM.");
+    format!("{en} | {ar}")
+}
+
+fn header_referer(headers: &BTreeMap<String, String>) -> Option<&str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+        .map(|(_, v)| v.as_str())
+}
+
+fn enforce_zip_url_safety(
+    url: &str,
+    referrer_url: Option<&str>,
+    headers: &BTreeMap<String, String>,
+) -> Result<(), ZipPreviewError> {
+    let hdr_ref = header_referer(headers);
+    let decision = check_url_safety(url, None, referrer_url.or(hdr_ref));
+    if decision.blocked {
+        return Err(ZipPreviewError::ContentSafetyBlocked(
+            format_content_safety_error(&decision),
+        ));
+    }
+    if let (Some(explicit_ref), Some(header_ref)) = (referrer_url, hdr_ref) {
+        if explicit_ref != header_ref {
+            let second = check_url_safety(url, None, Some(header_ref));
+            if second.blocked {
+                return Err(ZipPreviewError::ContentSafetyBlocked(
+                    format_content_safety_error(&second),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn enforce_zip_entry_filename_safety(
+    entry: &ZipPreviewEntry,
+    output_path: &Path,
+) -> Result<(), ZipPreviewError> {
+    for candidate in [
+        Some(entry.raw_name.as_str()),
+        entry.safe_relative_path.rsplit('/').next(),
+        output_path.file_name().and_then(|n| n.to_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let decision = check_masquerading_filename(candidate);
+        if decision.blocked {
+            return Err(ZipPreviewError::ContentSafetyBlocked(
+                format_content_safety_error(&decision),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -220,6 +290,9 @@ async fn send_range_request(
     headers: &BTreeMap<String, String>,
     start: u64,
     end: u64,
+    referrer_url: Option<&str>,
+    allow_insecure_loopback: bool,
+    proxy_cfg: Option<&ProxyConfig>,
 ) -> Result<(reqwest::Response, RangeResponseMeta), ZipPreviewError> {
     let range_hdr = format!("bytes={start}-{end}");
     let header_map = build_range_headers(headers, &range_hdr);
@@ -228,15 +301,25 @@ async fn send_range_request(
         .headers(header_map)
         .send()
         .await
-        .map_err(|e| ZipPreviewError::Http(format!("request failed for {url}: {e}")))?;
+        .map_err(|e| {
+            ZipPreviewError::Http(redact_proxy_secrets(
+                &format!("request failed for {url}: {e}"),
+                proxy_cfg,
+            ))
+        })?;
+
+    let final_url = resp.url().as_str().to_string();
+    validate_zip_url(&final_url, allow_insecure_loopback)?;
+    enforce_zip_url_safety(&final_url, referrer_url, headers)?;
 
     let status = resp.status();
     if status != StatusCode::PARTIAL_CONTENT {
         if status.is_success() {
             return Err(ZipPreviewError::RangeNotSupported);
         }
-        return Err(ZipPreviewError::Http(format!(
-            "HTTP {status} for Range {range_hdr}"
+        return Err(ZipPreviewError::Http(redact_proxy_secrets(
+            &format!("HTTP {status} for Range {range_hdr}"),
+            proxy_cfg,
         )));
     }
 
@@ -253,12 +336,12 @@ async fn send_range_request(
         parse_content_range(cr).ok_or(ZipPreviewError::RangeNotSupported)?;
     let total = total_opt.ok_or(ZipPreviewError::RangeNotSupported)?;
     if actual_start != start {
-        return Err(ZipPreviewError::Http(format!(
-            "server returned Content-Range start {actual_start}, expected {start}"
+        return Err(ZipPreviewError::Http(redact_proxy_secrets(
+            &format!("server returned Content-Range start {actual_start}, expected {start}"),
+            proxy_cfg,
         )));
     }
 
-    let final_url = resp.url().as_str().to_string();
     Ok((
         resp,
         RangeResponseMeta {
@@ -270,6 +353,7 @@ async fn send_range_request(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_range_bytes(
     client: &reqwest::Client,
     url: &str,
@@ -277,8 +361,21 @@ async fn fetch_range_bytes(
     start: u64,
     end: u64,
     max_allowed_bytes: u64,
+    referrer_url: Option<&str>,
+    allow_insecure_loopback: bool,
+    proxy_cfg: Option<&ProxyConfig>,
 ) -> Result<(Vec<u8>, RangeResponseMeta), ZipPreviewError> {
-    let (mut resp, meta) = send_range_request(client, url, headers, start, end).await?;
+    let (mut resp, meta) = send_range_request(
+        client,
+        url,
+        headers,
+        start,
+        end,
+        referrer_url,
+        allow_insecure_loopback,
+        proxy_cfg,
+    )
+    .await?;
     let expected_len = meta.end.saturating_sub(meta.start).saturating_add(1);
     if expected_len > max_allowed_bytes {
         return Err(ZipPreviewError::ArchiveTooLarge(format!(
@@ -287,11 +384,12 @@ async fn fetch_range_bytes(
     }
 
     let mut buf = Vec::with_capacity(usize::try_from(expected_len).unwrap_or(0));
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| ZipPreviewError::Http(format!("stream read error: {e}")))?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        ZipPreviewError::Http(redact_proxy_secrets(
+            &format!("stream read error: {e}"),
+            proxy_cfg,
+        ))
+    })? {
         if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_allowed_bytes {
             return Err(ZipPreviewError::ArchiveTooLarge(format!(
                 "range body exceeded safety limit {max_allowed_bytes} bytes"
@@ -370,6 +468,8 @@ struct RemoteArchiveTail<'a> {
     client: &'a reqwest::Client,
     url: &'a str,
     headers: &'a BTreeMap<String, String>,
+    allow_insecure_loopback: bool,
+    proxy_cfg: Option<&'a ProxyConfig>,
     tail_start: u64,
     tail_buf: Vec<u8>,
     bytes_fetched: u64,
@@ -415,6 +515,9 @@ impl<'a> RemoteArchiveTail<'a> {
                 offset,
                 self.tail_start - 1,
                 max_allowed_bytes,
+                None,
+                self.allow_insecure_loopback,
+                self.proxy_cfg,
             )
             .await?;
             self.bytes_fetched = self.bytes_fetched.saturating_add(prefix.len() as u64);
@@ -437,6 +540,9 @@ impl<'a> RemoteArchiveTail<'a> {
             offset,
             end_exclusive - 1,
             max_allowed_bytes,
+            None,
+            self.allow_insecure_loopback,
+            self.proxy_cfg,
         )
         .await?;
         self.bytes_fetched = self.bytes_fetched.saturating_add(buf.len() as u64);
@@ -630,16 +736,49 @@ pub async fn preview_remote_zip(
     headers: &BTreeMap<String, String>,
     allow_insecure_loopback: bool,
 ) -> Result<ZipPreviewResult, ZipPreviewError> {
+    preview_remote_zip_with_options(
+        url,
+        headers,
+        allow_insecure_loopback,
+        &HttpClientOptions::default(),
+    )
+    .await
+}
+
+pub async fn preview_remote_zip_with_options(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    allow_insecure_loopback: bool,
+    client_opts: &HttpClientOptions,
+) -> Result<ZipPreviewResult, ZipPreviewError> {
     let validated = validate_zip_url(url, allow_insecure_loopback)?;
-    let client = build_platform_http_client()
-        .map_err(|e| ZipPreviewError::Http(format!("HTTP client init failed: {e}")))?;
+    enforce_zip_url_safety(validated.as_str(), None, headers)?;
+
+    let proxy_cfg = client_opts.proxy.as_ref();
+    let client = build_platform_http_client_with_options(client_opts).map_err(|e| {
+        ZipPreviewError::Http(redact_proxy_secrets(
+            &format!("HTTP client init failed: {e}"),
+            proxy_cfg,
+        ))
+    })?;
 
     // Step 1: Probe total size & Range support with `bytes=0-0`.
-    let (probe_bytes, probe_meta) =
-        fetch_range_bytes(&client, validated.as_str(), headers, 0, 0, 1024).await?;
+    let (probe_bytes, probe_meta) = fetch_range_bytes(
+        &client,
+        validated.as_str(),
+        headers,
+        0,
+        0,
+        1024,
+        None,
+        allow_insecure_loopback,
+        proxy_cfg,
+    )
+    .await?;
     let mut bytes_fetched = probe_bytes.len() as u64;
     let total_archive_bytes = probe_meta.total;
     let final_url = probe_meta.final_url;
+    enforce_zip_url_safety(&final_url, None, headers)?;
 
     if total_archive_bytes < 22 {
         return Err(ZipPreviewError::NotAZipArchive(format!(
@@ -658,6 +797,9 @@ pub async fn preview_remote_zip(
         tail_start,
         total_archive_bytes - 1,
         MAX_EOCD_TAIL_WINDOW_BYTES,
+        None,
+        allow_insecure_loopback,
+        proxy_cfg,
     )
     .await?;
     bytes_fetched = bytes_fetched.saturating_add(tail_buf.len() as u64);
@@ -675,6 +817,9 @@ pub async fn preview_remote_zip(
                     full_tail_start,
                     tail_start - 1,
                     MAX_EOCD_TAIL_WINDOW_BYTES,
+                    None,
+                    allow_insecure_loopback,
+                    proxy_cfg,
                 )
                 .await?;
                 bytes_fetched = bytes_fetched.saturating_add(prefix.len() as u64);
@@ -694,6 +839,8 @@ pub async fn preview_remote_zip(
         client: &client,
         url: &final_url,
         headers,
+        allow_insecure_loopback,
+        proxy_cfg,
         tail_start,
         tail_buf,
         bytes_fetched,
@@ -1173,7 +1320,29 @@ pub async fn download_remote_zip_entry(
     referrer_url: Option<&str>,
     allow_insecure_loopback: bool,
 ) -> Result<u64, ZipPreviewError> {
+    download_remote_zip_entry_with_options(
+        url,
+        headers,
+        entry,
+        output_path,
+        referrer_url,
+        allow_insecure_loopback,
+        &HttpClientOptions::default(),
+    )
+    .await
+}
+
+pub async fn download_remote_zip_entry_with_options(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    entry: &ZipPreviewEntry,
+    output_path: &Path,
+    referrer_url: Option<&str>,
+    allow_insecure_loopback: bool,
+    client_opts: &HttpClientOptions,
+) -> Result<u64, ZipPreviewError> {
     let validated = validate_zip_url(url, allow_insecure_loopback)?;
+    enforce_zip_url_safety(validated.as_str(), referrer_url, headers)?;
 
     if entry.is_encrypted {
         return Err(ZipPreviewError::EncryptedEntryUnsupported(
@@ -1190,6 +1359,7 @@ pub async fn download_remote_zip_entry(
     // Defense-in-depth path validation on both raw_name and safe_relative_path.
     sanitize_zip_entry_path(&entry.raw_name)?;
     sanitize_zip_entry_path(&entry.safe_relative_path)?;
+    enforce_zip_entry_filename_safety(entry, output_path)?;
 
     if !matches!(
         entry.compression_method,
@@ -1202,8 +1372,13 @@ pub async fn download_remote_zip_entry(
 
     check_zip_bomb_limits(entry)?;
 
-    let client = build_platform_http_client()
-        .map_err(|e| ZipPreviewError::Http(format!("HTTP client init failed: {e}")))?;
+    let proxy_cfg = client_opts.proxy.as_ref();
+    let client = build_platform_http_client_with_options(client_opts).map_err(|e| {
+        ZipPreviewError::Http(redact_proxy_secrets(
+            &format!("HTTP client init failed: {e}"),
+            proxy_cfg,
+        ))
+    })?;
 
     // Fetch ONLY the Local File Header (with small 512-byte prefetch for filename/extra + start of data).
     let prefetch_end = entry
@@ -1216,10 +1391,14 @@ pub async fn download_remote_zip_entry(
         entry.local_header_offset,
         prefetch_end,
         INITIAL_LFH_PREFETCH_BYTES + 1024,
+        referrer_url,
+        allow_insecure_loopback,
+        proxy_cfg,
     )
     .await?;
 
     let final_url = lfh_meta.final_url;
+    enforce_zip_url_safety(&final_url, referrer_url, headers)?;
     if lfh_buf.len() < 30 || read_u32_le(&lfh_buf, 0) != Some(SIG_LOCAL_FILE_HEADER) {
         return Err(ZipPreviewError::NotAZipArchive(format!(
             "invalid Local File Header at offset {}",
@@ -1305,13 +1484,17 @@ pub async fn download_remote_zip_entry(
                     headers,
                     remaining_start,
                     data_end_exclusive - 1,
+                    referrer_url,
+                    allow_insecure_loopback,
+                    proxy_cfg,
                 )
                 .await?;
-                while let Some(chunk) = resp
-                    .chunk()
-                    .await
-                    .map_err(|e| ZipPreviewError::Http(format!("stream read failed: {e}")))?
-                {
+                while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                    ZipPreviewError::Http(redact_proxy_secrets(
+                        &format!("stream read failed: {e}"),
+                        proxy_cfg,
+                    ))
+                })? {
                     let next = written.saturating_add(chunk.len() as u64);
                     if next > entry.uncompressed_size {
                         return Err(ZipPreviewError::ArchiveTooLarge(format!(
@@ -1338,13 +1521,17 @@ pub async fn download_remote_zip_entry(
                         headers,
                         remaining_start,
                         data_end_exclusive - 1,
+                        referrer_url,
+                        allow_insecure_loopback,
+                        proxy_cfg,
                     )
                     .await?;
-                    while let Some(chunk) = resp
-                        .chunk()
-                        .await
-                        .map_err(|e| ZipPreviewError::Http(format!("stream read failed: {e}")))?
-                    {
+                    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                        ZipPreviewError::Http(redact_proxy_secrets(
+                            &format!("stream read failed: {e}"),
+                            proxy_cfg,
+                        ))
+                    })? {
                         if (compressed.len() as u64).saturating_add(chunk.len() as u64)
                             > entry.compressed_size
                         {
@@ -1356,10 +1543,13 @@ pub async fn download_remote_zip_entry(
                     }
                 }
                 if compressed.len() as u64 != entry.compressed_size {
-                    return Err(ZipPreviewError::Http(format!(
-                        "truncated compressed stream: expected {} bytes, got {}",
-                        entry.compressed_size,
-                        compressed.len()
+                    return Err(ZipPreviewError::Http(redact_proxy_secrets(
+                        &format!(
+                            "truncated compressed stream: expected {} bytes, got {}",
+                            entry.compressed_size,
+                            compressed.len()
+                        ),
+                        proxy_cfg,
                     )));
                 }
                 decompress_entry_stream(Cursor::new(compressed), entry, &mut out_file)?
@@ -1381,10 +1571,16 @@ pub async fn download_remote_zip_entry(
                             headers,
                             remaining_start,
                             data_end_exclusive - 1,
+                            referrer_url,
+                            allow_insecure_loopback,
+                            proxy_cfg,
                         )
                         .await?;
                         while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                            ZipPreviewError::Http(format!("stream read failed: {e}"))
+                            ZipPreviewError::Http(redact_proxy_secrets(
+                                &format!("stream read failed: {e}"),
+                                proxy_cfg,
+                            ))
                         })? {
                             let next = comp_written.saturating_add(chunk.len() as u64);
                             if next > entry.compressed_size {
@@ -1398,9 +1594,12 @@ pub async fn download_remote_zip_entry(
                         }
                     }
                     if comp_written != entry.compressed_size {
-                        return Err(ZipPreviewError::Http(format!(
-                            "truncated compressed stream: expected {} bytes, got {comp_written}",
-                            entry.compressed_size
+                        return Err(ZipPreviewError::Http(redact_proxy_secrets(
+                            &format!(
+                                "truncated compressed stream: expected {} bytes, got {comp_written}",
+                                entry.compressed_size
+                            ),
+                            proxy_cfg,
                         )));
                     }
                     comp_file.flush()?;
@@ -1432,7 +1631,8 @@ pub async fn download_remote_zip_entry(
     drop(out_file);
 
     replace_file_atomically(&part_path, output_path)?;
-    apply_mark_of_the_web(output_path, &final_url, referrer_url)
+    let motw_referrer = referrer_url.or_else(|| header_referer(headers));
+    apply_mark_of_the_web(output_path, &final_url, motw_referrer)
         .map_err(|e| ZipPreviewError::Io(io::Error::other(e.to_string())))?;
 
     Ok(written)
