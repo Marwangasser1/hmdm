@@ -12,7 +12,8 @@ const STRINGS = {
     connectedOk: 'Connected to desktop app.',
     pingOk: 'Desktop app responded.',
     failed: 'Connection failed.',
-    reloadHint: 'Extension worker reloaded — click Reload at edge://extensions and retry.',
+    reloadHint: "Extension worker reloaded — click Reload on your browser's extensions page and retry.",
+    bridgeFixHint: 'Open HMDM -> Options -> Browser -> Check & Fix All.',
     detailsSummary: 'Technical details',
     mediaHeading: 'Detected Media',
     mediaEmpty: 'No video streams captured on this tab yet.',
@@ -67,7 +68,8 @@ const STRINGS = {
     connectedOk: 'تم الاتصال بالتطبيق بنجاح.',
     pingOk: 'التطبيق يعمل ويستجيب.',
     failed: 'تعذر الاتصال بالتطبيق.',
-    reloadHint: 'انقطع منفذ الإضافة — اضغط تحديث (Reload) في edge://extensions وحاول مرة أخرى.',
+    reloadHint: 'انقطع منفذ الإضافة — اضغط تحديث (Reload) من صفحة الإضافات في المتصفح وحاول مرة أخرى.',
+    bridgeFixHint: 'افتح HMDM -> الإعدادات -> المتصفح -> فحص وإصلاح الكل.',
     detailsSummary: 'تفاصيل تقنية',
     mediaHeading: 'الوسائط المكتشفة',
     mediaEmpty: 'لم يتم التقاط بث فيديو في هذا التبويب بعد.',
@@ -257,10 +259,16 @@ function saveTheme(theme) {
 
 function formatBridgeError(rawMsg) {
   const dict = t();
-  if (rawMsg && String(rawMsg).toLowerCase().includes('message port closed')) {
-    return dict.reloadHint || rawMsg;
+  const text = String(rawMsg || '');
+  if (text.toLowerCase().includes('message port closed')) {
+    return dict.reloadHint || text;
   }
-  return rawMsg || '';
+  if (/forbidden|not found/i.test(text)) {
+    const extId = chrome.runtime && chrome.runtime.id ? ` [ID: ${chrome.runtime.id}]` : '';
+    const hint = dict.bridgeFixHint || '';
+    return [text, hint + extId].filter(Boolean).join(' — ');
+  }
+  return text;
 }
 
 function setActionButtonsDisabled(disabled) {

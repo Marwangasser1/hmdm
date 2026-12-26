@@ -36,3 +36,8 @@ Thumbs.db
 desktop.ini
 .vscode/
 .idea/
+
+# Local store IDs & personal publishing notes
+.local/
+*.local.md
+*.local.json

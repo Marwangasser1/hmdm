@@ -86,13 +86,12 @@ Zero analytics, telemetry, remote code, or DRM circumvention are included.
 - [ ] `300x300` PNG — Store logo (`dist/edge-store-logo-300x300.png`)
 - [ ] Optional promotional tile (`440x280` PNG)
 
-### After Edge Extension ID Is Issued
-1. Copy the 32-character Edge Extension ID from Partner Center.
-2. Add `"chrome-extension://<EDGE_EXT_ID>/"` to `allowed_origins` inside `apps/desktop/src-tauri/nsis/hooks.nsh` and pass it to `scripts/register-nmh-dev.ps1`.
-3. Uncomment the Edge external extension update key in `hooks.nsh`:
-   ```nsi
-   WriteRegStr HKCU "Software\Microsoft\Edge\Extensions\<EDGE_EXT_ID>" "update_url" "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
-   ```
+### Official Edge Extension ID (Wired)
+- Official Edge Add-ons CRX ID: `pcbbdckhbnfgaafjppoladnldnlbfebd`
+- Already added to `allowed_origins` and the Edge external-extension auto-install key inside `apps/desktop/src-tauri/nsis/hooks.nsh`, `apps/desktop/src-tauri/src/browser_repair.rs`, and `scripts/install-local.ps1` / `scripts/register-nmh-dev.ps1`:
+  ```nsi
+  WriteRegStr HKCU "Software\Microsoft\Edge\Extensions\pcbbdckhbnfgaafjppoladnldnlbfebd" "update_url" "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+  ```
 
 ---
 
@@ -175,7 +174,7 @@ Once the HMDM GitHub repository is **Public**, SignPath Foundation offers free A
 
 ### Setup Steps
 1. The GitHub repository (`https://github.com/Marwangasser1/hmdm`) is **Public** with an OSI-approved **MIT License** (`LICENSE`), clean commit history, and a published **Code Signing Policy** in `README.md`.
-2. Apply at `https://signpath.org/open-source` (OSS Foundation program) with your repository URL, project description, and build workflow (`.github/workflows/release.yml`).
+2. Apply at `https://signpath.org/apply` (OSS Foundation program) with your repository URL, project description, and build workflow (`.github/workflows/release.yml`).
 3. After approval, log in to `https://app.signpath.io/`, create/confirm:
    - Organization (`Organization ID` UUID)
    - Project (`Project Slug`, e.g., `hmdm`)

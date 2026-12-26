@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 
 const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x0000_0200;
 
@@ -92,6 +92,8 @@ struct ScriptedMode {
     recorded_ranges: Arc<Mutex<Vec<String>>>,
     fail_after_bytes: Arc<AtomicUsize>,
     bytes_sent: Arc<AtomicUsize>,
+    hold_after_bytes: Arc<AtomicUsize>,
+    release_hold: Arc<Notify>,
 }
 
 impl ScriptedMode {
@@ -108,6 +110,8 @@ impl ScriptedMode {
             recorded_ranges: Arc::new(Mutex::new(Vec::new())),
             fail_after_bytes: Arc::new(AtomicUsize::new(0)),
             bytes_sent: Arc::new(AtomicUsize::new(0)),
+            hold_after_bytes: Arc::new(AtomicUsize::new(0)),
+            release_hold: Arc::new(Notify::new()),
         }
     }
 }
@@ -232,12 +236,30 @@ async fn spawn_scripted_server(mode: ScriptedMode) -> SocketAddr {
 
                 let cap = m.fail_after_bytes.load(Ordering::SeqCst);
                 let mut offset = 0usize;
+                let mut conn_sent = 0usize;
                 while offset < slice.len() {
                     let take = m.chunk_size.min(slice.len() - offset);
                     let next_total = m.bytes_sent.load(Ordering::SeqCst) + take;
                     if cap > 0 && next_total > cap {
                         let _ = socket.shutdown().await;
                         return;
+                    }
+                    loop {
+                        let hold_limit = m.hold_after_bytes.load(Ordering::SeqCst);
+                        if hold_limit > 0 && conn_sent >= hold_limit {
+                            let notified = m.release_hold.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if m.hold_after_bytes.load(Ordering::SeqCst) == 0 {
+                                continue;
+                            }
+                            let mut peek = [0u8; 1];
+                            tokio::select! {
+                                _ = notified => continue,
+                                _ = socket.read(&mut peek) => return,
+                            }
+                        }
+                        break;
                     }
                     if socket
                         .write_all(&slice[offset..offset + take])
@@ -246,6 +268,7 @@ async fn spawn_scripted_server(mode: ScriptedMode) -> SocketAddr {
                     {
                         return;
                     }
+                    conn_sent += take;
                     m.bytes_sent.fetch_add(take, Ordering::SeqCst);
                     offset += take;
                     if !m.chunk_delay.is_zero() {
@@ -295,9 +318,11 @@ async fn p2_1_abrupt_abort_wal_reopen_and_resume_matches_sha256() {
 
         let mut cfg = test_cfg(4);
         cfg.checkpoint_interval = Duration::from_millis(20);
-        // Slow the server slightly so cancellation fires around ~40%.
+        // Hold each connection mid-segment deterministically (< 512 KB/worker, > 600 KB total).
         let slow_mode = ScriptedMode {
-            chunk_delay: Duration::from_millis(35),
+            chunk_delay: Duration::ZERO,
+            hold_after_bytes: Arc::new(AtomicUsize::new(320 * 1024)),
+            release_hold: Arc::new(Notify::new()),
             ..mode.clone()
         };
         let slow_addr = spawn_scripted_server(slow_mode).await;
@@ -452,8 +477,8 @@ async fn p2_3_delete_while_downloading_releases_windows_file_handles() {
     let dir = tempdir().unwrap();
     let save_path = dir.path().join("deleting.bin");
     let payload = det_bytes(2 * 1024 * 1024, 0x55);
-    let mut mode = ScriptedMode::new(payload, "del-etag");
-    mode.chunk_delay = Duration::from_millis(20);
+    let mode = ScriptedMode::new(payload, "del-etag");
+    mode.hold_after_bytes.store(320 * 1024, Ordering::SeqCst);
     let addr = spawn_scripted_server(mode).await;
     let url = format!("http://{addr}/deleting.bin");
 

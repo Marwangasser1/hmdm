@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 
 fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
@@ -45,6 +45,20 @@ struct RecordedRequest {
 type TransientQueue = Arc<Mutex<Vec<(u16, Option<&'static str>)>>>;
 type TerminalOverride = Arc<Mutex<Option<(u16, Vec<(&'static str, &'static str)>)>>>;
 
+fn try_reserve_send_budget(bytes_sent: &AtomicUsize, limit: usize, chunk_len: usize) -> bool {
+    let mut cur = bytes_sent.load(Ordering::SeqCst);
+    loop {
+        if cur >= limit {
+            return false;
+        }
+        let next = cur.saturating_add(chunk_len);
+        match bytes_sent.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct MockBehavior {
     payload: Arc<Mutex<Vec<u8>>>,
@@ -57,6 +71,9 @@ struct MockBehavior {
     forced_terminal: TerminalOverride,
     extra_headers: Arc<Mutex<Vec<(String, String)>>>,
     slow_first_range: Arc<Mutex<bool>>,
+    hold_after_bytes: Arc<Mutex<Option<usize>>>,
+    bytes_sent: Arc<AtomicUsize>,
+    release_hold: Arc<Notify>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
 }
 
@@ -75,8 +92,21 @@ impl MockBehavior {
             forced_terminal: Arc::new(Mutex::new(None)),
             extra_headers: Arc::new(Mutex::new(Vec::new())),
             slow_first_range: Arc::new(Mutex::new(false)),
+            hold_after_bytes: Arc::new(Mutex::new(None)),
+            bytes_sent: Arc::new(AtomicUsize::new(0)),
+            release_hold: Arc::new(Notify::new()),
             requests: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    fn set_hold_after_bytes(&self, limit: usize) {
+        self.bytes_sent.store(0, Ordering::SeqCst);
+        *self.hold_after_bytes.lock().expect("hold_after") = Some(limit);
+    }
+
+    fn release_hold_gate(&self) {
+        *self.hold_after_bytes.lock().expect("hold_after") = None;
+        self.release_hold.notify_waiters();
     }
 }
 
@@ -230,6 +260,32 @@ async fn spawn_mock_http_server(behavior: MockBehavior) -> SocketAddr {
                             b.chunk_delay
                         };
                         for chunk in slice.chunks(b.chunk_size.max(1)) {
+                            loop {
+                                let hold_limit = *b.hold_after_bytes.lock().expect("hold_after");
+                                match hold_limit {
+                                    Some(limit)
+                                        if !try_reserve_send_budget(
+                                            &b.bytes_sent,
+                                            limit,
+                                            chunk.len(),
+                                        ) =>
+                                    {
+                                        let notified = b.release_hold.notified();
+                                        tokio::pin!(notified);
+                                        notified.as_mut().enable();
+                                        if b.hold_after_bytes.lock().expect("hold_after").is_none()
+                                        {
+                                            continue;
+                                        }
+                                        let mut peek = [0u8; 1];
+                                        tokio::select! {
+                                            _ = notified => continue,
+                                            _ = socket.read(&mut peek) => return,
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
                             if !per_chunk_delay.is_zero() {
                                 tokio::time::sleep(per_chunk_delay).await;
                             }
@@ -430,9 +486,8 @@ async fn pause_and_resume_rewinds_64kb_and_completes_intact() {
     let dir = tempdir().expect("tempdir");
     let payload = deterministic_bytes(1024 * 1024, 42);
     let expected_sha = sha256_hex(&payload);
-    let mut behavior = MockBehavior::new(payload.clone(), "\"resume-v1\"");
-    behavior.chunk_size = 32 * 1024;
-    behavior.chunk_delay = Duration::from_millis(30);
+    let behavior = MockBehavior::new(payload.clone(), "\"resume-v1\"");
+    behavior.set_hold_after_bytes(384 * 1024);
     let addr = spawn_mock_http_server(behavior.clone()).await;
 
     let db_path = dir.path().join("hmdm.sqlite");
@@ -505,8 +560,9 @@ async fn pause_and_resume_rewinds_64kb_and_completes_intact() {
             - RESUME_REWIND_BYTES
     );
 
-    // Clear recorded requests, remove artificial slowness, and resume.
+    // Clear recorded requests, remove artificial hold gate, and resume.
     behavior.requests.lock().unwrap().clear();
+    behavior.release_hold_gate();
     let (_cancel_tx2, cancel_rx2) = watch::channel(false);
     let outcome = run_http_download(db.clone(), req, cfg, cancel_rx2, None)
         .await
@@ -535,9 +591,8 @@ async fn etag_change_on_resume_restarts_cleanly_from_zero() {
     let payload_b = deterministic_bytes(640 * 1024, 77);
     let expected_sha_b = sha256_hex(&payload_b);
 
-    let mut behavior = MockBehavior::new(payload_a.clone(), "\"etag-alpha\"");
-    behavior.chunk_size = 32 * 1024;
-    behavior.chunk_delay = Duration::from_millis(12);
+    let behavior = MockBehavior::new(payload_a.clone(), "\"etag-alpha\"");
+    behavior.set_hold_after_bytes(384 * 1024);
     let addr = spawn_mock_http_server(behavior.clone()).await;
 
     let db_path = dir.path().join("hmdm.sqlite");
@@ -593,6 +648,7 @@ async fn etag_change_on_resume_restarts_cleanly_from_zero() {
     // Mutate upstream payload and ETag before resuming.
     *behavior.payload.lock().unwrap() = payload_b;
     *behavior.etag.lock().unwrap() = Some("\"etag-beta\"".to_string());
+    behavior.release_hold_gate();
 
     let (_cancel_tx2, cancel_rx2) = watch::channel(false);
     let outcome = run_http_download(db.clone(), req, cfg, cancel_rx2, None)
@@ -1045,9 +1101,8 @@ fn ntfs_sparse_flag_enables_cleanly_on_temp_file() {
 async fn part_file_survives_403_404_410_and_error_untouched() {
     let dir = tempdir().expect("tempdir");
     let payload = deterministic_bytes(1024 * 1024, 61);
-    let mut behavior = MockBehavior::new(payload.clone(), "\"survive-etag\"");
-    behavior.chunk_size = 32 * 1024;
-    behavior.chunk_delay = Duration::from_millis(12);
+    let behavior = MockBehavior::new(payload.clone(), "\"survive-etag\"");
+    behavior.set_hold_after_bytes(384 * 1024);
     let addr = spawn_mock_http_server(behavior.clone()).await;
 
     let db_path = dir.path().join("hmdm.sqlite");
@@ -1104,6 +1159,7 @@ async fn part_file_survives_403_404_410_and_error_untouched() {
     assert!(!before_bytes.is_empty());
 
     // Now simulate 403, 404, 410, and 500 errors on resume — .hmdm.part MUST NEVER be deleted or modified!
+    behavior.release_hold_gate();
     for status in [403u16, 404, 410, 500] {
         *behavior.forced_terminal.lock().unwrap() = Some((status, Vec::new()));
         let (_tx, rx) = watch::channel(false);
@@ -1128,9 +1184,8 @@ async fn refresh_link_resumes_seamlessly_across_new_url_and_etag_when_64kb_overl
     let payload = deterministic_bytes(1024 * 1024 + 512, 83);
     let expected_sha = sha256_hex(&payload);
 
-    let mut behavior_old = MockBehavior::new(payload.clone(), "\"old-cdn-etag\"");
-    behavior_old.chunk_size = 32 * 1024;
-    behavior_old.chunk_delay = Duration::from_millis(12);
+    let behavior_old = MockBehavior::new(payload.clone(), "\"old-cdn-etag\"");
+    behavior_old.set_hold_after_bytes(384 * 1024);
     let addr_old = spawn_mock_http_server(behavior_old.clone()).await;
 
     let behavior_new = MockBehavior::new(payload.clone(), "\"completely-different-etag\"");
@@ -1231,9 +1286,8 @@ async fn refresh_link_rejects_mismatched_bytes_and_preserves_part_file_untouched
     // Same total size as payload_a, completely different byte content & ETag!
     let payload_b = deterministic_bytes(1024 * 1024, 211);
 
-    let mut behavior_old = MockBehavior::new(payload_a.clone(), "\"etag-original\"");
-    behavior_old.chunk_size = 32 * 1024;
-    behavior_old.chunk_delay = Duration::from_millis(12);
+    let behavior_old = MockBehavior::new(payload_a.clone(), "\"etag-original\"");
+    behavior_old.set_hold_after_bytes(384 * 1024);
     let addr_old = spawn_mock_http_server(behavior_old).await;
 
     let behavior_wrong = MockBehavior::new(payload_b, "\"etag-wrong-file\"");
@@ -1660,9 +1714,8 @@ async fn permanent_http_sets_downloaded_zero_true_on_404_and_410_at_byte_0() {
 async fn resume_validator_change_preserves_part_file_by_default() {
     let dir = tempdir().expect("tempdir");
     let payload_a = deterministic_bytes(512 * 1024, 15);
-    let mut behavior = MockBehavior::new(payload_a.clone(), "\"etag-v1\"");
-    behavior.chunk_size = 32 * 1024;
-    behavior.chunk_delay = Duration::from_millis(12);
+    let behavior = MockBehavior::new(payload_a.clone(), "\"etag-v1\"");
+    behavior.set_hold_after_bytes(256 * 1024);
     let addr = spawn_mock_http_server(behavior.clone()).await;
 
     let db_path = dir.path().join("hmdm.sqlite");
@@ -1712,6 +1765,7 @@ async fn resume_validator_change_preserves_part_file_by_default() {
     assert!(bytes_before.len() >= 128 * 1024);
 
     // Captive portal simulation: server now answers 200 OK HTML (no range support, different size).
+    behavior.release_hold_gate();
     *behavior.support_range.lock().unwrap() = false;
     *behavior.payload.lock().unwrap() = b"<html>Captive Portal Login</html>".to_vec();
     *behavior.etag.lock().unwrap() = Some("\"portal-html\"".to_string());

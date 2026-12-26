@@ -2500,6 +2500,17 @@ async fn open_extension_folder() -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn add_custom_extension_id(
+    extension_id: String,
+) -> Result<Vec<browser_repair::BrowserDiagnostic>, String> {
+    tokio::task::spawn_blocking(move || {
+        browser_repair::add_custom_chromium_extension_id(&extension_id)
+    })
+    .await
+    .map_err(|e| format!("Add extension ID task failed: {e}"))?
+}
+
+#[tauri::command]
 async fn probe_torrent(
     state: tauri::State<'_, AppState>,
     source: String,
@@ -5686,6 +5697,7 @@ pub fn run() {
             repair_browser_integration,
             repair_all_browsers,
             open_extension_folder,
+            add_custom_extension_id,
             probe_torrent,
             pick_torrent_file,
             list_queues,
@@ -5714,6 +5726,8 @@ pub fn run() {
                     let _ = win.hide();
                 }
             }
+
+            tauri::async_runtime::spawn_blocking(browser_repair::ensure_startup_browser_sync);
 
             let bootstrap_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {

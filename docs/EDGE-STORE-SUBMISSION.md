@@ -73,10 +73,9 @@ This extension is a companion bridge for the local Windows desktop app HMDM (Han
 
 ---
 
-## 5) بعد صدور الـ Edge Extension ID من المتجر
-1. انسخ الـ ID المكون من 32 حرفًا من Partner Center.
-2. فك التعليق وأضفه في ملف [hooks.nsh](../apps/desktop/src-tauri/nsis/hooks.nsh):
-   ```nsi
-   WriteRegStr HKCU "Software\Microsoft\Edge\Extensions\<EDGE_EXT_ID>" "update_url" "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
-   ```
-3. وأضف `"chrome-extension://<EDGE_EXT_ID>/"` إلى `allowed_origins` داخل `com.hmdm.host.json` في `hooks.nsh` و[register-nmh-dev.ps1](../scripts/register-nmh-dev.ps1).
+## 5) معرّف Edge Extension ID الرسمي (مُثبّت)
+تم إصدار المعرّف الرسمي من Partner Center وربطه بالفعل في [hooks.nsh](../apps/desktop/src-tauri/nsis/hooks.nsh) و`browser_repair.rs` و[install-local.ps1](../scripts/install-local.ps1) و[register-nmh-dev.ps1](../scripts/register-nmh-dev.ps1):
+- **CRX ID:** `pcbbdckhbnfgaafjppoladnldnlbfebd`
+```nsi
+WriteRegStr HKCU "Software\Microsoft\Edge\Extensions\pcbbdckhbnfgaafjppoladnldnlbfebd" "update_url" "https://edge.microsoft.com/extensionwebstorebase/v1/crx"
+```
