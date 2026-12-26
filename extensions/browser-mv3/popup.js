@@ -981,6 +981,9 @@ if (chrome.storage && chrome.storage.local) {
         void chrome.runtime.lastError;
         loadSessionPortStatus();
       });
+      chrome.runtime.sendMessage({ action: 'get_site_rules', refresh: true }, () => {
+        void chrome.runtime.lastError;
+      });
     }
   });
 } else {

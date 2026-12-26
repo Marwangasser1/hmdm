@@ -33,6 +33,8 @@ const MAX_MEDIA_PER_TAB = 25;
 const MAX_PAGE_LINKS = 2000;
 const MAX_OPEN_LINKS_FRAME_BYTES = 900000;
 const STORAGE_INTERCEPT_KEY = 'hmdmInterceptDownloads';
+const STORAGE_SITE_RULES_KEY = 'hmdmSiteRules';
+const SITE_RULES_REFRESH_INTERVAL_MS = 60000;
 const CONTEXT_MENU_ID = 'hmdm-download-target';
 const GRAB_PAGE_LINKS_MENU_ID = 'hmdm-grab-page-links';
 const ALLOWED_CAPTURED_HEADERS = new Set([
@@ -52,6 +54,86 @@ const requestHeadersCache = new Map();
 const tabMutationQueues = new Map();
 const inspectedManifestUrls = new Set();
 const bypassTracker = globalThis.HmdmMediaRules.createBypassTracker(15000);
+let cachedSiteRules = [];
+let lastSiteRulesSyncAt = 0;
+let siteRulesSyncInFlight = null;
+
+function sanitizeBrowserSiteRules(rawRules) {
+  if (!Array.isArray(rawRules)) return [];
+  const out = [];
+  for (let i = 0; i < rawRules.length; i++) {
+    const r = rawRules[i];
+    if (!r || typeof r.host_pattern !== 'string' || !r.host_pattern.trim()) continue;
+    out.push({
+      host_pattern: r.host_pattern.trim(),
+      disable_floating_button: Boolean(r.disable_floating_button),
+      bypass_interception: Boolean(r.bypass_interception),
+    });
+  }
+  return out;
+}
+
+function hydrateSiteRulesFromSession() {
+  if (!chrome.storage || !chrome.storage.session) return Promise.resolve(cachedSiteRules);
+  return chrome.storage.session
+    .get([STORAGE_SITE_RULES_KEY])
+    .then((stored) => {
+      if (stored && Array.isArray(stored[STORAGE_SITE_RULES_KEY])) {
+        cachedSiteRules = sanitizeBrowserSiteRules(stored[STORAGE_SITE_RULES_KEY]);
+      }
+      return cachedSiteRules;
+    })
+    .catch(() => cachedSiteRules);
+}
+
+function isSiteRuleBypassed(urls, rulesList) {
+  const list = Array.isArray(rulesList) ? rulesList : cachedSiteRules;
+  if (!list || list.length === 0) return false;
+  const rulesApi = globalThis.HmdmMediaRules;
+  if (!rulesApi || typeof rulesApi.matchBrowserSiteRule !== 'function') return false;
+  for (let i = 0; i < urls.length; i++) {
+    const candidate = urls[i];
+    if (!candidate || typeof candidate !== 'string') continue;
+    const matched = rulesApi.matchBrowserSiteRule(list, candidate);
+    if (matched && matched.bypass_interception) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function refreshSiteRulesFromNative() {
+  if (siteRulesSyncInFlight) return siteRulesSyncInFlight;
+  siteRulesSyncInFlight = sendToNativeHost({ type: 'get_site_rules' }, REQUEST_TIMEOUT_MS, false)
+    .then((reply) => {
+      if (
+        reply &&
+        reply.ok &&
+        reply.response &&
+        reply.response.type === 'site_rules' &&
+        Array.isArray(reply.response.rules)
+      ) {
+        cachedSiteRules = sanitizeBrowserSiteRules(reply.response.rules);
+        lastSiteRulesSyncAt = Date.now();
+        if (chrome.storage && chrome.storage.session) {
+          chrome.storage.session.set({ [STORAGE_SITE_RULES_KEY]: cachedSiteRules }).catch(() => {});
+        }
+      }
+      return cachedSiteRules;
+    })
+    .catch(() => cachedSiteRules)
+    .finally(() => {
+      siteRulesSyncInFlight = null;
+    });
+  return siteRulesSyncInFlight;
+}
+
+void hydrateSiteRulesFromSession();
+setInterval(() => {
+  if (port) {
+    void refreshSiteRulesFromNative();
+  }
+}, SITE_RULES_REFRESH_INTERVAL_MS);
 
 function isPermanentNativeHostError(errMsg) {
   return /forbidden|not found|access.*denied/i.test(String(errMsg || ''));
@@ -63,6 +145,7 @@ const RETRYABLE_IPC_TYPES = new Set([
   'show_main',
   'probe_media',
   'enqueue_download',
+  'get_site_rules',
 ]);
 
 function updateSessionStatus(status, detail) {
@@ -134,6 +217,11 @@ function ensurePort() {
 
     port = nextPort;
     updateSessionStatus('connecting', 'Port opened');
+    setTimeout(() => {
+      if (port === nextPort) {
+        void refreshSiteRulesFromNative();
+      }
+    }, 50);
     return port;
   } catch (err) {
     updateSessionStatus('error', String(err));
@@ -420,6 +508,17 @@ function onBeforeSendHeadersListener(details) {
   ) {
     return;
   }
+  if (
+    isSiteRuleBypassed([
+      details.url,
+      details.initiator,
+      details.documentUrl,
+      headers.Referer,
+      headers.Origin,
+    ])
+  ) {
+    return;
+  }
   requestHeadersCache.set(details.requestId, headers);
   if (requestHeadersCache.size > 500) {
     const firstKey = requestHeadersCache.keys().next().value;
@@ -474,6 +573,17 @@ chrome.webRequest.onHeadersReceived.addListener(
         headers.Referer,
         headers.Origin,
       ]).blocked
+    ) {
+      return;
+    }
+    if (
+      isSiteRuleBypassed([
+        details.url,
+        details.initiator,
+        details.documentUrl,
+        headers.Referer,
+        headers.Origin,
+      ])
     ) {
       return;
     }
@@ -812,6 +922,12 @@ if (chrome.downloads && chrome.downloads.onCreated) {
     }
 
     void (async () => {
+      const effectiveSiteRules =
+        cachedSiteRules.length > 0 ? cachedSiteRules : await hydrateSiteRulesFromSession();
+      if (isSiteRuleBypassed([targetUrl, downloadItem.url, downloadItem.referrer], effectiveSiteRules)) {
+        return;
+      }
+
       let interceptDownloads = true;
       try {
         const stored = await chrome.storage.local.get([STORAGE_INTERCEPT_KEY]);
@@ -885,6 +1001,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.action === 'ping') {
     void sendToNativeHost({ type: 'ping' }, WAKE_PING_TIMEOUT_MS).then(sendResponse);
+    return true;
+  }
+
+  if (message?.action === 'get_site_rules') {
+    void (async () => {
+      const forceRefresh = Boolean(message.refresh);
+      const isStale = Date.now() - lastSiteRulesSyncAt > SITE_RULES_REFRESH_INTERVAL_MS;
+      if (forceRefresh) {
+        const rules = await refreshSiteRulesFromNative();
+        sendResponse({ ok: true, rules });
+        return;
+      }
+      const existing =
+        cachedSiteRules.length > 0 ? cachedSiteRules : await hydrateSiteRulesFromSession();
+      if (isStale) {
+        void refreshSiteRulesFromNative();
+      }
+      sendResponse({ ok: true, rules: existing });
+    })();
     return true;
   }
 

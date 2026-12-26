@@ -7,6 +7,7 @@
   const LANG_KEY = 'hmdmUiLang';
   const THEME_KEY = 'hmdmUiTheme';
   const HIDDEN_SITES_KEY = 'hmdmHiddenSites';
+  const SITE_RULES_KEY = 'hmdmSiteRules';
   const AUTO_HIDE_KEY = 'hmdmAutoHidePlaying';
 
   const STRINGS = {
@@ -77,6 +78,7 @@
   let uiLang = 'en';
   let uiTheme = 'auto';
   let hiddenSites = [];
+  let siteRules = [];
   let autoHidePlaying = true;
 
   let hostEl = null;
@@ -218,7 +220,46 @@
     return String(host || '').trim().toLowerCase().replace(/\.+$/, '');
   }
 
+  function matchSiteRuleForCurrentHost() {
+    const target = normalizedHost(location.hostname);
+    if (!target || !Array.isArray(siteRules) || siteRules.length === 0) return null;
+    const rulesApi = globalThis.HmdmMediaRules;
+    if (rulesApi && typeof rulesApi.matchBrowserSiteRule === 'function') {
+      return rulesApi.matchBrowserSiteRule(siteRules, target);
+    }
+    let best = null;
+    let bestIsExact = false;
+    let bestLen = -1;
+    for (let i = 0; i < siteRules.length; i++) {
+      const r = siteRules[i];
+      if (!r || typeof r.host_pattern !== 'string') continue;
+      const pattern = normalizedHost(r.host_pattern);
+      if (!pattern) continue;
+      let isExact = false;
+      let matchLen = 0;
+      if (pattern.startsWith('*.')) {
+        const suffix = pattern.slice(2);
+        if (!suffix || target.length <= suffix.length + 1 || !target.endsWith('.' + suffix)) continue;
+        matchLen = suffix.length;
+      } else {
+        if (target !== pattern) continue;
+        isExact = true;
+        matchLen = pattern.length;
+      }
+      if (best === null || (isExact && !bestIsExact) || (isExact === bestIsExact && matchLen > bestLen)) {
+        best = r;
+        bestIsExact = isExact;
+        bestLen = matchLen;
+      }
+    }
+    return best;
+  }
+
   function isCurrentSiteHidden() {
+    const matchedRule = matchSiteRuleForCurrentHost();
+    if (matchedRule && matchedRule.disable_floating_button) {
+      return true;
+    }
     const target = normalizedHost(location.hostname);
     if (!target || !Array.isArray(hiddenSites)) return false;
     for (let i = 0; i < hiddenSites.length; i++) {
@@ -2980,8 +3021,38 @@
       if (isCurrentSiteHidden()) hidePopoverSafe();
     });
   }
+  function syncSiteRulesFromBackground() {
+    if (!chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return;
+    try {
+      chrome.runtime.sendMessage({ action: 'get_site_rules' }, (res) => {
+        void chrome.runtime.lastError;
+        if (res && res.ok && Array.isArray(res.rules)) {
+          siteRules = res.rules;
+          if (isCurrentSiteHidden()) {
+            hidePopoverSafe();
+            if (typeof hideMinimalAnchor === 'function') hideMinimalAnchor();
+          }
+        }
+      });
+    } catch (_) {}
+  }
+
+  syncSiteRulesFromBackground();
+
   if (chrome.storage && chrome.storage.onChanged) {
     chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'session') {
+        if (changes[SITE_RULES_KEY]) {
+          siteRules = Array.isArray(changes[SITE_RULES_KEY].newValue)
+            ? changes[SITE_RULES_KEY].newValue
+            : [];
+          if (isCurrentSiteHidden()) {
+            hidePopoverSafe();
+            if (typeof hideMinimalAnchor === 'function') hideMinimalAnchor();
+          }
+        }
+        return;
+      }
       if (area !== 'local') return;
       if (changes[LANG_KEY]) {
         uiLang = changes[LANG_KEY].newValue === 'ar' ? 'ar' : 'en';

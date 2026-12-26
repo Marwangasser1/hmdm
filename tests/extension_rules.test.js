@@ -719,3 +719,30 @@ test('detectSiteUiMode and extractInstagramShortcode identify minimal sites and 
   });
   assert.equal(rules.extractInstagramShortcode('https://example.com/watch'), null);
 });
+
+test('matchBrowserSiteRule matches exact host over longest wildcard suffix and ignores unrelated hosts', () => {
+  const siteRules = [
+    { host_pattern: '*.example.com', disable_floating_button: false, bypass_interception: true },
+    { host_pattern: '*.cdn.example.com', disable_floating_button: true, bypass_interception: false },
+    { host_pattern: 'dl.cdn.example.com', disable_floating_button: true, bypass_interception: true },
+  ];
+
+  // Exact match beats wildcard
+  assert.deepEqual(
+    rules.matchBrowserSiteRule(siteRules, 'https://dl.cdn.example.com/file.zip'),
+    siteRules[2]
+  );
+  // Longest wildcard suffix beats shorter wildcard
+  assert.deepEqual(
+    rules.matchBrowserSiteRule(siteRules, 'edge.cdn.example.com'),
+    siteRules[1]
+  );
+  // Wildcard matches subdomain but NOT bare apex
+  assert.deepEqual(
+    rules.matchBrowserSiteRule(siteRules, 'https://files.example.com/a.mp4'),
+    siteRules[0]
+  );
+  assert.equal(rules.matchBrowserSiteRule(siteRules, 'https://example.com/a.mp4'), null);
+  assert.equal(rules.matchBrowserSiteRule(siteRules, 'https://notexample.com/a.mp4'), null);
+  assert.equal(rules.matchBrowserSiteRule([], 'https://dl.cdn.example.com/file.zip'), null);
+});

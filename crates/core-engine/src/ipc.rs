@@ -70,6 +70,17 @@ pub struct IpcPageLink {
     pub ext: Option<String>,
 }
 
+/// Safe browser-facing projection of a per-site rule.
+/// Never carries `custom_headers_json` or any secret values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcBrowserSiteRule {
+    pub host_pattern: String,
+    #[serde(default)]
+    pub disable_floating_button: bool,
+    #[serde(default)]
+    pub bypass_interception: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -136,6 +147,7 @@ pub enum IpcRequest {
         #[serde(default)]
         links: Vec<IpcPageLink>,
     },
+    GetSiteRules,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +183,9 @@ pub enum IpcResponse {
         transfer_id: String,
         seq: u32,
         received_bytes: u64,
+    },
+    SiteRules {
+        rules: Vec<IpcBrowserSiteRule>,
     },
     Error {
         message: String,
@@ -607,6 +622,40 @@ mod tests {
         write_frame(&mut abuf, &ack).expect("write ack");
         let adecoded: Option<IpcResponse> = read_frame(&mut Cursor::new(abuf)).expect("read ack");
         assert_eq!(adecoded, Some(ack));
+    }
+
+    #[test]
+    fn round_trip_get_site_rules_ipc_excludes_secrets() {
+        let req = IpcRequest::GetSiteRules;
+        let mut req_buf = Vec::new();
+        write_frame(&mut req_buf, &req).expect("write get_site_rules");
+        let decoded_req: Option<IpcRequest> =
+            read_frame(&mut Cursor::new(req_buf)).expect("read get_site_rules");
+        assert_eq!(decoded_req, Some(IpcRequest::GetSiteRules));
+
+        let resp = IpcResponse::SiteRules {
+            rules: vec![
+                IpcBrowserSiteRule {
+                    host_pattern: "example.com".to_string(),
+                    disable_floating_button: true,
+                    bypass_interception: false,
+                },
+                IpcBrowserSiteRule {
+                    host_pattern: "*.cdn.example.org".to_string(),
+                    disable_floating_button: false,
+                    bypass_interception: true,
+                },
+            ],
+        };
+        let raw_json = serde_json::to_string(&resp).expect("serialize site_rules");
+        assert!(!raw_json.contains("custom_headers"));
+        assert!(!raw_json.contains("Authorization"));
+
+        let mut resp_buf = Vec::new();
+        write_frame(&mut resp_buf, &resp).expect("write site_rules");
+        let decoded_resp: Option<IpcResponse> =
+            read_frame(&mut Cursor::new(resp_buf)).expect("read site_rules");
+        assert_eq!(decoded_resp, Some(resp));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 mod browser_repair;
+mod clipboard_watch;
 mod toast;
 mod win_dialogs;
 
@@ -16,6 +17,9 @@ use core_engine::app_updater::{
 use core_engine::batch::{
     detect_numeric_sequence, expand_batch_pattern, parse_url_list,
     smart_probe_padding_with_options, DetectedBatchSequence, SmartProbeResult,
+};
+use core_engine::clipboard::{
+    ClipboardCandidateKind, ClipboardMonitorConfig, ClipboardMonitorState,
 };
 use core_engine::content_safety::{
     check_masquerading_filename, check_url_safety, check_yt_dlp_age_limit, ContentSafetyDecision,
@@ -36,8 +40,8 @@ use core_engine::http_engine::{
     HttpDownloadRequest, HttpEngineConfig, HttpEngineError, HttpProgressEvent,
 };
 use core_engine::ipc::{
-    decode_base64, resolve_pipe_name, IpcCookie, IpcMediaFormat, IpcPageLink, IpcRequest,
-    IpcResponse, IpcSubtitle,
+    decode_base64, resolve_pipe_name, IpcBrowserSiteRule, IpcCookie, IpcMediaFormat, IpcPageLink,
+    IpcRequest, IpcResponse, IpcSubtitle,
 };
 use core_engine::motw::apply_mark_of_the_web;
 use core_engine::mp4_check::{
@@ -78,6 +82,7 @@ use core_engine::sidecars::yt_dlp::{
     sweep_stale_cookie_files, NetscapeCookie, ProbedVideoFormat, TempCookiesFile, YtDlpEvent,
     YtDlpJobSpec,
 };
+use core_engine::site_rules::{normalize_host_pattern, validate_site_rule, NewSiteRule, SiteRule};
 use core_engine::tools::{
     build_platform_http_client_with_options, check_and_update_yt_dlp, default_tools_base_dir,
     ensure_all_tools_installed, inspect_active_tools_status, resolve_active_tool_entrypoint,
@@ -344,6 +349,7 @@ struct AppState {
     manual_stopped_queues: Arc<Mutex<HashSet<String>>>,
     next_media_job_id: AtomicU64,
     blob_transfers: Arc<Mutex<HashMap<String, BlobTransferSession>>>,
+    clipboard_state: Arc<Mutex<ClipboardMonitorState>>,
 }
 
 #[tauri::command]
@@ -918,6 +924,371 @@ async fn test_proxy_connection(
         test_proxy_connection_with_endpoints(&resolved, input.enable_http2, PROXY_TEST_ENDPOINTS)
             .await,
     )
+}
+
+const CLIPBOARD_MONITOR_CONFIG_KEY: &str = "clipboard_monitor_config";
+const CLIPBOARD_POLL_INTERVAL_MS: u64 = 800;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ClipboardDetectedPayload {
+    url: String,
+    kind: ClipboardCandidateKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SiteRuleDto {
+    id: i64,
+    host_pattern: String,
+    enabled: bool,
+    max_connections: Option<u32>,
+    speed_limit_bps: Option<u64>,
+    save_dir: Option<String>,
+    has_custom_headers: bool,
+    custom_header_keys: Vec<String>,
+    disable_floating_button: bool,
+    bypass_interception: bool,
+    notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct UpsertSiteRuleInput {
+    #[serde(default)]
+    id: Option<i64>,
+    host_pattern: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    max_connections: Option<u32>,
+    #[serde(default)]
+    speed_limit_bps: Option<u64>,
+    #[serde(default)]
+    save_dir: Option<String>,
+    #[serde(default)]
+    custom_headers_json: Option<String>,
+    #[serde(default)]
+    clear_custom_headers: bool,
+    #[serde(default)]
+    disable_floating_button: bool,
+    #[serde(default)]
+    bypass_interception: bool,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn read_clipboard_monitor_config(db: &Database) -> ClipboardMonitorConfig {
+    let Ok(Some(val)) = db.get_setting_json(CLIPBOARD_MONITOR_CONFIG_KEY) else {
+        return ClipboardMonitorConfig::default();
+    };
+    serde_json::from_value::<ClipboardMonitorConfig>(val).unwrap_or_default()
+}
+
+fn normalize_clipboard_monitor_config(cfg: &ClipboardMonitorConfig) -> ClipboardMonitorConfig {
+    let mut ignored = Vec::new();
+    for raw in &cfg.ignored_domains {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() && !ignored.contains(&trimmed) {
+            ignored.push(trimmed);
+        }
+    }
+    ClipboardMonitorConfig {
+        enabled: cfg.enabled,
+        capture_direct_files: cfg.capture_direct_files,
+        capture_media_urls: cfg.capture_media_urls,
+        capture_magnets: cfg.capture_magnets,
+        ignored_domains: ignored,
+        dedupe_ttl_secs: cfg.dedupe_ttl_secs.min(86_400),
+    }
+}
+
+fn save_clipboard_monitor_config_in_db(
+    db: &Database,
+    cfg: &ClipboardMonitorConfig,
+) -> Result<ClipboardMonitorConfig, String> {
+    let normalized = normalize_clipboard_monitor_config(cfg);
+    let val = serde_json::to_value(&normalized).map_err(|e| e.to_string())?;
+    db.set_setting_json(CLIPBOARD_MONITOR_CONFIG_KEY, &val)
+        .map_err(|e| e.to_string())?;
+    Ok(normalized)
+}
+
+fn evaluate_clipboard_candidates_for_dispatch(
+    db: &Database,
+    state: &mut ClipboardMonitorState,
+    text: &str,
+    now_secs: u64,
+    cfg: &ClipboardMonitorConfig,
+) -> Vec<ClipboardDetectedPayload> {
+    if !cfg.enabled {
+        return Vec::new();
+    }
+    let candidates = state.evaluate_text(text, now_secs, cfg);
+    let mut out = Vec::new();
+    for cand in candidates {
+        // Always-On Content Safety Shield before prompting clipboard URLs.
+        if enforce_content_safety(&cand.url, None, None, None).is_err() {
+            continue;
+        }
+        // Respect per-site rule bypass_interception.
+        if let Ok(Some(rule)) = db.match_site_rule_for_url(&cand.url) {
+            if rule.bypass_interception {
+                continue;
+            }
+        }
+        out.push(ClipboardDetectedPayload {
+            url: cand.url,
+            kind: cand.kind,
+        });
+    }
+    out
+}
+
+fn parse_custom_headers_map(json_opt: Option<&str>) -> BTreeMap<String, String> {
+    let Some(raw) = json_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        return BTreeMap::new();
+    };
+    serde_json::from_str::<BTreeMap<String, String>>(raw).unwrap_or_default()
+}
+
+fn site_rule_to_dto(rule: &SiteRule) -> SiteRuleDto {
+    let parsed_headers = parse_custom_headers_map(rule.custom_headers_json.as_deref());
+    let custom_header_keys: Vec<String> = parsed_headers.keys().cloned().collect();
+    let has_custom_headers = !custom_header_keys.is_empty();
+    SiteRuleDto {
+        id: rule.id,
+        host_pattern: rule.host_pattern.clone(),
+        enabled: rule.enabled,
+        max_connections: rule.max_connections,
+        speed_limit_bps: rule.speed_limit_bps,
+        save_dir: rule.save_dir.clone(),
+        has_custom_headers,
+        custom_header_keys,
+        disable_floating_button: rule.disable_floating_button,
+        bypass_interception: rule.bypass_interception,
+        notes: rule.notes.clone(),
+    }
+}
+
+fn list_site_rules_in_db(db: &Database) -> Result<Vec<SiteRuleDto>, String> {
+    let rules = db
+        .list_site_rules()
+        .map_err(|e| format!("Failed to load site rules: {e}"))?;
+    Ok(rules.iter().map(site_rule_to_dto).collect())
+}
+
+fn upsert_site_rule_in_db(
+    db: &Database,
+    input: UpsertSiteRuleInput,
+) -> Result<SiteRuleDto, String> {
+    let existing_rules = db
+        .list_site_rules()
+        .map_err(|e| format!("Failed to read existing site rules: {e}"))?;
+    let normalized_host = normalize_host_pattern(&input.host_pattern).map_err(|e| e.to_string())?;
+
+    let existing_by_id = input
+        .id
+        .and_then(|id| existing_rules.iter().find(|r| r.id == id));
+    let existing_by_host = existing_rules
+        .iter()
+        .find(|r| r.host_pattern == normalized_host);
+
+    let effective_headers_json = if input.clear_custom_headers {
+        None
+    } else if let Some(raw) = input
+        .custom_headers_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw.to_string())
+    } else {
+        existing_by_id
+            .or(existing_by_host)
+            .and_then(|r| r.custom_headers_json.clone())
+    };
+
+    let candidate = NewSiteRule {
+        host_pattern: normalized_host,
+        enabled: input.enabled,
+        max_connections: input.max_connections,
+        speed_limit_bps: input.speed_limit_bps.filter(|&v| v > 0),
+        save_dir: input.save_dir,
+        custom_headers_json: effective_headers_json,
+        disable_floating_button: input.disable_floating_button,
+        bypass_interception: input.bypass_interception,
+        notes: input.notes,
+    };
+
+    let validated = validate_site_rule(&candidate).map_err(|e| e.to_string())?;
+    let new_id = db
+        .upsert_site_rule(&validated)
+        .map_err(|e| format!("Failed to save site rule: {e}"))?;
+
+    // If editing an existing rule and its host_pattern changed to a new row, delete the old row.
+    if let Some(old_id) = input.id {
+        if old_id != new_id {
+            let _ = db.delete_site_rule(old_id);
+        }
+    }
+
+    let refreshed = db
+        .list_site_rules()
+        .map_err(|e| format!("Failed to reload site rules: {e}"))?;
+    refreshed
+        .iter()
+        .find(|r| r.id == new_id)
+        .map(site_rule_to_dto)
+        .ok_or_else(|| "Saved site rule could not be reloaded".to_string())
+}
+
+fn delete_site_rule_in_db(db: &Database, id: i64) -> Result<bool, String> {
+    db.delete_site_rule(id)
+        .map_err(|e| format!("Failed to delete site rule: {e}"))
+}
+
+fn list_ipc_browser_site_rules(db: &Database) -> Vec<IpcBrowserSiteRule> {
+    db.list_site_rules()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.enabled)
+        .map(|r| IpcBrowserSiteRule {
+            host_pattern: r.host_pattern,
+            disable_floating_button: r.disable_floating_button,
+            bypass_interception: r.bypass_interception,
+        })
+        .collect()
+}
+
+fn match_site_rule_for_download(
+    db: &Database,
+    url: &str,
+    page_url: Option<&str>,
+) -> Option<SiteRule> {
+    db.match_site_rule_for_url(url).ok().flatten().or_else(|| {
+        page_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| db.match_site_rule_for_url(p).ok().flatten())
+    })
+}
+
+fn merge_site_rule_headers(
+    headers: &mut BTreeMap<String, String>,
+    rule: &SiteRule,
+    target_url: &str,
+) {
+    let custom = parse_custom_headers_map(rule.custom_headers_json.as_deref());
+    for (k, v) in custom {
+        let existing_key = headers
+            .keys()
+            .find(|ek| ek.eq_ignore_ascii_case(&k))
+            .cloned();
+        if let Some(ek) = existing_key {
+            headers.remove(&ek);
+        }
+        headers.insert(k, v);
+    }
+    if is_account_lock_site(target_url) {
+        headers.retain(|k, _| {
+            matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "user-agent" | "referer" | "accept-language"
+            )
+        });
+    }
+}
+
+fn resolve_http_job_site_overrides(
+    default_conns: usize,
+    global_speed_limit_bps: Option<u64>,
+    rec_max_conn_override: Option<i64>,
+    site_rule: Option<&SiteRule>,
+    target_url: &str,
+    headers: &mut BTreeMap<String, String>,
+) -> (usize, Option<u64>) {
+    let max_connections = if let Some(job_conns) = rec_max_conn_override {
+        job_conns.clamp(1, 32) as usize
+    } else if let Some(rule_conns) = site_rule.and_then(|r| r.max_connections) {
+        rule_conns.clamp(1, 32) as usize
+    } else {
+        default_conns
+    };
+
+    let speed_limit_bps = site_rule
+        .and_then(|r| r.speed_limit_bps)
+        .filter(|&v| v > 0)
+        .or(global_speed_limit_bps);
+
+    if let Some(rule) = site_rule {
+        merge_site_rule_headers(headers, rule, target_url);
+    } else if is_account_lock_site(target_url) {
+        headers.retain(|k, _| {
+            matches!(
+                k.trim().to_ascii_lowercase().as_str(),
+                "user-agent" | "referer" | "accept-language"
+            )
+        });
+    }
+
+    (max_connections, speed_limit_bps)
+}
+
+#[tauri::command]
+fn get_clipboard_monitor_config(
+    state: tauri::State<'_, AppState>,
+) -> Result<ClipboardMonitorConfig, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(read_clipboard_monitor_config(&db))
+}
+
+#[tauri::command]
+fn save_clipboard_monitor_config(
+    state: tauri::State<'_, AppState>,
+    config: ClipboardMonitorConfig,
+) -> Result<ClipboardMonitorConfig, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    save_clipboard_monitor_config_in_db(&db, &config)
+}
+
+#[tauri::command]
+fn mark_internal_clipboard_copy(
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<(), String> {
+    let mut guard = state.clipboard_state.lock().map_err(|e| e.to_string())?;
+    guard.mark_internal_copy(&url, now_unix_secs());
+    Ok(())
+}
+
+#[tauri::command]
+fn list_site_rules(state: tauri::State<'_, AppState>) -> Result<Vec<SiteRuleDto>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    list_site_rules_in_db(&db)
+}
+
+#[tauri::command]
+fn upsert_site_rule(
+    state: tauri::State<'_, AppState>,
+    input: UpsertSiteRuleInput,
+) -> Result<SiteRuleDto, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    upsert_site_rule_in_db(&db, input)
+}
+
+#[tauri::command]
+fn delete_site_rule(state: tauri::State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    delete_site_rule_in_db(&db, id)
 }
 
 #[tauri::command]
@@ -1980,8 +2351,17 @@ fn enqueue_download_record(
     } else {
         infer_category_id(&safe_name)
     };
+    let site_rule = match_site_rule_for_download(db, &stored_url, params.page_url.as_deref());
     let effective_base_dir = base_dir_override
         .map(Path::to_path_buf)
+        .or_else(|| {
+            site_rule
+                .as_ref()
+                .and_then(|r| r.save_dir.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| resolve_effective_download_dir(db, preliminary_category.as_deref()));
 
     let safe_path =
@@ -2005,6 +2385,9 @@ fn enqueue_download_record(
     };
 
     let mut headers_map = params.headers;
+    if let Some(ref rule) = site_rule {
+        merge_site_rule_headers(&mut headers_map, rule, &stored_url);
+    }
     if is_account_lock_site(&stored_url) {
         headers_map.retain(|k, _| {
             matches!(
@@ -4626,12 +5009,21 @@ async fn execute_fast_video_worker(
         })?;
         let _ = guard.update_download_status(rec.id, DownloadStatus::Downloading, None, None);
         emit_status_snapshot(app, &guard, rec.id, ProgressSnapshot::default());
-        let (conns, limit) = read_http_settings(&guard);
+        let (default_conns, global_limit) = read_http_settings(&guard);
         let opts = read_active_http_client_options(&guard);
-        let db_headers = decrypt_headers_map(&guard, rec.id)
+        let mut db_headers = decrypt_headers_map(&guard, rec.id)
             .into_iter()
             .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
             .collect::<BTreeMap<String, String>>();
+        let site_rule = match_site_rule_for_download(&guard, &rec.url, rec.page_url.as_deref());
+        let (conns, limit) = resolve_http_job_site_overrides(
+            default_conns,
+            global_limit,
+            rec.max_connections_override,
+            site_rule.as_ref(),
+            &rec.url,
+            &mut db_headers,
+        );
         (conns, limit, db_headers, opts)
     };
     if let Some(ref page) = rec.page_url {
@@ -5013,11 +5405,12 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
 
                     let (
                         default_conns,
-                        speed_limit_bps,
+                        global_speed_limit_bps,
                         debrid_timeout_secs,
                         mut headers,
                         proxy_cfg,
                         enable_http2,
+                        site_rule,
                     ) = db_arc
                         .lock()
                         .map(|guard| {
@@ -5026,7 +5419,12 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                             let hdrs = decrypt_headers_map(&guard, rec.id);
                             let proxy = read_active_proxy_config(&guard);
                             let h2 = is_http2_enabled(&guard);
-                            (conns, limit, timeout, hdrs, proxy, h2)
+                            let rule = match_site_rule_for_download(
+                                &guard,
+                                &rec.url,
+                                rec.page_url.as_deref(),
+                            );
+                            (conns, limit, timeout, hdrs, proxy, h2, rule)
                         })
                         .unwrap_or_else(|_| {
                             (
@@ -5036,12 +5434,17 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                                 BTreeMap::new(),
                                 ProxyConfig::default(),
                                 false,
+                                None,
                             )
                         });
-                    let max_connections = rec
-                        .max_connections_override
-                        .map(|v| v.clamp(1, 32) as usize)
-                        .unwrap_or(default_conns);
+                    let (max_connections, speed_limit_bps) = resolve_http_job_site_overrides(
+                        default_conns,
+                        global_speed_limit_bps,
+                        rec.max_connections_override,
+                        site_rule.as_ref(),
+                        &rec.url,
+                        &mut headers,
+                    );
                     let refresh_resume = refresh_resume_ids_arc
                         .lock()
                         .ok()
@@ -6172,6 +6575,15 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
             });
             IpcResponse::PageLinksAccepted { count }
         }
+        IpcRequest::GetSiteRules => {
+            let state = app_handle.state::<AppState>();
+            let rules = state
+                .db
+                .lock()
+                .map(|db| list_ipc_browser_site_rules(&db))
+                .unwrap_or_default();
+            IpcResponse::SiteRules { rules }
+        }
     }
 }
 
@@ -6345,6 +6757,7 @@ pub fn run() {
         manual_stopped_queues: Arc::new(Mutex::new(HashSet::new())),
         next_media_job_id: AtomicU64::new(1),
         blob_transfers: Arc::new(Mutex::new(HashMap::new())),
+        clipboard_state: Arc::new(Mutex::new(ClipboardMonitorState::new())),
     };
 
     let app = tauri::Builder::default()
@@ -6366,6 +6779,12 @@ pub fn run() {
             get_proxy_settings,
             save_proxy_settings,
             test_proxy_connection,
+            get_clipboard_monitor_config,
+            save_clipboard_monitor_config,
+            mark_internal_clipboard_copy,
+            list_site_rules,
+            upsert_site_rule,
+            delete_site_rule,
             get_default_download_dir,
             open_default_download_folder,
             pick_download_folder,
@@ -6450,6 +6869,69 @@ pub fn run() {
                         break;
                     }
                     run_scheduler_tick(&scheduler_handle).await;
+                }
+            });
+
+            // Lightweight opt-in Win32 clipboard watcher (800ms tick; ZERO clipboard reads when disabled).
+            let clipboard_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut was_enabled = false;
+                let mut last_seq = clipboard_watch::clipboard_sequence_number();
+                loop {
+                    tokio::time::sleep(Duration::from_millis(CLIPBOARD_POLL_INTERVAL_MS)).await;
+                    let state = clipboard_handle.state::<AppState>();
+                    if state.quitting.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let cfg = state
+                        .db
+                        .lock()
+                        .map(|db| read_clipboard_monitor_config(&db))
+                        .unwrap_or_default();
+                    if !cfg.enabled {
+                        was_enabled = false;
+                        continue;
+                    }
+                    let seq = clipboard_watch::clipboard_sequence_number();
+                    if !was_enabled {
+                        // Snapshot sequence number on opt-in enable so pre-existing clipboard text doesn't pop up.
+                        last_seq = seq;
+                        was_enabled = true;
+                        continue;
+                    }
+                    if seq == last_seq {
+                        continue;
+                    }
+                    last_seq = seq;
+
+                    let text_opt =
+                        tokio::task::spawn_blocking(clipboard_watch::read_clipboard_unicode_text)
+                            .await
+                            .ok()
+                            .flatten();
+                    let Some(text) = text_opt else {
+                        continue;
+                    };
+
+                    let now_secs = now_unix_secs();
+                    let detected = {
+                        let Ok(db) = state.db.lock() else {
+                            continue;
+                        };
+                        let Ok(mut cb_state) = state.clipboard_state.lock() else {
+                            continue;
+                        };
+                        evaluate_clipboard_candidates_for_dispatch(
+                            &db,
+                            &mut cb_state,
+                            &text,
+                            now_secs,
+                            &cfg,
+                        )
+                    };
+                    for payload in detected {
+                        let _ = clipboard_handle.emit("hmdm://clipboard-url-detected", &payload);
+                    }
                 }
             });
 
@@ -7426,5 +7908,361 @@ mod tests {
                 fail_res.message
             );
         });
+    }
+
+    #[test]
+    fn clipboard_monitor_defaults_disabled_and_filters_safety_and_bypass_rules() {
+        let db = Database::open_in_memory().expect("in-memory DB");
+        let default_cfg = read_clipboard_monitor_config(&db);
+        assert!(
+            !default_cfg.enabled,
+            "clipboard monitor must be strictly opt-in (enabled: false by default)"
+        );
+
+        let mut state = ClipboardMonitorState::new();
+        let skipped = evaluate_clipboard_candidates_for_dispatch(
+            &db,
+            &mut state,
+            "https://cdn.example.com/archive.zip",
+            1_000,
+            &default_cfg,
+        );
+        assert!(skipped.is_empty());
+
+        let enabled_cfg = save_clipboard_monitor_config_in_db(
+            &db,
+            &ClipboardMonitorConfig {
+                enabled: true,
+                capture_direct_files: true,
+                capture_media_urls: true,
+                capture_magnets: true,
+                ignored_domains: vec!["ignored.example.org".to_string()],
+                dedupe_ttl_secs: 60,
+            },
+        )
+        .expect("save clipboard config");
+        assert!(enabled_cfg.enabled);
+        assert_eq!(read_clipboard_monitor_config(&db), enabled_cfg);
+
+        // Internal copy suppression must prevent re-triggering.
+        state.mark_internal_copy("https://cdn.example.com/already-copied.zip", 1_000);
+        assert!(evaluate_clipboard_candidates_for_dispatch(
+            &db,
+            &mut state,
+            "https://cdn.example.com/already-copied.zip",
+            1_005,
+            &enabled_cfg,
+        )
+        .is_empty());
+
+        // Masquerading executable must be blocked by Always-On Content Safety Shield.
+        assert!(evaluate_clipboard_candidates_for_dispatch(
+            &db,
+            &mut state,
+            "https://cdn.example.com/invoice.pdf.exe",
+            1_010,
+            &enabled_cfg,
+        )
+        .is_empty());
+
+        // Site rule with bypass_interception=true must skip clipboard detection.
+        upsert_site_rule_in_db(
+            &db,
+            UpsertSiteRuleInput {
+                id: None,
+                host_pattern: "*.bypassed.example.net".to_string(),
+                enabled: true,
+                max_connections: None,
+                speed_limit_bps: None,
+                save_dir: None,
+                custom_headers_json: None,
+                clear_custom_headers: false,
+                disable_floating_button: false,
+                bypass_interception: true,
+                notes: None,
+            },
+        )
+        .expect("upsert bypass rule");
+        assert!(evaluate_clipboard_candidates_for_dispatch(
+            &db,
+            &mut state,
+            "https://dl.bypassed.example.net/package.zip",
+            1_015,
+            &enabled_cfg,
+        )
+        .is_empty());
+
+        // Clean benign direct file URL is detected.
+        let detected = evaluate_clipboard_candidates_for_dispatch(
+            &db,
+            &mut state,
+            "https://cdn.example.com/archive.zip",
+            1_020,
+            &enabled_cfg,
+        );
+        assert_eq!(detected.len(), 1);
+        assert_eq!(detected[0].url, "https://cdn.example.com/archive.zip");
+        assert_eq!(
+            detected[0].kind,
+            ClipboardCandidateKind::DirectFile {
+                ext: "zip".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn site_rules_crud_preserves_clears_headers_and_never_leaks_secrets() {
+        let db = Database::open_in_memory().expect("in-memory DB");
+        let secret_val = "TopSecretToken998877";
+        let created = upsert_site_rule_in_db(
+            &db,
+            UpsertSiteRuleInput {
+                id: None,
+                host_pattern: "API.Example.COM".to_string(),
+                enabled: true,
+                max_connections: Some(8),
+                speed_limit_bps: Some(1_048_576),
+                save_dir: Some(r"D:\Downloads\API".to_string()),
+                custom_headers_json: Some(format!(
+                    r#"{{"Authorization":"Bearer {secret_val}","X-Client":"HMDM"}}"#
+                )),
+                clear_custom_headers: false,
+                disable_floating_button: true,
+                bypass_interception: false,
+                notes: Some("API mirror".to_string()),
+            },
+        )
+        .expect("create site rule");
+
+        assert_eq!(created.host_pattern, "api.example.com");
+        assert!(created.has_custom_headers);
+        assert_eq!(
+            created.custom_header_keys,
+            vec!["Authorization".to_string(), "X-Client".to_string()]
+        );
+        let dto_json = serde_json::to_string(&created).expect("serialize dto");
+        assert!(
+            !dto_json.contains(secret_val),
+            "SiteRuleDto must never expose secret header values"
+        );
+
+        // Editing without supplying custom_headers_json and clear_custom_headers=false preserves saved headers.
+        let updated = upsert_site_rule_in_db(
+            &db,
+            UpsertSiteRuleInput {
+                id: Some(created.id),
+                host_pattern: "api.example.com".to_string(),
+                enabled: true,
+                max_connections: Some(4),
+                speed_limit_bps: Some(524_288),
+                save_dir: Some(r"D:\Downloads\API".to_string()),
+                custom_headers_json: None,
+                clear_custom_headers: false,
+                disable_floating_button: true,
+                bypass_interception: true,
+                notes: Some("Updated".to_string()),
+            },
+        )
+        .expect("update preserving headers");
+        assert!(updated.has_custom_headers);
+        assert_eq!(updated.max_connections, Some(4));
+
+        // IPC browser rules only include enabled rules and never include secrets.
+        let ipc_rules = list_ipc_browser_site_rules(&db);
+        assert_eq!(ipc_rules.len(), 1);
+        assert_eq!(ipc_rules[0].host_pattern, "api.example.com");
+        assert!(ipc_rules[0].disable_floating_button);
+        assert!(ipc_rules[0].bypass_interception);
+
+        // Clearing headers removes them cleanly.
+        let cleared = upsert_site_rule_in_db(
+            &db,
+            UpsertSiteRuleInput {
+                id: Some(created.id),
+                host_pattern: "api.example.com".to_string(),
+                enabled: false,
+                max_connections: Some(4),
+                speed_limit_bps: None,
+                save_dir: None,
+                custom_headers_json: None,
+                clear_custom_headers: true,
+                disable_floating_button: false,
+                bypass_interception: false,
+                notes: None,
+            },
+        )
+        .expect("clear headers");
+        assert!(!cleared.has_custom_headers);
+        assert!(cleared.custom_header_keys.is_empty());
+        assert!(
+            list_ipc_browser_site_rules(&db).is_empty(),
+            "disabled rules must not be broadcast to browser extension"
+        );
+
+        assert!(delete_site_rule_in_db(&db, created.id).expect("delete rule"));
+        assert!(list_site_rules_in_db(&db)
+            .expect("list after delete")
+            .is_empty());
+    }
+
+    #[test]
+    fn site_rule_overrides_apply_to_enqueue_and_http_runner_while_enforcing_account_lock() {
+        let mut db = Database::open_in_memory().expect("in-memory DB");
+        let custom_dir = r"C:\Users\Test\Downloads\CustomMirror";
+
+        upsert_site_rule_in_db(
+            &db,
+            UpsertSiteRuleInput {
+                id: None,
+                host_pattern: "cdn.example.com".to_string(),
+                enabled: true,
+                max_connections: Some(6),
+                speed_limit_bps: Some(512_000),
+                save_dir: Some(custom_dir.to_string()),
+                custom_headers_json: Some(r#"{"X-Mirror-Key":"mirror-42"}"#.to_string()),
+                clear_custom_headers: false,
+                disable_floating_button: false,
+                bypass_interception: false,
+                notes: None,
+            },
+        )
+        .expect("upsert cdn rule");
+
+        // Enqueue without explicit base_dir_override picks up site rule's save_dir and custom headers.
+        let inserted = enqueue_download_record(
+            &mut db,
+            None,
+            EnqueueParams {
+                url: "https://cdn.example.com/files/pack.zip".to_string(),
+                page_url: None,
+                title: None,
+                filename: None,
+                source_kind: Some(DownloadSourceKind::Direct),
+                queue_id: None,
+                format_preset: None,
+                format_selector: None,
+                headers: BTreeMap::new(),
+                cookies: Vec::new(),
+                subtitles: Vec::new(),
+            },
+        )
+        .expect("enqueue with site rule");
+        assert!(
+            inserted.download.save_path.starts_with(custom_dir),
+            "expected save_path under {custom_dir}, got {}",
+            inserted.download.save_path
+        );
+        let stored_hdrs = decrypt_headers_map(&db, inserted.download.id);
+        assert_eq!(
+            stored_hdrs.get("X-Mirror-Key").map(String::as_str),
+            Some("mirror-42")
+        );
+
+        // Runtime HTTP override resolution respects site rule when no per-job override is set,
+        // and respects per-job override when set.
+        let rule = db
+            .match_site_rule_for_url("https://cdn.example.com/files/pack.zip")
+            .expect("match rule")
+            .expect("expected rule");
+        let mut runtime_headers = BTreeMap::new();
+        let (conns_from_rule, limit_from_rule) = resolve_http_job_site_overrides(
+            16,
+            None,
+            None,
+            Some(&rule),
+            "https://cdn.example.com/files/pack.zip",
+            &mut runtime_headers,
+        );
+        assert_eq!(conns_from_rule, 6);
+        assert_eq!(limit_from_rule, Some(512_000));
+        assert_eq!(
+            runtime_headers.get("X-Mirror-Key").map(String::as_str),
+            Some("mirror-42")
+        );
+
+        let mut runtime_headers2 = BTreeMap::new();
+        let (conns_from_job, _) = resolve_http_job_site_overrides(
+            16,
+            None,
+            Some(12),
+            Some(&rule),
+            "https://cdn.example.com/files/pack.zip",
+            &mut runtime_headers2,
+        );
+        assert_eq!(conns_from_job, 12);
+
+        // ACCOUNT_LOCK_SITES MUST still strip Cookie / Authorization even if a site rule defines them!
+        upsert_site_rule_in_db(
+            &db,
+            UpsertSiteRuleInput {
+                id: None,
+                host_pattern: "instagram.com".to_string(),
+                enabled: true,
+                max_connections: Some(4),
+                speed_limit_bps: None,
+                save_dir: None,
+                custom_headers_json: Some(
+                    r#"{"Cookie":"sessionid=bad","Authorization":"Bearer bad","User-Agent":"AllowedUA/1.0"}"#
+                        .to_string(),
+                ),
+                clear_custom_headers: false,
+                disable_floating_button: false,
+                bypass_interception: false,
+                notes: None,
+            },
+        )
+        .expect("upsert instagram rule");
+
+        let lock_inserted = enqueue_download_record(
+            &mut db,
+            Some(Path::new(r"C:\Users\Test\Downloads")),
+            EnqueueParams {
+                url: "https://instagram.com/reel/abc123/".to_string(),
+                page_url: None,
+                title: Some("reel".to_string()),
+                filename: None,
+                source_kind: None,
+                queue_id: None,
+                format_preset: None,
+                format_selector: None,
+                headers: BTreeMap::new(),
+                cookies: Vec::new(),
+                subtitles: Vec::new(),
+            },
+        )
+        .expect("enqueue instagram");
+        let lock_stored = decrypt_headers_map(&db, lock_inserted.download.id);
+        assert!(!lock_stored.keys().any(|k| k.eq_ignore_ascii_case("cookie")));
+        assert!(!lock_stored
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization")));
+        assert_eq!(
+            lock_stored.get("User-Agent").map(String::as_str),
+            Some("AllowedUA/1.0")
+        );
+
+        let ig_rule = db
+            .match_site_rule_for_url("https://instagram.com/reel/abc123/")
+            .expect("match ig rule")
+            .expect("ig rule");
+        let mut ig_runtime_headers = BTreeMap::new();
+        resolve_http_job_site_overrides(
+            16,
+            None,
+            None,
+            Some(&ig_rule),
+            "https://instagram.com/reel/abc123/",
+            &mut ig_runtime_headers,
+        );
+        assert!(!ig_runtime_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("cookie")));
+        assert!(!ig_runtime_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization")));
+        assert_eq!(
+            ig_runtime_headers.get("User-Agent").map(String::as_str),
+            Some("AllowedUA/1.0")
+        );
     }
 }
