@@ -26,9 +26,10 @@ use crate::preflight::{
     check_disk_preflight, disable_ntfs_sparse, enable_ntfs_sparse, PreflightError,
     SleepInhibitorGuard,
 };
+use crate::proxy::ProxyConfig;
 use crate::sanitize::{parse_content_disposition_filename, sanitize_filename, MAX_FULL_PATH_UTF16};
 use crate::security::{validate_download_url, SecurityError};
-use crate::tools::{build_platform_http_client_with_connect_timeout, ToolError};
+use crate::tools::{build_platform_http_client_with_options, HttpClientOptions, ToolError};
 
 pub const DEFAULT_STATIC_SEGMENTS: usize = 16;
 pub const MAX_STATIC_SEGMENTS: usize = 32;
@@ -92,6 +93,10 @@ pub struct HttpEngineConfig {
     /// When `false` (default), a normal resume mismatch or HTTP 416 preserves `.hmdm.part`
     /// and sets `NeedsRefresh` (`SERVER_CHANGED`) instead of truncating partial progress.
     pub allow_restart_on_validator_change: bool,
+    /// Optional proxy configuration for this download (`None` uses default system resolution).
+    pub proxy: Option<ProxyConfig>,
+    /// Optional HTTP/2 multiplexing (`false` by default to preserve HTTP/1.1 multi-connection throughput).
+    pub enable_http2: bool,
 }
 
 impl Default for HttpEngineConfig {
@@ -110,6 +115,8 @@ impl Default for HttpEngineConfig {
             ua_fallback_retry: true,
             refresh_resume: false,
             allow_restart_on_validator_change: false,
+            proxy: None,
+            enable_http2: false,
         }
     }
 }
@@ -2093,6 +2100,25 @@ pub async fn probe_direct_url(
     headers: &BTreeMap<String, String>,
     allow_insecure_loopback: bool,
 ) -> Result<DirectProbeResult, HttpEngineError> {
+    probe_direct_url_with_options(
+        url,
+        headers,
+        allow_insecure_loopback,
+        &HttpClientOptions {
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Lightweight metadata probe with custom proxy and HTTP/2 client options.
+pub async fn probe_direct_url_with_options(
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    allow_insecure_loopback: bool,
+    client_opts: &HttpClientOptions,
+) -> Result<DirectProbeResult, HttpEngineError> {
     let referrer = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
@@ -2105,10 +2131,12 @@ pub async fn probe_direct_url(
         max_retry_after: Duration::from_secs(5),
         request_timeout: PROBE_TIMEOUT,
         response_header_timeout: PROBE_TIMEOUT,
+        proxy: client_opts.proxy.clone(),
+        enable_http2: client_opts.enable_http2,
         ..Default::default()
     };
     let target = validate_url_with_config(url, &cfg)?;
-    let client = build_platform_http_client_with_connect_timeout(DEFAULT_CONNECT_TIMEOUT)?;
+    let client = build_platform_http_client_with_options(client_opts)?;
     let (_cancel_tx, mut cancel_rx) = watch::channel(false);
     let resp = send_get_with_retry(
         &client,
@@ -2184,7 +2212,11 @@ pub async fn run_http_download(
     std::fs::create_dir_all(save_dir)?;
 
     let headers = merge_request_headers(&db, req.download_id, &req.headers);
-    let client = build_platform_http_client_with_connect_timeout(DEFAULT_CONNECT_TIMEOUT)?;
+    let client = build_platform_http_client_with_options(&HttpClientOptions {
+        connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+        proxy: cfg.proxy.clone(),
+        enable_http2: cfg.enable_http2,
+    })?;
 
     let (saved_rec, saved_segs, saved_done_ranges) = {
         let guard = db_lock(&db)?;

@@ -14,8 +14,8 @@ use core_engine::app_updater::{
     DEFAULT_UPDATER_ENDPOINT, GITHUB_RELEASES_LATEST_URL,
 };
 use core_engine::batch::{
-    detect_numeric_sequence, expand_batch_pattern, parse_url_list, smart_probe_padding,
-    DetectedBatchSequence, SmartProbeResult,
+    detect_numeric_sequence, expand_batch_pattern, parse_url_list,
+    smart_probe_padding_with_options, DetectedBatchSequence, SmartProbeResult,
 };
 use core_engine::content_safety::{
     check_masquerading_filename, check_url_safety, check_yt_dlp_age_limit, ContentSafetyDecision,
@@ -28,10 +28,11 @@ use core_engine::db::{
 use core_engine::defender::{scan_file_with_defender, AvScanOutcome};
 use core_engine::formats::FormatPreset;
 use core_engine::grabber::{
-    classify_link_category, crawl_site_links as run_site_crawler, GrabbedLink, GrabberRequest,
+    classify_link_category, crawl_site_links_with_options as run_site_crawler_with_options,
+    GrabbedLink, GrabberRequest,
 };
 use core_engine::http_engine::{
-    part_path_for, probe_direct_url, resolve_unique_final_path, run_http_download,
+    part_path_for, probe_direct_url_with_options, resolve_unique_final_path, run_http_download,
     HttpDownloadRequest, HttpEngineConfig, HttpEngineError, HttpProgressEvent,
 };
 use core_engine::ipc::{
@@ -47,6 +48,11 @@ use core_engine::power::{
     abort_scheduled_shutdown as abort_system_shutdown, execute_system_power_action, PostAction,
 };
 use core_engine::preflight::{check_disk_preflight, SleepInhibitorGuard};
+use core_engine::proxy::{
+    decrypt_from_storage, encrypt_for_storage, librqbit_proxy_url, redact_proxy_secrets,
+    to_safe_display_url, validate_proxy_config, ProxyConfig, ProxyMode, ProxyScheme,
+    StoredProxyConfig,
+};
 use core_engine::router::{classify_download_route, EngineRoute};
 use core_engine::sanitize::{build_safe_output_path, sanitize_filename};
 use core_engine::scheduler::{
@@ -58,22 +64,25 @@ use core_engine::security::{
     validate_download_url,
 };
 use core_engine::sidecars::fast_video::{
-    run_fast_video_download, FastVideoError, FastVideoRequest,
+    run_fast_video_download_with_options, FastVideoError, FastVideoRequest,
 };
 use core_engine::sidecars::ffmpeg_tools::{
     build_compress_args, build_convert_args, probe_media_codecs, run_ffmpeg_tool, CompressPreset,
     ConvertPreset,
 };
-use core_engine::sidecars::m3u8dl::{parse_m3u8dl_line, spawn_m3u8dl, M3u8Event, M3u8JobSpec};
+use core_engine::sidecars::m3u8dl::{
+    parse_m3u8dl_line, spawn_m3u8dl_with_proxy, M3u8Event, M3u8JobSpec,
+};
 use core_engine::sidecars::yt_dlp::{
-    parse_yt_dlp_line, probe_yt_dlp_formats, spawn_yt_dlp, sweep_stale_cookie_files,
-    NetscapeCookie, ProbedVideoFormat, TempCookiesFile, YtDlpEvent, YtDlpJobSpec,
+    parse_yt_dlp_line, probe_yt_dlp_formats_with_proxy, spawn_yt_dlp_with_proxy,
+    sweep_stale_cookie_files, NetscapeCookie, ProbedVideoFormat, TempCookiesFile, YtDlpEvent,
+    YtDlpJobSpec,
 };
 use core_engine::tools::{
-    build_platform_http_client, check_and_update_yt_dlp, default_tools_base_dir,
+    build_platform_http_client_with_options, check_and_update_yt_dlp, default_tools_base_dir,
     ensure_all_tools_installed, inspect_active_tools_status, resolve_active_tool_entrypoint,
-    sha256_hex, AutoUpdateOutcome, ToolBootstrapProgress, ToolStatus, ToolsManifest,
-    YtDlpAutoUpdateConfig,
+    sha256_hex, AutoUpdateOutcome, HttpClientOptions, ToolBootstrapProgress, ToolStatus,
+    ToolsManifest, YtDlpAutoUpdateConfig,
 };
 use core_engine::torrent::{
     TorrentError, TorrentManager, TorrentProbeInfo, TorrentProgressEvent, TorrentSource,
@@ -105,6 +114,12 @@ const APP_UPDATE_INITIAL_DELAY_SECS: u64 = 25;
 const APP_UPDATE_CHECK_INTERVAL_SECS: u64 = 21_600;
 const MAX_TORRENT_HTTP_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CONCURRENT_BLOB_TRANSFERS: usize = 4;
+const PROXY_CONFIG_SETTING_KEY: &str = "proxy_config";
+const ENABLE_HTTP2_SETTING_KEY: &str = "enable_http2";
+const PROXY_TEST_ENDPOINTS: &[&str] = &[
+    "https://www.msftconnecttest.com/connecttest.txt",
+    "https://api.github.com/zen",
+];
 const MAX_BLOB_TRANSFER_BYTES: u64 = 256 * 1024 * 1024;
 const BLOB_TRANSFER_TTL: Duration = Duration::from_secs(300);
 
@@ -619,7 +634,10 @@ fn get_settings(
     state: tauri::State<'_, AppState>,
 ) -> Result<BTreeMap<String, serde_json::Value>, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.get_all_settings().map_err(|e| e.to_string())
+    let mut settings = db.get_all_settings().map_err(|e| e.to_string())?;
+    // Frontend reads proxy settings via `get_proxy_settings`; never dump DPAPI blob here.
+    settings.remove(PROXY_CONFIG_SETTING_KEY);
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -630,6 +648,276 @@ fn set_setting(
 ) -> Result<(), String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.set_setting_json(&key, &value).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ProxySettingsDto {
+    mode: ProxyMode,
+    scheme: ProxyScheme,
+    host: String,
+    port: u16,
+    username: Option<String>,
+    has_password: bool,
+    no_proxy: Vec<String>,
+    enable_http2: bool,
+    safe_display_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SaveProxySettingsInput {
+    mode: ProxyMode,
+    scheme: ProxyScheme,
+    host: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    #[serde(default)]
+    clear_password: bool,
+    #[serde(default)]
+    no_proxy: Vec<String>,
+    #[serde(default)]
+    enable_http2: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ProxyTestResult {
+    ok: bool,
+    latency_ms: u64,
+    message: String,
+}
+
+fn read_active_proxy_config(db: &Database) -> ProxyConfig {
+    let Ok(Some(raw)) = db.get_setting_json(PROXY_CONFIG_SETTING_KEY) else {
+        return ProxyConfig::default();
+    };
+    let Ok(stored) = serde_json::from_value::<StoredProxyConfig>(raw) else {
+        return ProxyConfig::default();
+    };
+    decrypt_from_storage(&stored).unwrap_or_default()
+}
+
+fn is_http2_enabled(db: &Database) -> bool {
+    matches!(
+        db.get_setting_json(ENABLE_HTTP2_SETTING_KEY),
+        Ok(Some(serde_json::Value::Bool(true)))
+    )
+}
+
+fn read_active_http_client_options(db: &Database) -> HttpClientOptions {
+    HttpClientOptions {
+        proxy: Some(read_active_proxy_config(db)),
+        enable_http2: is_http2_enabled(db),
+        ..HttpClientOptions::default()
+    }
+}
+
+fn read_active_http_client_options_with_timeout(
+    db: &Database,
+    connect_timeout: Duration,
+) -> HttpClientOptions {
+    HttpClientOptions {
+        connect_timeout,
+        proxy: Some(read_active_proxy_config(db)),
+        enable_http2: is_http2_enabled(db),
+    }
+}
+
+fn resolve_proxy_config_from_input(db: &Database, input: &SaveProxySettingsInput) -> ProxyConfig {
+    let existing = read_active_proxy_config(db);
+    let username = input
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let password = if input.clear_password {
+        None
+    } else if let Some(raw_pw) = input.password.as_deref().filter(|p| !p.is_empty()) {
+        Some(raw_pw.to_string())
+    } else if username.is_some() {
+        existing.password
+    } else {
+        None
+    };
+    let no_proxy = input
+        .no_proxy
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    ProxyConfig {
+        mode: input.mode,
+        scheme: input.scheme,
+        host: input.host.trim().to_string(),
+        port: input.port,
+        username,
+        password,
+        no_proxy,
+    }
+}
+
+fn build_proxy_settings_dto(db: &Database) -> ProxySettingsDto {
+    let cfg = read_active_proxy_config(db);
+    let enable_http2 = is_http2_enabled(db);
+    let has_password = cfg.password.as_deref().is_some_and(|p| !p.is_empty());
+    let safe_display_url = to_safe_display_url(&cfg).ok().flatten();
+    ProxySettingsDto {
+        mode: cfg.mode,
+        scheme: cfg.scheme,
+        host: cfg.host,
+        port: cfg.port,
+        username: cfg.username,
+        has_password,
+        no_proxy: cfg.no_proxy,
+        enable_http2,
+        safe_display_url,
+    }
+}
+
+fn save_proxy_settings_in_db(
+    db: &Database,
+    torrent_manager: &TorrentManager,
+    input: SaveProxySettingsInput,
+) -> Result<ProxySettingsDto, String> {
+    let resolved = resolve_proxy_config_from_input(db, &input);
+    validate_proxy_config(&resolved)
+        .map_err(|e| redact_proxy_secrets(&e.to_string(), Some(&resolved)))?;
+    let stored = encrypt_for_storage(&resolved)
+        .map_err(|e| redact_proxy_secrets(&e.to_string(), Some(&resolved)))?;
+    let stored_json = serde_json::to_value(&stored)
+        .map_err(|e| redact_proxy_secrets(&e.to_string(), Some(&resolved)))?;
+    db.set_setting_json(PROXY_CONFIG_SETTING_KEY, &stored_json)
+        .map_err(|e| e.to_string())?;
+    db.set_setting_json(
+        ENABLE_HTTP2_SETTING_KEY,
+        &serde_json::json!(input.enable_http2),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let rqbit_proxy = librqbit_proxy_url(&resolved)
+        .map_err(|e| redact_proxy_secrets(&e.to_string(), Some(&resolved)))?;
+    torrent_manager.set_proxy_url(rqbit_proxy);
+
+    Ok(build_proxy_settings_dto(db))
+}
+
+async fn test_proxy_connection_with_endpoints(
+    cfg: &ProxyConfig,
+    enable_http2: bool,
+    endpoints: &[&str],
+) -> ProxyTestResult {
+    if let Err(err) = validate_proxy_config(cfg) {
+        return ProxyTestResult {
+            ok: false,
+            latency_ms: 0,
+            message: redact_proxy_secrets(&err.to_string(), Some(cfg)),
+        };
+    }
+
+    let client = match build_platform_http_client_with_options(&HttpClientOptions {
+        connect_timeout: Duration::from_secs(10),
+        proxy: Some(cfg.clone()),
+        enable_http2,
+    }) {
+        Ok(c) => c,
+        Err(err) => {
+            return ProxyTestResult {
+                ok: false,
+                latency_ms: 0,
+                message: redact_proxy_secrets(&err.to_string(), Some(cfg)),
+            };
+        }
+    };
+
+    let started = Instant::now();
+    let mut last_error = "No connectivity probe endpoints configured".to_string();
+
+    for &endpoint in endpoints {
+        let head_res = client
+            .head(endpoint)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await;
+
+        let final_res = match head_res {
+            Ok(resp) if resp.status().is_success() || resp.status().is_redirection() => Ok(resp),
+            Ok(resp) if matches!(resp.status().as_u16(), 405 | 501) => {
+                client
+                    .get(endpoint)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+            }
+            Ok(resp) => Ok(resp),
+            Err(head_err) => {
+                // Retry once with GET in case proxy or origin rejects HEAD.
+                match client
+                    .get(endpoint)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                {
+                    Ok(resp) => Ok(resp),
+                    Err(_) => Err(head_err),
+                }
+            }
+        };
+
+        match final_res {
+            Ok(resp) if resp.status().is_success() || resp.status().is_redirection() => {
+                let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return ProxyTestResult {
+                    ok: true,
+                    latency_ms,
+                    message: format!("Connected (HTTP {})", resp.status().as_u16()),
+                };
+            }
+            Ok(resp) => {
+                last_error = format!("HTTP {}", resp.status().as_u16());
+            }
+            Err(err) => {
+                last_error = redact_proxy_secrets(&err.to_string(), Some(cfg));
+            }
+        }
+    }
+
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    ProxyTestResult {
+        ok: false,
+        latency_ms,
+        message: redact_proxy_secrets(&last_error, Some(cfg)),
+    }
+}
+
+#[tauri::command]
+fn get_proxy_settings(state: tauri::State<'_, AppState>) -> Result<ProxySettingsDto, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    Ok(build_proxy_settings_dto(&db))
+}
+
+#[tauri::command]
+fn save_proxy_settings(
+    state: tauri::State<'_, AppState>,
+    input: SaveProxySettingsInput,
+) -> Result<ProxySettingsDto, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    save_proxy_settings_in_db(&db, &state.torrent_manager, input)
+}
+
+#[tauri::command]
+async fn test_proxy_connection(
+    state: tauri::State<'_, AppState>,
+    input: SaveProxySettingsInput,
+) -> Result<ProxyTestResult, String> {
+    let resolved = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        resolve_proxy_config_from_input(&db, &input)
+    };
+    Ok(
+        test_proxy_connection_with_endpoints(&resolved, input.enable_http2, PROXY_TEST_ENDPOINTS)
+            .await,
+    )
 }
 
 #[tauri::command]
@@ -869,19 +1157,28 @@ fn extract_magnet_display_name(magnet: &str) -> Option<String> {
     None
 }
 
-async fn resolve_torrent_source(raw: &str) -> Result<TorrentSource, String> {
+async fn resolve_torrent_source(
+    raw: &str,
+    client_opts: &HttpClientOptions,
+) -> Result<TorrentSource, String> {
     let trimmed = raw.trim();
     if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("magnet:?") {
         return Ok(TorrentSource::Magnet(trimmed.to_string()));
     }
     if let Ok(parsed) = validate_download_url(trimmed) {
-        let client = build_platform_http_client().map_err(|e| e.to_string())?;
+        let client = build_platform_http_client_with_options(client_opts)
+            .map_err(|e| redact_proxy_secrets(&e.to_string(), client_opts.proxy.as_ref()))?;
         let resp = client
             .get(parsed)
             .timeout(Duration::from_secs(20))
             .send()
             .await
-            .map_err(|e| format!("Failed to fetch .torrent URL: {e}"))?;
+            .map_err(|e| {
+                redact_proxy_secrets(
+                    &format!("Failed to fetch .torrent URL: {e}"),
+                    client_opts.proxy.as_ref(),
+                )
+            })?;
         if !resp.status().is_success() {
             return Err(format!(
                 "Failed to fetch .torrent URL: HTTP {}",
@@ -1859,19 +2156,21 @@ async fn probe_download_url(
         classify_download_route(&validated, None)
     };
 
-    let (raw_headers, stored_title) = {
+    let (raw_headers, stored_title, active_proxy, active_http_opts) = {
         let guard = db_arc.lock().map_err(|e| e.to_string())?;
+        let proxy = read_active_proxy_config(&guard);
+        let http_opts = read_active_http_client_options(&guard);
         if let Some(id) = download_id {
             let hdrs = decrypt_headers_map(&guard, id);
             let title = guard.get_download(id).ok().flatten().and_then(|r| r.title);
-            (hdrs, title)
+            (hdrs, title, proxy, http_opts)
         } else {
-            (BTreeMap::new(), None)
+            (BTreeMap::new(), None, proxy, http_opts)
         }
     };
 
     if route == EngineRoute::Torrent {
-        let src = match resolve_torrent_source(&validated).await {
+        let src = match resolve_torrent_source(&validated, &active_http_opts).await {
             Ok(s) => s,
             Err(err) => {
                 return Ok(UrlProbeResult {
@@ -1939,7 +2238,13 @@ async fn probe_download_url(
         .unwrap_or("download.bin");
 
     match route {
-        EngineRoute::RustHttp => match probe_direct_url(parsed.as_str(), &raw_headers, false).await
+        EngineRoute::RustHttp => match probe_direct_url_with_options(
+            parsed.as_str(),
+            &raw_headers,
+            false,
+            &active_http_opts,
+        )
+        .await
         {
             Ok(p) => {
                 enforce_content_safety(
@@ -1978,7 +2283,7 @@ async fn probe_download_url(
                     content_type: None,
                     is_drm: false,
                     formats: Vec::new(),
-                    probe_error: Some(err.to_string()),
+                    probe_error: Some(redact_proxy_secrets(&err.to_string(), Some(&active_proxy))),
                     torrent_info: None,
                 })
             }
@@ -2047,13 +2352,14 @@ async fn probe_download_url(
                 None
             };
 
-            match probe_yt_dlp_formats(
+            match probe_yt_dlp_formats_with_proxy(
                 parsed.as_str(),
                 &deno_exe,
                 &yt_exe,
                 cookie_guard.as_ref().map(|c| c.path()),
                 &clean_headers,
                 None,
+                Some(&active_proxy),
             )
             .await
             {
@@ -2097,7 +2403,7 @@ async fn probe_download_url(
                     content_type: None,
                     is_drm: false,
                     formats: Vec::new(),
-                    probe_error: Some(err.to_string()),
+                    probe_error: Some(redact_proxy_secrets(&err.to_string(), Some(&active_proxy))),
                     torrent_info: None,
                 }),
             }
@@ -2588,7 +2894,11 @@ async fn probe_torrent(
     source: String,
 ) -> Result<TorrentProbeInfo, String> {
     enforce_content_safety(source.trim(), None, None, None)?;
-    let torrent_source = resolve_torrent_source(&source).await?;
+    let client_opts = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        read_active_http_client_options(&db)
+    };
+    let torrent_source = resolve_torrent_source(&source, &client_opts).await?;
     let tm = Arc::clone(&state.torrent_manager);
     tm.probe_torrent(torrent_source)
         .await
@@ -2776,11 +3086,18 @@ fn expand_batch_pattern_cmd(pattern: String) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
-async fn smart_probe_batch(pattern: String) -> Result<SmartProbeResult, String> {
+async fn smart_probe_batch(
+    state: tauri::State<'_, AppState>,
+    pattern: String,
+) -> Result<SmartProbeResult, String> {
     let wildcard = normalize_smart_probe_wildcard(&pattern)?;
-    smart_probe_padding(&wildcard, &BTreeMap::new())
+    let client_opts = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        read_active_http_client_options_with_timeout(&db, Duration::from_secs(10))
+    };
+    smart_probe_padding_with_options(&wildcard, &BTreeMap::new(), &client_opts)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| redact_proxy_secrets(&e.to_string(), client_opts.proxy.as_ref()))
 }
 
 #[tauri::command]
@@ -2882,9 +3199,17 @@ fn enqueue_batch_downloads(
 }
 
 #[tauri::command]
-async fn crawl_site_links(url: String, depth: u8) -> Result<Vec<GrabbedLink>, String> {
+async fn crawl_site_links(
+    state: tauri::State<'_, AppState>,
+    url: String,
+    depth: u8,
+) -> Result<Vec<GrabbedLink>, String> {
     let root = url.trim();
     enforce_content_safety(root, None, None, None)?;
+    let client_opts = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        read_active_http_client_options_with_timeout(&db, Duration::from_secs(15))
+    };
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let req = GrabberRequest {
         root_url: root.to_string(),
@@ -2894,9 +3219,9 @@ async fn crawl_site_links(url: String, depth: u8) -> Result<Vec<GrabbedLink>, St
         same_origin_only: true,
         headers: BTreeMap::new(),
     };
-    let links = run_site_crawler(req, cancel_rx)
+    let links = run_site_crawler_with_options(req, &client_opts, cancel_rx)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| redact_proxy_secrets(&e.to_string(), client_opts.proxy.as_ref()))?;
     Ok(links
         .into_iter()
         .filter(|link| {
@@ -3229,7 +3554,11 @@ fn build_diagnostic_report(
         .into_iter()
         .take(10)
         .map(|d| {
-            let err_msg = d.download.error_message.as_deref().map(redact_log_line);
+            let err_msg = d
+                .download
+                .error_message
+                .as_deref()
+                .map(|m| redact_proxy_secrets(&redact_log_line(m), None));
             serde_json::json!({
                 "id": d.download.id,
                 "url_base": redact_url_for_report(&d.download.url),
@@ -3244,6 +3573,7 @@ fn build_diagnostic_report(
         })
         .collect();
 
+    let proxy_cfg = read_active_proxy_config(db);
     let report = serde_json::json!({
         "app": {
             "name": info.name,
@@ -3258,6 +3588,8 @@ fn build_diagnostic_report(
             "lang": settings.get("lang"),
             "one_click_download": settings.get("one_click_download"),
             "default_format_preset": settings.get("default_format_preset"),
+            "proxy_mode": proxy_cfg.mode,
+            "enable_http2": is_http2_enabled(db),
         },
         "tools_manifest_version": manifest.map(|m| m.schema_version),
         "tool_statuses": tool_statuses,
@@ -3343,8 +3675,13 @@ async fn sync_managed_tools_locked(
     let manifest = ToolsManifest::embedded().map_err(|e| e.to_string())?;
     let base_dir = default_tools_base_dir()
         .ok_or_else(|| "LOCALAPPDATA environment variable is unavailable".to_string())?;
-    let client = build_platform_http_client().map_err(|e| e.to_string())?;
     let db_arc = Arc::clone(&state.db);
+    let client_opts = db_arc
+        .lock()
+        .map(|db| read_active_http_client_options(&db))
+        .unwrap_or_default();
+    let client = build_platform_http_client_with_options(&client_opts)
+        .map_err(|e| redact_proxy_secrets(&e.to_string(), client_opts.proxy.as_ref()))?;
     let total = manifest.tools.len();
 
     let missing_any = {
@@ -3483,7 +3820,11 @@ async fn try_auto_update_yt_dlp_on_failure(
     let _sync_guard = state.tools_sync_lock.lock().await;
     let manifest = ToolsManifest::embedded().ok()?;
     let base_dir = default_tools_base_dir()?;
-    let client = build_platform_http_client().ok()?;
+    let client_opts = db_arc
+        .lock()
+        .map(|db| read_active_http_client_options(&db))
+        .unwrap_or_default();
+    let client = build_platform_http_client_with_options(&client_opts).ok()?;
     let cfg = YtDlpAutoUpdateConfig::default();
     match check_and_update_yt_dlp(&client, &base_dir, db_arc, &manifest, true, &cfg).await {
         Ok(AutoUpdateOutcome::Updated { entrypoint, .. }) => {
@@ -3844,9 +4185,20 @@ async fn execute_yt_dlp_worker(
             impersonate: impersonate.clone(),
         };
 
+        let proxy_cfg = db_arc
+            .lock()
+            .map(|g| read_active_proxy_config(&g))
+            .unwrap_or_default();
+
         let started_at = SystemTime::now();
-        let (job_guard, mut child) = spawn_yt_dlp(&spec, &yt_dlp_exe)
-            .map_err(|e| (DownloadStatus::Failed, "SIDECAR_SPAWN", e.to_string()))?;
+        let (job_guard, mut child) = spawn_yt_dlp_with_proxy(&spec, &yt_dlp_exe, Some(&proxy_cfg))
+            .map_err(|e| {
+                (
+                    DownloadStatus::Failed,
+                    "SIDECAR_SPAWN",
+                    redact_proxy_secrets(&e.to_string(), Some(&proxy_cfg)),
+                )
+            })?;
 
         let (line_tx, mut line_rx) = mpsc::unbounded_channel();
         if let Some(stdout) = child.stdout.take() {
@@ -3923,7 +4275,8 @@ async fn execute_yt_dlp_worker(
                         }
                         None => {
                             if line.to_ascii_lowercase().contains("error:") {
-                                last_line_err = redact_log_line(&line);
+                                last_line_err =
+                                    redact_proxy_secrets(&redact_log_line(&line), Some(&proxy_cfg));
                             }
                         }
                     }
@@ -4064,9 +4417,20 @@ async fn execute_m3u8_worker(
         headers,
     };
 
+    let proxy_cfg = db_arc
+        .lock()
+        .map(|g| read_active_proxy_config(&g))
+        .unwrap_or_default();
+
     let started_at = SystemTime::now();
-    let (job_guard, mut child) = spawn_m3u8dl(&spec, &m3u8_exe)
-        .map_err(|e| (DownloadStatus::Failed, "SIDECAR_SPAWN", e.to_string()))?;
+    let (job_guard, mut child) = spawn_m3u8dl_with_proxy(&spec, &m3u8_exe, Some(&proxy_cfg))
+        .map_err(|e| {
+            (
+                DownloadStatus::Failed,
+                "SIDECAR_SPAWN",
+                redact_proxy_secrets(&e.to_string(), Some(&proxy_cfg)),
+            )
+        })?;
 
     let (line_tx, mut line_rx) = mpsc::unbounded_channel();
     if let Some(stdout) = child.stdout.take() {
@@ -4252,7 +4616,7 @@ async fn execute_fast_video_worker(
     let _sleep_guard = SleepInhibitorGuard::acquire()
         .map_err(|e| (DownloadStatus::Failed, "PREFLIGHT_FAILED", e.to_string()))?;
 
-    let (max_connections, speed_limit_bps, mut headers) = {
+    let (max_connections, speed_limit_bps, mut headers, client_opts) = {
         let guard = db_arc.lock().map_err(|_| {
             (
                 DownloadStatus::Failed,
@@ -4263,11 +4627,12 @@ async fn execute_fast_video_worker(
         let _ = guard.update_download_status(rec.id, DownloadStatus::Downloading, None, None);
         emit_status_snapshot(app, &guard, rec.id, ProgressSnapshot::default());
         let (conns, limit) = read_http_settings(&guard);
+        let opts = read_active_http_client_options(&guard);
         let db_headers = decrypt_headers_map(&guard, rec.id)
             .into_iter()
             .filter(|(k, _)| !k.eq_ignore_ascii_case("cookie"))
             .collect::<BTreeMap<String, String>>();
-        (conns, limit, db_headers)
+        (conns, limit, db_headers, opts)
     };
     if let Some(ref page) = rec.page_url {
         if !headers.keys().any(|k| k.eq_ignore_ascii_case("referer")) {
@@ -4320,7 +4685,7 @@ async fn execute_fast_video_worker(
         }
     });
 
-    let res = run_fast_video_download(
+    let res = run_fast_video_download_with_options(
         FastVideoRequest {
             download_id: rec.id,
             page_url: rec.page_url.clone(),
@@ -4333,6 +4698,7 @@ async fn execute_fast_video_worker(
             speed_limit_bps,
             allow_insecure_loopback: false,
         },
+        &client_opts,
         cancel_rx.clone(),
         Some(prog_tx),
     )
@@ -4382,7 +4748,11 @@ async fn execute_torrent_worker(
     rec: &DownloadRecord,
     cancel_rx: &watch::Receiver<bool>,
 ) -> Result<(), (DownloadStatus, &'static str, String)> {
-    let source = resolve_torrent_source(&rec.url)
+    let client_opts = db_arc
+        .lock()
+        .map(|g| read_active_http_client_options(&g))
+        .unwrap_or_default();
+    let source = resolve_torrent_source(&rec.url, &client_opts)
         .await
         .map_err(|e| (DownloadStatus::Failed, "TORRENT_SOURCE_ERROR", e))?;
 
@@ -4641,15 +5011,33 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                         }
                     });
 
-                    let (default_conns, speed_limit_bps, debrid_timeout_secs, mut headers) = db_arc
+                    let (
+                        default_conns,
+                        speed_limit_bps,
+                        debrid_timeout_secs,
+                        mut headers,
+                        proxy_cfg,
+                        enable_http2,
+                    ) = db_arc
                         .lock()
                         .map(|guard| {
                             let (conns, limit) = read_http_settings(&guard);
                             let timeout = read_debrid_timeout_secs(&guard);
                             let hdrs = decrypt_headers_map(&guard, rec.id);
-                            (conns, limit, timeout, hdrs)
+                            let proxy = read_active_proxy_config(&guard);
+                            let h2 = is_http2_enabled(&guard);
+                            (conns, limit, timeout, hdrs, proxy, h2)
                         })
-                        .unwrap_or_else(|_| (16, None, 120, BTreeMap::new()));
+                        .unwrap_or_else(|_| {
+                            (
+                                16,
+                                None,
+                                120,
+                                BTreeMap::new(),
+                                ProxyConfig::default(),
+                                false,
+                            )
+                        });
                     let max_connections = rec
                         .max_connections_override
                         .map(|v| v.clamp(1, 32) as usize)
@@ -4700,6 +5088,8 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                             speed_limit_bps,
                             response_header_timeout: Duration::from_secs(debrid_timeout_secs),
                             refresh_resume,
+                            proxy: Some(proxy_cfg.clone()),
+                            enable_http2,
                             ..HttpEngineConfig::default()
                         },
                         cancel_rx.clone(),
@@ -4776,7 +5166,11 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                                 ))
                             }
                         }
-                        Err(err) => Err((DownloadStatus::Failed, "HTTP_ERROR", err.to_string())),
+                        Err(err) => Err((
+                            DownloadStatus::Failed,
+                            "HTTP_ERROR",
+                            redact_proxy_secrets(&err.to_string(), Some(&proxy_cfg)),
+                        )),
                     }
                 }
             }
@@ -4797,10 +5191,15 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                         ensure_tool_ready(&app_handle, &db_arc, "yt-dlp").await,
                         ensure_tool_ready(&app_handle, &db_arc, "deno").await,
                     ) {
-                        let raw_headers = db_arc
+                        let (raw_headers, proxy_cfg) = db_arc
                             .lock()
-                            .map(|g| decrypt_headers_map(&g, rec.id))
-                            .unwrap_or_default();
+                            .map(|g| {
+                                (
+                                    decrypt_headers_map(&g, rec.id),
+                                    read_active_proxy_config(&g),
+                                )
+                            })
+                            .unwrap_or_else(|_| (BTreeMap::new(), ProxyConfig::default()));
                         let protect_account = is_account_lock_site(&rec.url);
                         let netscape = if protect_account {
                             Vec::new()
@@ -4830,13 +5229,14 @@ fn spawn_download_job(app: &AppHandle, download_id: i64, cookies: Vec<IpcCookie>
                                 drm_err = Some((DownloadStatus::Paused, "PAUSED", String::new()));
                                 None
                             }
-                            res = probe_yt_dlp_formats(
+                            res = probe_yt_dlp_formats_with_proxy(
                                 &rec.url,
                                 &deno_exe,
                                 &yt_exe,
                                 cookie_guard.as_ref().map(|c| c.path()),
                                 &clean_headers,
                                 None,
+                                Some(&proxy_cfg),
                             ) => Some(res),
                         };
 
@@ -5151,7 +5551,11 @@ fn run_install_tools_cli() -> i32 {
         None => Database::open_in_memory().expect("in-memory SQLite DB"),
     };
     let db_arc = Arc::new(Mutex::new(db));
-    let client = match build_platform_http_client() {
+    let client_opts = db_arc
+        .lock()
+        .map(|g| read_active_http_client_options(&g))
+        .unwrap_or_default();
+    let client = match build_platform_http_client_with_options(&client_opts) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("HMDM HTTP client init failed: {err}");
@@ -5593,13 +5997,19 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
                         None
                     };
 
-                    match probe_yt_dlp_formats(
+                    let proxy_cfg = db_arc
+                        .lock()
+                        .map(|g| read_active_proxy_config(&g))
+                        .unwrap_or_default();
+
+                    match probe_yt_dlp_formats_with_proxy(
                         parsed.as_str(),
                         &deno_exe,
                         &yt_exe,
                         cookie_guard.as_ref().map(|c| c.path()),
                         &clean_headers,
                         None,
+                        Some(&proxy_cfg),
                     )
                     .await
                     {
@@ -5656,12 +6066,23 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
                             is_drm: false,
                             formats: Vec::new(),
                             direct_size: None,
-                            error: Some(err.to_string()),
+                            error: Some(redact_proxy_secrets(&err.to_string(), Some(&proxy_cfg))),
                         },
                     }
                 }
                 EngineRoute::RustHttp => {
-                    match probe_direct_url(parsed.as_str(), &headers, false).await {
+                    let client_opts = db_arc
+                        .lock()
+                        .map(|g| read_active_http_client_options(&g))
+                        .unwrap_or_default();
+                    match probe_direct_url_with_options(
+                        parsed.as_str(),
+                        &headers,
+                        false,
+                        &client_opts,
+                    )
+                    .await
+                    {
                         Ok(p) => IpcResponse::ProbeResult {
                             title: Some(p.filename),
                             is_drm: false,
@@ -5674,7 +6095,10 @@ async fn handle_ipc_request(app_handle: AppHandle, req: IpcRequest) -> IpcRespon
                             is_drm: false,
                             formats: Vec::new(),
                             direct_size: None,
-                            error: Some(err.to_string()),
+                            error: Some(redact_proxy_secrets(
+                                &err.to_string(),
+                                client_opts.proxy.as_ref(),
+                            )),
                         },
                     }
                 }
@@ -5887,6 +6311,9 @@ pub fn run() {
     };
     let _ = db.reset_interrupted_downloads();
     let _ = sweep_stale_cookie_files(&std::env::temp_dir());
+    let initial_torrent_proxy = librqbit_proxy_url(&read_active_proxy_config(&db))
+        .ok()
+        .flatten();
 
     let app_state = AppState {
         info: AppInfo {
@@ -5908,7 +6335,10 @@ pub fn run() {
         tools_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
         app_update_lock: Arc::new(tokio::sync::Mutex::new(())),
         tools_bootstrap: Arc::new(Mutex::new(ToolsBootstrapState::default())),
-        torrent_manager: Arc::new(TorrentManager::new(default_download_dir())),
+        torrent_manager: Arc::new(TorrentManager::new_with_proxy(
+            default_download_dir(),
+            initial_torrent_proxy,
+        )),
         probe_cache: Arc::new(Mutex::new(HashMap::new())),
         pending_page_links: Mutex::new(None),
         refresh_resume_ids: Arc::new(Mutex::new(HashSet::new())),
@@ -5933,6 +6363,9 @@ pub fn run() {
             trigger_tools_sync,
             get_settings,
             set_setting,
+            get_proxy_settings,
+            save_proxy_settings,
+            test_proxy_connection,
             get_default_download_dir,
             open_default_download_folder,
             pick_download_folder,
@@ -6724,5 +7157,274 @@ mod tests {
 
         let other = "https://cdn.example.com/file.mp4?bytestart=0&byteend=99";
         assert_eq!(strip_meta_byte_range_params(other), other);
+    }
+
+    #[test]
+    fn proxy_settings_helpers_default_dpapi_round_trip_and_redaction() {
+        let db = Database::open_in_memory().expect("in-memory DB");
+        let tm = TorrentManager::new(std::env::temp_dir());
+
+        // Defaults: System proxy + HTTP/2 disabled
+        assert_eq!(read_active_proxy_config(&db), ProxyConfig::default());
+        assert_eq!(read_active_proxy_config(&db).mode, ProxyMode::System);
+        assert!(!is_http2_enabled(&db));
+        let default_opts = read_active_http_client_options(&db);
+        assert!(!default_opts.enable_http2);
+        assert_eq!(
+            default_opts.proxy.as_ref().map(|p| p.mode),
+            Some(ProxyMode::System)
+        );
+
+        let initial_dto = build_proxy_settings_dto(&db);
+        assert_eq!(initial_dto.mode, ProxyMode::System);
+        assert!(!initial_dto.has_password);
+        assert!(!initial_dto.enable_http2);
+        assert_eq!(initial_dto.safe_display_url, None);
+
+        // Save Manual SOCKS5 proxy with DPAPI password + HTTP/2 enabled
+        let secret = "DpapiSecret!2026#Hmdm";
+        let saved_dto = save_proxy_settings_in_db(
+            &db,
+            &tm,
+            SaveProxySettingsInput {
+                mode: ProxyMode::Manual,
+                scheme: ProxyScheme::Socks5,
+                host: "127.0.0.1".to_string(),
+                port: 1080,
+                username: Some("gasser".to_string()),
+                password: Some(secret.to_string()),
+                clear_password: false,
+                no_proxy: vec!["localhost".to_string(), "127.0.0.1".to_string()],
+                enable_http2: true,
+            },
+        )
+        .expect("save socks5 proxy must succeed");
+
+        assert_eq!(saved_dto.mode, ProxyMode::Manual);
+        assert_eq!(saved_dto.scheme, ProxyScheme::Socks5);
+        assert!(saved_dto.has_password);
+        assert!(saved_dto.enable_http2);
+        let dto_json = serde_json::to_string(&saved_dto).expect("dto serialize");
+        assert!(
+            !dto_json.contains(secret),
+            "ProxySettingsDto leaked plaintext password: {dto_json}"
+        );
+        assert!(saved_dto
+            .safe_display_url
+            .as_deref()
+            .is_some_and(|u| u.contains("[REDACTED]") && !u.contains(secret)));
+
+        // Stored SQLite setting must NEVER contain plaintext password
+        let raw_setting = db
+            .get_setting_json(PROXY_CONFIG_SETTING_KEY)
+            .unwrap()
+            .expect("proxy_config persisted");
+        let raw_setting_str = raw_setting.to_string();
+        assert!(
+            !raw_setting_str.contains(secret),
+            "SQLite proxy_config leaked plaintext password"
+        );
+
+        // Active helpers decrypt cleanly and TorrentManager receives socks5h:// URL
+        let active = read_active_proxy_config(&db);
+        assert_eq!(active.password.as_deref(), Some(secret));
+        let active_opts = read_active_http_client_options(&db);
+        assert!(active_opts.enable_http2);
+        assert_eq!(active_opts.proxy.as_ref(), Some(&active));
+        assert!(tm
+            .proxy_url()
+            .as_deref()
+            .is_some_and(|u| u.starts_with("socks5h://") && u.ends_with("@127.0.0.1:1080")));
+
+        // Corrupted JSON falls back safely to ProxyConfig::default()
+        db.set_setting_json(PROXY_CONFIG_SETTING_KEY, &serde_json::json!({"bad": true}))
+            .unwrap();
+        assert_eq!(read_active_proxy_config(&db), ProxyConfig::default());
+    }
+
+    #[test]
+    fn save_proxy_settings_preserves_clears_and_validates_without_leaking_secrets() {
+        let db = Database::open_in_memory().expect("in-memory DB");
+        let tm = TorrentManager::new(std::env::temp_dir());
+        let secret = "KeepMeSafe!9876";
+
+        save_proxy_settings_in_db(
+            &db,
+            &tm,
+            SaveProxySettingsInput {
+                mode: ProxyMode::Manual,
+                scheme: ProxyScheme::Socks5,
+                host: "127.0.0.1".to_string(),
+                port: 1080,
+                username: Some("alice".to_string()),
+                password: Some(secret.to_string()),
+                clear_password: false,
+                no_proxy: vec!["localhost".to_string()],
+                enable_http2: false,
+            },
+        )
+        .expect("initial save");
+
+        // Update host/port/scheme with blank password + clear_password=false -> preserves saved password
+        let updated = save_proxy_settings_in_db(
+            &db,
+            &tm,
+            SaveProxySettingsInput {
+                mode: ProxyMode::Manual,
+                scheme: ProxyScheme::Http,
+                host: "127.0.0.1".to_string(),
+                port: 8888,
+                username: Some("alice".to_string()),
+                password: Some(String::new()),
+                clear_password: false,
+                no_proxy: vec!["localhost".to_string(), "*.local".to_string()],
+                enable_http2: false,
+            },
+        )
+        .expect("update preserving password");
+        assert!(updated.has_password);
+        assert_eq!(
+            read_active_proxy_config(&db).password.as_deref(),
+            Some(secret)
+        );
+        // HTTP manual proxy clears TorrentManager SOCKS5 proxy URL
+        assert_eq!(tm.proxy_url(), None);
+
+        // Clear saved password explicitly
+        let cleared = save_proxy_settings_in_db(
+            &db,
+            &tm,
+            SaveProxySettingsInput {
+                mode: ProxyMode::Manual,
+                scheme: ProxyScheme::Http,
+                host: "127.0.0.1".to_string(),
+                port: 8888,
+                username: Some("alice".to_string()),
+                password: None,
+                clear_password: true,
+                no_proxy: vec!["localhost".to_string()],
+                enable_http2: false,
+            },
+        )
+        .expect("clear password");
+        assert!(!cleared.has_password);
+        assert_eq!(read_active_proxy_config(&db).password, None);
+
+        // Validation error with sensitive password must NEVER leak password
+        let injected_pw = "UltraSecretLeakCheck\r\nBad";
+        let err = save_proxy_settings_in_db(
+            &db,
+            &tm,
+            SaveProxySettingsInput {
+                mode: ProxyMode::Manual,
+                scheme: ProxyScheme::Http,
+                host: "127.0.0.1".to_string(),
+                port: 8080,
+                username: Some("alice".to_string()),
+                password: Some(injected_pw.to_string()),
+                clear_password: false,
+                no_proxy: Vec::new(),
+                enable_http2: false,
+            },
+        )
+        .expect_err("CRLF in password must fail validation");
+        assert!(
+            !err.contains("UltraSecretLeakCheck"),
+            "validation error leaked secret: {err}"
+        );
+    }
+
+    #[test]
+    fn test_proxy_connection_routes_through_loopback_proxy_and_redacts_errors() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            // base64("alice:s3cr3t!") == "YWxpY2U6czNjcjN0IQ=="
+            let expected_auth = "Basic YWxpY2U6czNjcjN0IQ==";
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_port = listener.local_addr().unwrap().port();
+
+            let server = tokio::spawn(async move {
+                if let Ok((socket, _)) = listener.accept().await {
+                    let mut reader = BufReader::new(socket);
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line).await;
+                    let mut auth: Option<String> = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0
+                            || line.trim().is_empty()
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.trim().split_once(':') {
+                            if k.eq_ignore_ascii_case("proxy-authorization") {
+                                auth = Some(v.trim().to_string());
+                            }
+                        }
+                    }
+                    let mut sock = reader.into_inner();
+                    if auth.as_deref() == Some(expected_auth) {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                    let _ = sock.shutdown().await;
+                }
+            });
+
+            let ok_cfg = ProxyConfig {
+                mode: ProxyMode::Manual,
+                scheme: ProxyScheme::Http,
+                host: "127.0.0.1".to_string(),
+                port: proxy_port,
+                username: Some("alice".to_string()),
+                password: Some("s3cr3t!".to_string()),
+                no_proxy: Vec::new(),
+            };
+            let ok_res = test_proxy_connection_with_endpoints(
+                &ok_cfg,
+                false,
+                &["http://connecttest.example.test/ping"],
+            )
+            .await;
+            server.abort();
+            assert!(ok_res.ok, "expected proxy test success, got: {ok_res:?}");
+            assert!(ok_res.message.contains("200"));
+            assert!(!ok_res.message.contains("s3cr3t!"));
+
+            // Failure against unreachable SOCKS5 proxy must redact credentials
+            let dead_cfg = ProxyConfig {
+                mode: ProxyMode::Manual,
+                scheme: ProxyScheme::Socks5,
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                username: Some("bob".to_string()),
+                password: Some("NeverLeakThisPass99".to_string()),
+                no_proxy: Vec::new(),
+            };
+            let fail_res = test_proxy_connection_with_endpoints(
+                &dead_cfg,
+                false,
+                &["http://connecttest.example.test/ping"],
+            )
+            .await;
+            assert!(!fail_res.ok);
+            assert!(
+                !fail_res.message.contains("NeverLeakThisPass99"),
+                "proxy test failure leaked password: {}",
+                fail_res.message
+            );
+        });
     }
 }

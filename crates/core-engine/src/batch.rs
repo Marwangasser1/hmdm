@@ -5,8 +5,9 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, RANGE};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::proxy::redact_proxy_secrets;
 use crate::security::{validate_download_or_magnet_url, validate_download_url, SecurityError};
-use crate::tools::build_platform_http_client_with_connect_timeout;
+use crate::tools::{build_platform_http_client_with_options, HttpClientOptions};
 
 pub const MAX_BATCH_URLS: usize = 1000;
 
@@ -340,6 +341,23 @@ pub async fn smart_probe_padding(
     wildcard_url: &str,
     headers: &BTreeMap<String, String>,
 ) -> Result<SmartProbeResult, BatchError> {
+    smart_probe_padding_with_options(
+        wildcard_url,
+        headers,
+        &HttpClientOptions {
+            connect_timeout: Duration::from_secs(10),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Probes a wildcard URL template using custom [`HttpClientOptions`] (proxy and optional HTTP/2).
+pub async fn smart_probe_padding_with_options(
+    wildcard_url: &str,
+    headers: &BTreeMap<String, String>,
+    client_opts: &HttpClientOptions,
+) -> Result<SmartProbeResult, BatchError> {
     const CANDIDATES: &[(&str, usize, &str)] = &[
         ("1", 1, "[1-10]"),
         ("01", 2, "[01-10]"),
@@ -354,8 +372,12 @@ pub async fn smart_probe_padding(
         ));
     }
 
-    let client = build_platform_http_client_with_connect_timeout(Duration::from_secs(10))
-        .map_err(|e| BatchError::Http(e.to_string()))?;
+    let client = build_platform_http_client_with_options(client_opts).map_err(|e| {
+        BatchError::Http(redact_proxy_secrets(
+            &e.to_string(),
+            client_opts.proxy.as_ref(),
+        ))
+    })?;
     let header_map = build_header_map(headers);
 
     for &(sample_token, pad_width, range_token) in CANDIDATES {
@@ -368,7 +390,12 @@ pub async fn smart_probe_padding(
             .timeout(Duration::from_secs(10))
             .send()
             .await
-            .map_err(|e| BatchError::Http(format!("HEAD probe failed for {parsed}: {e}")))?;
+            .map_err(|e| {
+                BatchError::Http(redact_proxy_secrets(
+                    &format!("HEAD probe failed for {parsed}: {e}"),
+                    client_opts.proxy.as_ref(),
+                ))
+            })?;
 
         let status = head_resp.status().as_u16();
         if status == 200 || status == 206 {
@@ -389,7 +416,12 @@ pub async fn smart_probe_padding(
                 .timeout(Duration::from_secs(10))
                 .send()
                 .await
-                .map_err(|e| BatchError::Http(format!("GET probe failed for {parsed}: {e}")))?;
+                .map_err(|e| {
+                    BatchError::Http(redact_proxy_secrets(
+                        &format!("GET probe failed for {parsed}: {e}"),
+                        client_opts.proxy.as_ref(),
+                    ))
+                })?;
             let get_status = get_resp.status().as_u16();
             if get_status == 200 || get_status == 206 {
                 return Ok(SmartProbeResult {

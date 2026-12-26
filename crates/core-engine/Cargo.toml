@@ -10,7 +10,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["load-dynamic"] }
 percent-encoding = "2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots", "stream", "socks", "http2"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rusqlite_migration = "1.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

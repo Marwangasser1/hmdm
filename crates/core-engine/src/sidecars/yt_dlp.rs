@@ -11,6 +11,7 @@ use tokio::process::Child;
 
 use crate::formats::FormatPreset;
 use crate::job_object::{spawn_isolated_tokio, JobObjectGuard};
+use crate::proxy::{yt_dlp_proxy_args, ProxyConfig};
 use crate::security::{build_sidecar_args, is_account_lock_site, validate_download_url};
 use crate::sidecars::{strip_ansi_codes, validate_http_header, SidecarError, SidecarProgress};
 
@@ -226,6 +227,13 @@ fn preset_merge_container(preset: FormatPreset) -> &'static str {
 }
 
 pub fn build_yt_dlp_args(spec: &YtDlpJobSpec) -> Result<Vec<String>, SidecarError> {
+    build_yt_dlp_args_with_proxy(spec, None)
+}
+
+pub fn build_yt_dlp_args_with_proxy(
+    spec: &YtDlpJobSpec,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Vec<String>, SidecarError> {
     let mut flags: Vec<String> = vec![
         "--no-playlist".to_string(),
         "--newline".to_string(),
@@ -296,6 +304,10 @@ pub fn build_yt_dlp_args(spec: &YtDlpJobSpec) -> Result<Vec<String>, SidecarErro
             flags.push("--impersonate".to_string());
             flags.push(clean_target.to_string());
         }
+    }
+
+    if let Some(proxy_cfg) = proxy {
+        flags.extend(yt_dlp_proxy_args(proxy_cfg)?);
     }
 
     let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
@@ -755,6 +767,17 @@ pub fn build_yt_dlp_probe_args(
     headers: &BTreeMap<String, String>,
     impersonate: Option<&str>,
 ) -> Result<Vec<String>, SidecarError> {
+    build_yt_dlp_probe_args_with_proxy(url, deno_path, cookies_path, headers, impersonate, None)
+}
+
+pub fn build_yt_dlp_probe_args_with_proxy(
+    url: &str,
+    deno_path: &Path,
+    cookies_path: Option<&Path>,
+    headers: &BTreeMap<String, String>,
+    impersonate: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+) -> Result<Vec<String>, SidecarError> {
     let mut flags = vec![
         "--no-playlist".to_string(),
         "--dump-single-json".to_string(),
@@ -786,6 +809,10 @@ pub fn build_yt_dlp_probe_args(
         }
     }
 
+    if let Some(proxy_cfg) = proxy {
+        flags.extend(yt_dlp_proxy_args(proxy_cfg)?);
+    }
+
     let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
     Ok(build_sidecar_args(&flag_refs, url)?)
 }
@@ -798,6 +825,27 @@ pub async fn probe_yt_dlp_formats(
     headers: &BTreeMap<String, String>,
     impersonate: Option<&str>,
 ) -> Result<ProbedVideoInfo, SidecarError> {
+    probe_yt_dlp_formats_with_proxy(
+        url,
+        deno_path,
+        yt_dlp_exe,
+        cookies_path,
+        headers,
+        impersonate,
+        None,
+    )
+    .await
+}
+
+pub async fn probe_yt_dlp_formats_with_proxy(
+    url: &str,
+    deno_path: &Path,
+    yt_dlp_exe: &Path,
+    cookies_path: Option<&Path>,
+    headers: &BTreeMap<String, String>,
+    impersonate: Option<&str>,
+    proxy: Option<&ProxyConfig>,
+) -> Result<ProbedVideoInfo, SidecarError> {
     if !yt_dlp_exe.is_file() {
         return Err(SidecarError::MissingBinary(
             yt_dlp_exe.display().to_string(),
@@ -807,7 +855,14 @@ pub async fn probe_yt_dlp_formats(
         return Err(SidecarError::MissingBinary(deno_path.display().to_string()));
     }
 
-    let args = build_yt_dlp_probe_args(url, deno_path, cookies_path, headers, impersonate)?;
+    let args = build_yt_dlp_probe_args_with_proxy(
+        url,
+        deno_path,
+        cookies_path,
+        headers,
+        impersonate,
+        proxy,
+    )?;
     let (guard, mut child) = spawn_isolated_tokio(yt_dlp_exe, &args, &[], None)?;
 
     let mut stdout_reader = child.stdout.take();
@@ -1004,6 +1059,14 @@ pub fn spawn_yt_dlp(
     spec: &YtDlpJobSpec,
     yt_dlp_exe: &Path,
 ) -> Result<(JobObjectGuard, Child), SidecarError> {
+    spawn_yt_dlp_with_proxy(spec, yt_dlp_exe, None)
+}
+
+pub fn spawn_yt_dlp_with_proxy(
+    spec: &YtDlpJobSpec,
+    yt_dlp_exe: &Path,
+    proxy: Option<&ProxyConfig>,
+) -> Result<(JobObjectGuard, Child), SidecarError> {
     if !yt_dlp_exe.is_file() {
         return Err(SidecarError::MissingBinary(
             yt_dlp_exe.display().to_string(),
@@ -1019,7 +1082,7 @@ pub fn spawn_yt_dlp(
             spec.ffmpeg_path.display().to_string(),
         ));
     }
-    let args = build_yt_dlp_args(spec)?;
+    let args = build_yt_dlp_args_with_proxy(spec, proxy)?;
     Ok(spawn_isolated_tokio(yt_dlp_exe, &args, &[], None)?)
 }
 

@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
 
+use crate::proxy::redact_proxy_secrets;
 use crate::security::{validate_download_url, SecurityError};
-use crate::tools::build_platform_http_client_with_connect_timeout;
+use crate::tools::{build_platform_http_client_with_options, HttpClientOptions};
 
 const MAX_HTML_BODY_BYTES: usize = 5 * 1024 * 1024;
 
@@ -432,6 +433,24 @@ pub async fn crawl_site_links(
     req: GrabberRequest,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<Vec<GrabbedLink>, GrabberError> {
+    crawl_site_links_with_options(
+        req,
+        &HttpClientOptions {
+            connect_timeout: Duration::from_secs(15),
+            ..Default::default()
+        },
+        cancel_rx,
+    )
+    .await
+}
+
+/// Performs a bounded breadth-first HTML link crawl using custom [`HttpClientOptions`]
+/// (proxy configuration and optional HTTP/2).
+pub async fn crawl_site_links_with_options(
+    req: GrabberRequest,
+    client_opts: &HttpClientOptions,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<Vec<GrabbedLink>, GrabberError> {
     let mut root = validate_download_url(&req.root_url)?;
     root.set_fragment(None);
 
@@ -439,8 +458,12 @@ pub async fn crawl_site_links(
     let max_pages = req.max_pages.clamp(1, 100);
     let root_origin = origin_key(&root);
 
-    let client = build_platform_http_client_with_connect_timeout(Duration::from_secs(15))
-        .map_err(|e| GrabberError::Http(e.to_string()))?;
+    let client = build_platform_http_client_with_options(client_opts).map_err(|e| {
+        GrabberError::Http(redact_proxy_secrets(
+            &e.to_string(),
+            client_opts.proxy.as_ref(),
+        ))
+    })?;
     let header_map = build_header_map(&req.headers);
 
     let mut queue = VecDeque::new();
@@ -469,8 +492,9 @@ pub async fn crawl_site_links(
         {
             Ok(r) => r,
             Err(e) if depth == 0 => {
-                return Err(GrabberError::Http(format!(
-                    "failed to fetch root page {page_url}: {e}"
+                return Err(GrabberError::Http(redact_proxy_secrets(
+                    &format!("failed to fetch root page {page_url}: {e}"),
+                    client_opts.proxy.as_ref(),
                 )));
             }
             Err(_) => continue,
@@ -503,8 +527,9 @@ pub async fn crawl_site_links(
         let bytes = match resp.bytes().await {
             Ok(b) => b,
             Err(e) if depth == 0 => {
-                return Err(GrabberError::Http(format!(
-                    "failed to read root page body {page_url}: {e}"
+                return Err(GrabberError::Http(redact_proxy_secrets(
+                    &format!("failed to read root page body {page_url}: {e}"),
+                    client_opts.proxy.as_ref(),
                 )));
             }
             Err(_) => continue,
